@@ -5,7 +5,10 @@ use crate::protocol::{integer, Error, Operation, Reply, Request, Result};
 use crate::reads::{Reads, RESPONSE_LIMIT};
 use crate::record::{data_key, slot_key, stripe, stripe_key, stripes, Owner, Record, State};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+mod cross;
+pub use cross::MAX_BATCH;
 use tikv_client::transaction::Mutation;
 use tikv_client::{CheckLevel, KvPair, Transaction, TransactionClient, TransactionOptions};
 use tokio::sync::{Mutex, OnceCell};
@@ -26,7 +29,8 @@ pub struct Store {
     reads: Reads,
     owner: Owner,
     // Local admission only. TiKV also serializes other processes on each stripe.
-    lanes: Vec<Lane>,
+    lanes: Vec<Arc<Lane>>,
+    cross: cross::Pool,
     grouped: std::sync::atomic::AtomicU64,
 }
 
@@ -169,7 +173,8 @@ impl Store {
             cache: None,
             reads: Reads::new(),
             owner,
-            lanes: (0..16384).map(|_| Lane::default()).collect(),
+            lanes: (0..16384).map(|_| Arc::new(Lane::default())).collect(),
+            cross: cross::Pool::new(MAX_BATCH),
             grouped: 0.into(),
         }
     }
@@ -321,7 +326,7 @@ impl Store {
             Admission::Finished(reply) => return reply,
             Admission::Lead(batch) => batch,
         };
-        let outcome = self.write(client, req, meta, key, &batch).await;
+        let outcome = self.dispatch(client, req, meta, key, &batch).await;
         if let Ok(replies) = &outcome {
             self.grouped.fetch_add(
                 (replies.len() - 1) as u64,
@@ -337,7 +342,7 @@ impl Store {
         req: Request,
         meta: Vec<u8>,
         key: Vec<u8>,
-        batch: &Batch<'_>,
+        batch: &Batch,
     ) -> Result<Vec<Result<Reply>>> {
         let (mut tx, mut values) = lock_current(client, req.slot, Some((&meta, &key))).await?;
         let staged = async {
@@ -436,7 +441,7 @@ async fn lock_current(
         match locked {
             Ok(values) => return Ok((tx, values)),
             Err(e) => {
-                let _ = tx.rollback().await;
+                tx.rollback().await.map_err(unavailable)?;
                 if !lock_conflict(&e) {
                     return Err(unavailable(e));
                 }

@@ -1,7 +1,7 @@
 //! Main-thread-only Valkey handles. Tokio receives owned requests and numeric IDs.
 use crate::{
     protocol::{Error, Reply, Request, Result},
-    storage::Store,
+    storage::{Store, MAX_BATCH},
     Owner,
 };
 use std::{
@@ -40,6 +40,7 @@ struct Config {
     memory: bool,
     workers: usize,
     cache_entries: usize,
+    write_batch: usize,
     limit: usize,
     deadline: Duration,
 }
@@ -56,6 +57,7 @@ impl Config {
             memory: false,
             workers: 4,
             cache_entries: 0,
+            write_batch: MAX_BATCH,
             limit: 256,
             deadline: Duration::from_secs(5),
         };
@@ -78,6 +80,7 @@ impl Config {
                 }
                 "owner" => cfg.owner.id = bounded(v, 1, u64::MAX)?,
                 "epoch" => cfg.owner.epoch = bounded(v, 1, u64::MAX)?,
+                "write_batch" => cfg.write_batch = bounded(v, 1, MAX_BATCH)?,
                 "cache_entries" => cfg.cache_entries = bounded(v, 0, 4096)?,
                 "worker_threads" => cfg.workers = bounded(v, 1, 128)?,
                 "max_inflight" => cfg.limit = bounded(v, 1, 4096)?,
@@ -155,7 +158,11 @@ impl Service {
             .enable_all()
             .build()?;
         Ok(Self {
-            store: Arc::new(store.with_cache(cfg.cache_entries)),
+            store: Arc::new(
+                store
+                    .with_cache(cfg.cache_entries)
+                    .with_write_batch(cfg.write_batch),
+            ),
             runtime,
             send: Sender {
                 queue,
@@ -333,6 +340,10 @@ extern "C" fn bf_metrics(ctx: Ptr) {
                 let (hits, loads, joined) = s.store.cache_stats();
                 bf_metric(ctx, c"read_snapshots".as_ptr(), s.store.read_snapshots());
                 bf_metric(ctx, c"grouped".as_ptr(), s.store.grouped());
+                let (batches, keys, splits) = s.store.cross_stats();
+                bf_metric(ctx, c"cross_batches".as_ptr(), batches);
+                bf_metric(ctx, c"cross_keys".as_ptr(), keys);
+                bf_metric(ctx, c"cross_splits".as_ptr(), splits);
                 bf_metric(ctx, c"cache_hits".as_ptr(), hits);
                 bf_metric(ctx, c"cache_loads".as_ptr(), loads);
                 bf_metric(ctx, c"cache_joined".as_ptr(), joined);
@@ -355,6 +366,10 @@ mod tests {
         assert!(Config::parse(&[b"backend=memory", b"timeout_ms=0"]).is_none());
         assert!(Config::parse(&[b"backend=memory", b"owner=2"]).is_none());
         assert!(Config::parse(&[b"owner=2", b"owner=1"]).is_none());
+        assert_eq!(Config::parse(&[]).unwrap().write_batch, 16);
+        assert_eq!(Config::parse(&[b"write_batch=1"]).unwrap().write_batch, 1);
+        assert!(Config::parse(&[b"write_batch=0"]).is_none());
+        assert!(Config::parse(&[b"write_batch=17"]).is_none());
         assert!(Config::parse(&[b"pd_endpoint=typo"]).is_none());
     }
 }

@@ -41,7 +41,7 @@ pub enum Reply {
     Number(i64),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Get,
     Set(Vec<u8>, Option<u64>),

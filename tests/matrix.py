@@ -59,6 +59,13 @@ def trial(ctrl, port, case, backend, index, scale):
                slots=len(slots), op=op, clients=clients, **result)
     if "grouped" in diff:
         row["grouped"] = diff["grouped"]
+    if "cross_batches" in diff:
+        for k in ("cross_batches", "cross_keys", "cross_splits"):
+            row[k] = diff[k]
+        if result.get("write") and backend != "memory":
+            row["transactions"] = (result["write"]["n"] - diff["grouped"]
+                                   - diff["cross_keys"] + diff["cross_batches"])
+            assert 0 < row["transactions"] <= result["write"]["n"]
     if "read_snapshots" in diff and op != "incr":
         row["read_snapshots"] = diff["read_snapshots"]
         row["cache_hits"] = diff["cache_hits"]

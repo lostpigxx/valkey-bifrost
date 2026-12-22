@@ -2,7 +2,7 @@
 //! through commit. No timer, detached task or outstanding work after teardown.
 use crate::protocol::{Error, Operation, Reply, Request, Result};
 use std::collections::VecDeque;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::oneshot;
 
 const LIMIT: usize = 64;
@@ -29,18 +29,18 @@ struct Queue {
 #[derive(Default)]
 pub struct Lane(Mutex<Queue>);
 
-struct Ticket<'a> {
-    lane: &'a Lane,
+pub(crate) struct Ticket {
+    lane: Arc<Lane>,
     id: u64,
 }
 
-pub struct Batch<'a> {
-    _ticket: Ticket<'a>,
+pub struct Batch {
+    pub(crate) ticket: Arc<Ticket>,
     followers: Vec<(i64, oneshot::Sender<Signal>)>,
 }
 
-pub enum Admission<'a> {
-    Lead(Batch<'a>),
+pub enum Admission {
+    Lead(Batch),
     Finished(Answer),
 }
 
@@ -49,11 +49,14 @@ impl Lane {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn enqueue(&self, req: &Request) -> (Ticket<'_>, Option<oneshot::Receiver<Signal>>) {
+    fn enqueue(self: &Arc<Self>, req: &Request) -> (Ticket, Option<oneshot::Receiver<Signal>>) {
         let mut q = self.queue();
         q.next = q.next.wrapping_add(1);
         let id = q.next;
-        let ticket = Ticket { lane: self, id };
+        let ticket = Ticket {
+            lane: self.clone(),
+            id,
+        };
         if q.active.is_none() {
             q.active = Some(id);
             return (ticket, None);
@@ -71,7 +74,7 @@ impl Lane {
         (ticket, Some(recv))
     }
 
-    pub async fn enter(&self, req: &Request) -> Admission<'_> {
+    pub async fn enter(self: &Arc<Self>, req: &Request) -> Admission {
         let (ticket, recv) = self.enqueue(req);
         let mut followers = vec![];
         if let Some(recv) = recv {
@@ -97,7 +100,7 @@ impl Lane {
             }
         }
         Admission::Lead(Batch {
-            _ticket: ticket,
+            ticket: Arc::new(ticket),
             followers,
         })
     }
@@ -105,7 +108,7 @@ impl Lane {
 
 // Cancellation before selection removes the waiter. Once selected, the
 // leader alone owns the deltas and their fate, even if a receiver disappears.
-impl Drop for Ticket<'_> {
+impl Drop for Ticket {
     fn drop(&mut self) {
         let mut q = self.lane.queue();
         if q.active == Some(self.id) {
@@ -121,7 +124,7 @@ impl Drop for Ticket<'_> {
     }
 }
 
-impl Batch<'_> {
+impl Batch {
     pub fn deltas(&self) -> impl Iterator<Item = i64> + '_ {
         self.followers.iter().map(|f| f.0)
     }
@@ -153,7 +156,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_and_unknown_release_next_waiter_without_replay() {
-        let lane = Lane::default();
+        let lane = Arc::new(Lane::default());
         let req = Request::parse(1, &[b"BR.INCRBY", b"k", b"2"]).unwrap();
         let other = Request::parse(1, &[b"BR.INCRBY", b"other", b"1"]).unwrap();
         let (head, _) = lane.enqueue(&req);

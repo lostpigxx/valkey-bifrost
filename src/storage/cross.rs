@@ -1,0 +1,363 @@
+//! Cross-key group commit. Only lane heads can join. There is no timer or
+//! background worker: the first request drives the transaction to completion.
+use super::*;
+use crate::group::Ticket;
+use std::sync::{
+    atomic::{AtomicU64, Ordering::Relaxed},
+    Mutex as StdMutex, Weak,
+};
+use tokio::sync::{oneshot, Semaphore};
+
+// The client can decode 16 previous 1 MiB values plus metadata and framing.
+// Limit new SET payloads to 64 KiB per batch.
+pub const MAX_BATCH: usize = 16;
+const MAX_SET: usize = 4096;
+const PARALLEL: usize = 8;
+
+enum Outcome {
+    Done(Result<Reply>),
+    Single,
+}
+
+struct Member {
+    meta: Vec<u8>,
+    key: Vec<u8>,
+    op: Operation,
+    // The caller can time out while another task is committing this member.
+    // Keep its lane reserved until that task also finishes.
+    _ticket: Arc<Ticket>,
+    send: oneshot::Sender<Outcome>,
+}
+
+type Window = StdMutex<Option<Vec<Member>>>;
+
+pub(super) struct Pool {
+    limit: usize,
+    slots: Semaphore,
+    tail: StdMutex<Weak<Window>>,
+    batches: AtomicU64,
+    keys: AtomicU64,
+    splits: AtomicU64,
+}
+
+impl Pool {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            slots: Semaphore::new(PARALLEL),
+            tail: StdMutex::default(),
+            batches: 0.into(),
+            keys: 0.into(),
+            splits: 0.into(),
+        }
+    }
+
+    // None means a previous leader now owns this member. Only a leader
+    // holds a strong reference to its window while waiting for a permit.
+    fn register(&self, member: Member) -> Option<Arc<Window>> {
+        let mut tail = self.tail.lock().unwrap();
+        if let Some(window) = tail.upgrade() {
+            if let Some(group) = window.lock().unwrap().as_mut() {
+                if group.len() < self.limit {
+                    group.push(member);
+                    return None;
+                }
+            }
+        }
+        let window = Arc::new(StdMutex::new(Some(vec![member])));
+        *tail = Arc::downgrade(&window);
+        Some(window)
+    }
+}
+
+impl Store {
+    pub(crate) fn with_write_batch(mut self, limit: usize) -> Self {
+        assert!((1..=MAX_BATCH).contains(&limit));
+        self.cross = Pool::new(limit);
+        self
+    }
+
+    pub fn cross_stats(&self) -> (u64, u64, u64) {
+        let pool = &self.cross;
+        (
+            pool.batches.load(Relaxed),
+            pool.keys.load(Relaxed),
+            pool.splits.load(Relaxed),
+        )
+    }
+
+    pub(super) async fn dispatch(
+        &self,
+        client: &TransactionClient,
+        req: Request,
+        meta: Vec<u8>,
+        key: Vec<u8>,
+        batch: &Batch,
+    ) -> Result<Vec<Result<Reply>>> {
+        let pool = &self.cross;
+        let eligible = match &req.op {
+            Operation::IncrBy(_) => batch.deltas().next().is_none(),
+            Operation::Set(v, None) => v.len() <= MAX_SET,
+            _ => false,
+        };
+        if !eligible || pool.limit == 1 {
+            return self.write(client, req, meta, key, batch).await;
+        }
+        // No backlog: spend a permit on a normal single-key transaction.
+        if let Ok(_permit) = pool.slots.try_acquire() {
+            return self.write(client, req, meta, key, batch).await;
+        }
+
+        let (send, recv) = oneshot::channel();
+        let member = Member {
+            meta: meta.clone(),
+            key: key.clone(),
+            op: req.op.clone(),
+            _ticket: batch.ticket.clone(),
+            send,
+        };
+        if let Some(window) = pool.register(member) {
+            let _permit = pool.slots.acquire().await.unwrap();
+            let mut group = window.lock().unwrap().take().unwrap();
+            group.retain(|m| !m.send.is_closed());
+            if group.len() == 1 {
+                return self.write(client, req, meta, key, batch).await;
+            }
+            let result = self.commit_group(client, &group).await;
+            match result {
+                Ok(Some(replies)) => {
+                    pool.batches.fetch_add(1, Relaxed);
+                    pool.keys.fetch_add(group.len() as u64, Relaxed);
+                    for (m, reply) in group.into_iter().zip(replies) {
+                        let _ = m.send.send(Outcome::Done(Ok(reply)));
+                    }
+                }
+                Ok(None) => {
+                    pool.splits.fetch_add(1, Relaxed);
+                    for m in group {
+                        let _ = m.send.send(Outcome::Single);
+                    }
+                }
+                Err(e) => {
+                    for m in group {
+                        let _ = m.send.send(Outcome::Done(Err(e)));
+                    }
+                }
+            }
+        }
+
+        // If the leader is cancelled, it may already have submitted commit.
+        // A closed channel is never permission to run a second transaction.
+        match recv.await.map_err(|_| Error::Unknown)? {
+            Outcome::Done(answer) => answer.map(|reply| vec![Ok(reply)]),
+            Outcome::Single => self.write(client, req, meta, key, batch).await,
+        }
+    }
+
+    // None is only possible before staging, with no transaction left active.
+    async fn commit_group(
+        &self,
+        client: &TransactionClient,
+        group: &[Member],
+    ) -> Result<Option<Vec<Reply>>> {
+        let mut keys: Vec<_> = group
+            .iter()
+            .flat_map(|m| [m.meta.clone(), m.key.clone()])
+            .collect();
+        keys.sort_unstable();
+        keys.dedup();
+        if keys.len() != 2 * group.len() {
+            return Ok(None);
+        }
+        let mut tx = begin(client).await?;
+        let mut current = match tx.batch_get_for_update(keys).await {
+            Ok(pairs) => by_key(pairs),
+            Err(e) => {
+                tx.rollback().await.map_err(unavailable)?;
+                return if lock_conflict(&e) {
+                    Ok(None)
+                } else {
+                    Err(unavailable(e))
+                };
+            }
+        };
+        let now = match client.current_timestamp().await {
+            Ok(ts) => ts.physical as u64,
+            Err(e) => return finish(tx, Err(unavailable(e))).await,
+        };
+        let mut mutations = Vec::with_capacity(group.len() * 2);
+        let mut replies = Vec::with_capacity(group.len());
+        for m in group {
+            let Ok((state, value, reply)) = self.prepare(m, &mut current, now) else {
+                tx.rollback().await.map_err(unavailable)?;
+                return Ok(None);
+            };
+            mutations.push(Mutation::Put(m.meta.clone().into(), state.encode()));
+            mutations.push(Mutation::Put(m.key.clone().into(), value));
+            replies.push(reply);
+        }
+        // Never split or replay past this point, including missing 1PC acks.
+        let staged = tx
+            .batch_mutate(mutations)
+            .await
+            .map_err(unavailable)
+            .map(|_| Some(replies));
+        finish(tx, staged).await
+    }
+
+    fn prepare(
+        &self,
+        member: &Member,
+        current: &mut Map,
+        now: u64,
+    ) -> Result<(State, Vec<u8>, Reply)> {
+        // An unmaterialized stripe must take the root lock via the single
+        // path. It cannot assume default ownership even if the key is new.
+        let raw = current.remove(&member.meta).ok_or(Error::Unavailable)?;
+        let mut state = State::decode(Some(raw))?;
+        state.check(self.owner)?;
+        let old = current
+            .remove(&member.key)
+            .map(Record::decode)
+            .transpose()?;
+        let (reply, next) = change(member.op.clone(), old.as_ref(), now)?;
+        state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
+        Ok((state, next.ok_or(Error::Arguments)?.encode(), reply))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn request(slot: u16, op: Operation) -> Request {
+        Request {
+            slot,
+            key: b"n".to_vec(),
+            op,
+        }
+    }
+
+    fn inc(slot: u16) -> Request {
+        request(slot, Operation::IncrBy(1))
+    }
+
+    fn set(slot: u16, value: &[u8]) -> Request {
+        request(slot, Operation::Set(value.to_vec(), None))
+    }
+
+    fn store() -> Store {
+        Store::tikv(
+            vec![std::env::var("BIFROST_TEST_PD").unwrap()],
+            Owner::default(),
+        )
+        .with_cache(32)
+    }
+
+    #[tokio::test]
+    async fn cancelled_member_cannot_release_selected_lane_early() {
+        let lane = Arc::new(Lane::default());
+        let req = inc(1);
+        let Admission::Lead(batch) = lane.enter(&req).await else {
+            panic!()
+        };
+        let lease = batch.ticket.clone();
+        drop(batch);
+        let mut next = std::pin::pin!(lane.enter(&req));
+        tokio::select! {
+            biased;
+            _ = &mut next => panic!("lane released during commit"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(lease);
+        assert!(matches!(next.await, Admission::Lead(_)));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn cross_commit_preserves_lane_order_ttl_cache_and_versions() {
+        let db = store();
+        let (a, b) = (1210, 1211);
+        db.execute(request(a, Operation::Set(b"6".to_vec(), Some(60_000))))
+            .await
+            .unwrap();
+        db.execute(set(b, b"before")).await.unwrap();
+        for slot in [a, b] {
+            db.execute(request(slot, Operation::Get)).await.unwrap();
+        }
+        // Force both lane heads into one window before the first lock request.
+        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let (first, second, third, ()) = tokio::join!(biased;
+            db.execute(inc(a)), db.execute(set(b,b"after")), db.execute(inc(a)),
+            async {drop(held)});
+        assert_eq!(first, Ok(Reply::Number(7)));
+        assert_eq!(second, Ok(Reply::Ok));
+        assert_eq!(third, Ok(Reply::Number(8)));
+        assert_eq!(db.cross_stats(), (1, 2, 0));
+        assert_eq!(db.status(a).await.unwrap().revision, 3);
+        assert_eq!(db.status(b).await.unwrap().revision, 2);
+        for (slot, val) in [(a, b"8".as_slice()), (b, b"after")] {
+            assert_eq!(
+                db.execute(request(slot, Operation::Get)).await,
+                Ok(Reply::Value(Some(val.to_vec())))
+            );
+        }
+        let client = db.client().await.unwrap();
+        let ts = client.current_timestamp().await.unwrap();
+        let mut snap = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        assert_ne!(
+            Record::decode(snap.get(data_key(a, b"n")).await.unwrap().unwrap())
+                .unwrap()
+                .expires,
+            0
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn leader_cancellation_cannot_cause_a_second_submission() {
+        let db = store();
+        let (a, b) = (1212, 1213);
+        db.execute(set(a, b"0")).await.unwrap();
+        db.execute(set(b, b"0")).await.unwrap();
+        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let mut lead = Box::pin(db.execute(inc(a)));
+        let mut other = Box::pin(db.execute(inc(b)));
+        tokio::select! {
+            biased;
+            _ = &mut lead => panic!(),
+            _ = &mut other => panic!(),
+            _ = std::future::ready(()) => {}
+        }
+        drop(lead);
+        drop(held);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), other)
+                .await
+                .unwrap(),
+            Err(Error::Unknown)
+        );
+        for slot in [a, b] {
+            assert_eq!(db.execute(inc(slot)).await, Ok(Reply::Number(1)));
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn cold_stripe_and_invalid_values_do_not_poison_neighbors() {
+        let db = store();
+        let (a, b, c) = (1214, 1215, 1216);
+        db.execute(set(a, b"0")).await.unwrap();
+        db.execute(set(b, b"bad")).await.unwrap();
+        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let (ok, bad, cold, ()) = tokio::join!(biased;
+            db.execute(inc(a)),db.execute(inc(b)),db.execute(inc(c)),async {drop(held)});
+        assert_eq!(ok, Ok(Reply::Number(1)));
+        assert_eq!(bad, Err(Error::Integer));
+        assert_eq!(cold, Ok(Reply::Number(1)));
+        assert_eq!(db.status(a).await.unwrap().revision, 2);
+        assert_eq!(db.status(b).await.unwrap().revision, 1);
+        assert_eq!(db.status(c).await.unwrap().revision, 1);
+    }
+}
