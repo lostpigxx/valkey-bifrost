@@ -1,0 +1,105 @@
+# Valkey Bifrost
+
+一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。只提供四条单键命令。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。设计与验收条件见 [design.md](design.md)。
+
+## 快速运行
+
+准备稳定版 Rust、C 编译器和 Valkey 9.1.x。项目内含 [Valkey 9.1.0 模块头文件与许可](vendor/valkey/README.md)。在仓库根目录执行以下命令，使用单独的本地端口和内存后端。
+
+```sh
+cargo build --locked --release
+case "$(uname -s)" in
+  Darwin) export BIFROST_MODULE="$PWD/target/release/libbifrost.dylib" ;;
+  Linux)  export BIFROST_MODULE="$PWD/target/release/libbifrost.so" ;;
+esac
+
+valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
+  --save "" --appendonly no --loadmodule "$BIFROST_MODULE" backend=memory
+```
+
+在另一个终端运行以下示例。预期依次得到 OK、42、字符串 42、1 和空回复。
+
+```sh
+valkey-cli -p 16379 BR.SET 'player:{42}:gold' 40 EX 60
+valkey-cli -p 16379 BR.INCRBY 'player:{42}:gold' 2
+valkey-cli -p 16379 BR.GET 'player:{42}:gold'
+valkey-cli -p 16379 BR.DEL 'player:{42}:gold'
+valkey-cli -p 16379 BR.GET 'player:{42}:gold'
+valkey-cli -p 16379 INFO bifrost
+```
+
+内存后端在卸载或进程退出后丢失全部数据。要验证持久化，请先停止上面的测试进程，使用专供本项目的 TiKV 测试集群。不要把示例指向现有业务库。以下例子假设 PD 在本机 2379 端口。
+
+```sh
+valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
+  --save "" --appendonly no --loadmodule "$BIFROST_MODULE" \
+  backend=tikv pd_endpoints=127.0.0.1:2379 owner=1 epoch=1
+```
+
+连接在第一次请求时建立。可先执行 `BR.SET demo 42`，仅重启 Valkey，再用 `BR.GET demo` 验证。原生 GET、FLUSHDB 和 RDB 不管理这些记录。TiKV 不可用时请求失败，不会切换到内存。当前测试使用本机明文 PD/TiKV 连接。
+
+## 模块参数
+
+每个参数均以一个 `name=value` 传入。未知或重复的名称会导致加载失败。
+
+| 名称 | 默认值 | 用途 |
+| --- | --- | --- |
+| `backend` | `tikv` | 另可指定 `memory`，仅用于单进程测试 |
+| `pd_endpoints` | `127.0.0.1:2379` | 逗号分隔的 PD 地址，不与 memory 同用 |
+| `owner`、`epoch` | 均为 1 | 当前节点使用的固定持有者和版本，正整数 |
+| `worker_threads` | 4 | Tokio 工作线程数，1 至 128 |
+| `max_inflight` | 256 | 最多挂起 1 至 4096 个请求，满时返回 BUSY |
+| `timeout_ms` | 5000 | 异步处理时间上限，1 至 120000 毫秒 |
+| `cache_entries` | 0 | 0 关闭缓存，最多 4096 项。按条目限制，单个值最大 1 MiB |
+
+`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。缓存命中仍要访问 TiKV 校验槽版本。过期记录在读取时过滤，直到删除或覆盖才回收。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY`。
+
+## 手动交接一个槽
+
+运维工具直接访问 TiKV，不增加 Valkey 命令。以下示例针对测试槽 903，键可用 `{demo}counter`。在独立的测试环境操作。
+
+1. 用 `owner=1 epoch=1` 启动节点 A，用 `owner=2 epoch=2` 启动节点 B。两个进程指向同一个 TiKV。先在 A 写入测试键。
+2. 停止该槽的新请求，等待旧节点在途操作完成。查询状态，确认预期持有者和版本后交接。
+
+```sh
+target/release/bifrost-ctl 127.0.0.1:2379 903
+target/release/bifrost-ctl 127.0.0.1:2379 903 1 1 2
+target/release/bifrost-ctl 127.0.0.1:2379 903
+```
+
+3. 最后一条应报告 `owner=2 epoch=2`。A 的旧连接现在返回 FENCED，B 可以读到原值。使用 Valkey Cluster 时还需将路由切到 B，再恢复流量。完整过程见 [三节点测试](tests/cluster.py)。
+4. 结果不明时先查询状态。若需要切回 A，应从 2/2 交接给 1，并以新版本 3 重新配置 A。旧版本不能复用。
+
+每个未初始化的槽都默认归 1/1。其他节点只有在对应槽的 TiKV 授权与自身配置匹配后才能服务。一个进程只配置一对持有者和版本，适用于验证受控交接。工具不自动分配全量槽、不管理 Valkey 路由，也不承担自动故障转移。
+
+## 验收与复现
+
+Rust 单测及内存并发测试只需编译工具链。其余测试使用 Python 3.10+ 标准库，在 PATH 中查找 `valkey-server`、`valkey-cli`、`pd-server` 和 `tikv-server`。先按上文构建并导出 `BIFROST_MODULE`。不设置时测试使用 debug 产物。
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+python3 tests/module.py
+python3 tests/stack.py cargo test --locked -- --ignored
+python3 tests/stack.py python3 tests/module.py
+python3 tests/stack.py python3 tests/cluster.py
+python3 tests/stack.py python3 tests/bench.py
+python3 tests/stack.py python3 tests/bench.py --counter --clients 100 --count 1000
+```
+
+`tests/stack.py` 启动绑定回环地址的临时 PD 和 TiKV，测试完成后自动关闭并清理数据。不要把 `BIFROST_TEST_PD` 手动指向已有环境，测试会写入数据并修改槽位归属。
+
+### 本次本机验证
+
+macOS ARM64，Valkey 9.1.0 开启 4 个 I/O 线程，单实例 TiKV 8.5.2 与 PD 8.5.2。PD 使用 Rosetta 运行 x86_64 发行包。以下为 Release 构建的单轮观测，包含本机回环网络和 Python 客户端开销。
+
+| 测试 | 结果 |
+| --- | --- |
+| 100 个连接各递增 1000 次，同一键 | 返回值完整覆盖 1 至 100000，约 930 次写入/秒 |
+| 8 个连接，4000 次热点读取，值长 256 字节，缓存关闭 | 12997 次/秒，P99 为 0.922 毫秒 |
+| 相同热点，缓存容量 128 项 | 21751 次/秒，P99 为 0.570 毫秒 |
+| 64 个客户端在请求被接受后丢弃回包 | 最终计数 64，在途请求清零，卸载成功 |
+| 三主节点、同一 TiKV | MOVED、ASK、旧节点缓存失权、重复交接拒绝及切换后读写均通过 |
+
+同槽写入共享元数据锁。以上数字不能推断跨机房、多副本或生产集群容量。
