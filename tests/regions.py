@@ -31,6 +31,12 @@ def check(pd):
         for i in range(2, 52):
             assert c("BR.INCRBY", key, 1) == i
             assert c("BR.GET", key) == str(i).encode()
+        # Without the cache, batch_get spans both Regions in one snapshot.
+        with valkey(f"pd_endpoints={pd}") as other, Client(other) as plain:
+            assert plain("BR.GET", key) == b"51"
+            assert plain("BR.SET", key, "new") == "OK"
+            assert c("BR.GET", key) == b"new"
+            assert plain("BR.GET", "{region}absent") is None
         assert c("BR.DEL", key) == 1
         assert c("BR.GET", key) is None
         assert c.stats()["bifrost_errors"] == 0

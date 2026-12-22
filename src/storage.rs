@@ -2,6 +2,7 @@
 use crate::cache::Cache;
 use crate::group::{Admission, Batch, Lane};
 use crate::protocol::{integer, Error, Operation, Reply, Request, Result};
+use crate::reads::{Reads, RESPONSE_LIMIT};
 use crate::record::{data_key, slot_key, stripe, stripe_key, stripes, Owner, Record, State};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +10,7 @@ use tikv_client::transaction::Mutation;
 use tikv_client::{CheckLevel, KvPair, Transaction, TransactionClient, TransactionOptions};
 use tokio::sync::{Mutex, OnceCell};
 
-type Map = HashMap<Vec<u8>, Vec<u8>>;
+pub(crate) type Map = HashMap<Vec<u8>, Vec<u8>>;
 
 enum Backend {
     Memory(Mutex<Map>),
@@ -22,13 +23,14 @@ enum Backend {
 pub struct Store {
     backend: Backend,
     cache: Option<Cache>,
+    reads: Reads,
     owner: Owner,
     // Local admission only. TiKV also serializes other processes on each stripe.
     lanes: Vec<Lane>,
     grouped: std::sync::atomic::AtomicU64,
 }
 
-fn unavailable(e: tikv_client::Error) -> Error {
+pub(crate) fn unavailable(e: tikv_client::Error) -> Error {
     eprintln!("bifrost storage: {e}");
     Error::Unavailable
 }
@@ -165,6 +167,7 @@ impl Store {
         Self {
             backend,
             cache: None,
+            reads: Reads::new(),
             owner,
             lanes: (0..16384).map(|_| Lane::default()).collect(),
             grouped: 0.into(),
@@ -174,6 +177,10 @@ impl Store {
     pub fn with_cache(mut self, entries: usize) -> Self {
         self.cache = std::num::NonZeroUsize::new(entries).map(Cache::new);
         self
+    }
+
+    pub fn read_snapshots(&self) -> u64 {
+        self.reads.snapshots()
     }
 
     pub fn grouped(&self) -> u64 {
@@ -190,9 +197,13 @@ impl Store {
         };
         client
             .get_or_try_init(|| async {
-                TransactionClient::new(endpoints.clone())
-                    .await
-                    .map_err(unavailable)
+                TransactionClient::new_with_config(
+                    endpoints.clone(),
+                    tikv_client::Config::default()
+                        .with_grpc_max_decoding_message_size(RESPONSE_LIMIT),
+                )
+                .await
+                .map_err(unavailable)
             })
             .await
     }
@@ -273,14 +284,21 @@ impl Store {
 
         let client = self.client().await?;
         if req.is_read() {
-            let ts = client.current_timestamp().await.map_err(unavailable)?;
-            let now = ts.physical as u64;
-            let mut snapshot =
-                client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
-            let state = match snapshot.get(meta).await.map_err(unavailable)? {
-                Some(raw) => State::decode(Some(raw))?,
+            let batch = self
+                .reads
+                .register(&meta, self.cache.is_none().then_some(&key));
+            let view = self.reads.view(&batch, client).await?;
+            let now = view.ts.physical as u64;
+            let snapshot = || {
+                client.snapshot(
+                    view.ts.clone(),
+                    TransactionOptions::new_optimistic().read_only(),
+                )
+            };
+            let state = match view.values.get(&meta) {
+                Some(raw) => State::decode(Some(raw.clone()))?,
                 None => State::root(
-                    snapshot
+                    snapshot()
                         .get(slot_key(req.slot))
                         .await
                         .map_err(unavailable)?,
@@ -290,11 +308,11 @@ impl Store {
             if let Some(cache) = &self.cache {
                 return cache
                     .read(&key, state, now, async {
-                        snapshot.get(key.clone()).await.map_err(unavailable)
+                        snapshot().get(key.clone()).await.map_err(unavailable)
                     })
                     .await;
             }
-            return visible(snapshot.get(key).await.map_err(unavailable)?, now);
+            return visible(view.values.get(&key).cloned(), now);
         }
 
         // Bound local queue memory. Collisions only reduce concurrency.
@@ -382,7 +400,7 @@ fn lock_conflict(e: &tikv_client::Error) -> bool {
 }
 
 // Only existing keys are returned, potentially reordered across Regions.
-fn by_key(pairs: impl IntoIterator<Item = KvPair>) -> Map {
+pub(crate) fn by_key(pairs: impl IntoIterator<Item = KvPair>) -> Map {
     pairs
         .into_iter()
         .map(|KvPair(k, v)| (k.into(), v))
@@ -680,6 +698,70 @@ mod tests {
         assert_eq!(g, Ok(Reply::Number(1)));
         assert_eq!(db.status(slot).await.unwrap().revision, 6);
         assert_eq!(db.grouped(), 2);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn read_batches_cover_full_values_and_do_not_reuse_a_pre_write_snapshot() {
+        use crate::protocol::MAX_VALUE;
+        let pd = std::env::var("BIFROST_TEST_PD").unwrap();
+        let db = Store::tikv(vec![pd.clone()], Owner::default());
+        let slot = 1203;
+        let mut held = vec![];
+        // Force a full read batch whose values exceed the client's default
+        // decoding limit, without relying on incidental scheduler timing.
+        for i in 0u8..16 {
+            let value = vec![i; MAX_VALUE];
+            let set = Request::parse(slot, &[b"BR.SET", &[i], &value]).unwrap();
+            assert_eq!(db.execute(set).await, Ok(Reply::Ok));
+            let data = data_key(slot, &[i]);
+            held.push(
+                db.reads
+                    .register(&stripe_key(slot, stripe(&[i])), Some(&data)),
+            );
+        }
+        let client = db.client().await.unwrap();
+        let view = db.reads.view(&held[0], client).await.unwrap();
+        for i in 0u8..16 {
+            let raw = &view.values[&data_key(slot, &[i])];
+            assert_eq!(&raw[8..], vec![i; MAX_VALUE]);
+        }
+        for cache_size in [0, 16] {
+            let reader = Store::tikv(vec![pd.clone()], Owner::default()).with_cache(cache_size);
+            let get = || Request::parse(slot, &[b"BR.GET", &[0]]).unwrap();
+            let writes = async {
+                for n in 1..=40 {
+                    let set = Request::parse(slot, &[b"BR.SET", &[0], &[n]]).unwrap();
+                    assert_eq!(db.execute(set).await, Ok(Reply::Ok));
+                    assert_eq!(reader.execute(get()).await, Ok(Reply::Value(Some(vec![n]))));
+                }
+            };
+            let reads = async {
+                for _ in 0..100 {
+                    assert!(matches!(
+                        reader.execute(get()).await,
+                        Ok(Reply::Value(Some(_)))
+                    ));
+                }
+            };
+            tokio::join!(writes, reads);
+            assert_eq!(
+                db.execute(Request::parse(slot, &[b"BR.DEL", &[0]]).unwrap())
+                    .await,
+                Ok(Reply::Number(1))
+            );
+            assert_eq!(reader.execute(get()).await, Ok(Reply::Value(None)));
+            db.execute(Request::parse(slot, &[b"BR.SET", &[0], b"x"]).unwrap())
+                .await
+                .unwrap();
+        }
+        // Keep the old group alive across writes and handoff.
+        db.transfer(slot, 2).await.unwrap();
+        assert_eq!(
+            db.execute(Request::parse(slot, &[b"BR.GET", &[0]]).unwrap())
+                .await,
+            Err(Error::Fenced)
+        );
     }
 
     #[test]

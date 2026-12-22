@@ -59,6 +59,10 @@ def trial(ctrl, port, case, backend, index, scale):
                slots=len(slots), op=op, clients=clients, **result)
     if "grouped" in diff:
         row["grouped"] = diff["grouped"]
+    if "read_snapshots" in diff and op != "incr":
+        row["read_snapshots"] = diff["read_snapshots"]
+        row["cache_hits"] = diff["cache_hits"]
+        row["cache_loads"] = diff["cache_loads"]
     # Optional timing counters from an instrumented copy of the library.
     if diff.get("samples"):
         assert diff["samples"] == result["write"]["n"]
@@ -82,9 +86,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument("--hot-operations", type=int, default=3000,
+                        help="100-client single-key increments per round before scaling")
     parser.add_argument("--writes-only", action="store_true")
     args = parser.parse_args()
-    assert args.rounds > 0 and args.scale > 0
+    assert args.rounds > 0 and args.scale > 0 and args.hot_operations > 0
     LOAD.parent.mkdir(exist_ok=True, parents=True)
     subprocess.run(["rustc", "--edition=2021", "-O", Path(__file__).with_name("load.rs"),
                     "-o", LOAD], check=True)
@@ -94,5 +100,7 @@ if __name__ == "__main__":
         run("backend=memory", [("hot", "incr", 100, 100000),
                                ("spread", "100", 100, 100000)], args)
         cases = CASES
+    cases = [(layout, op, n, args.hot_operations if layout == "hot" and n == 100 else count)
+             for layout, op, n, count in cases]
     with tikv() as pd:
         run(f"pd_endpoints={pd}", cases, args)

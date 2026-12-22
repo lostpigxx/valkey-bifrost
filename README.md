@@ -54,7 +54,7 @@ valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
 | `timeout_ms` | 5000 | 异步处理时间上限，1 至 120000 毫秒 |
 | `cache_entries` | 0 | 0 关闭缓存，最多 4096 项。按条目限制，单个值最大 1 MiB |
 
-`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。缓存命中仍要访问 TiKV 校验槽版本。过期记录在读取时过滤，直到删除或覆盖才回收。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY`。
+`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。`bifrost_read_snapshots` 统计 TiKV 读取申请快照的次数。缓存命中仍要访问 TiKV 校验分区版本。过期记录在读取时过滤，直到删除或覆盖才回收。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY`。
 
 ## 手动交接一个槽
 
@@ -86,6 +86,7 @@ python3 tests/module.py
 python3 tests/stack.py cargo test --locked -- --ignored
 python3 tests/stack.py python3 tests/module.py
 python3 tests/stack.py python3 tests/cluster.py
+python3 tests/regions.py
 python3 tests/stack.py python3 tests/bench.py
 python3 tests/stack.py python3 tests/bench.py --counter --clients 100 --count 1000
 ```

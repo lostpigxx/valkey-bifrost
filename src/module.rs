@@ -331,6 +331,7 @@ extern "C" fn bf_metrics(ctx: Ptr) {
         if let Some(s) = m.borrow().as_ref() {
             unsafe {
                 let (hits, loads, joined) = s.store.cache_stats();
+                bf_metric(ctx, c"read_snapshots".as_ptr(), s.store.read_snapshots());
                 bf_metric(ctx, c"grouped".as_ptr(), s.store.grouped());
                 bf_metric(ctx, c"cache_hits".as_ptr(), hits);
                 bf_metric(ctx, c"cache_loads".as_ptr(), loads);
