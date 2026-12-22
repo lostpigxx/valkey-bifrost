@@ -1,0 +1,96 @@
+"""Run a reproducible multi-key matrix on temporary Valkey and TiKV processes."""
+import argparse
+import binascii
+import json
+import subprocess
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from module import Client, ROOT, valkey
+from stack import tikv
+
+LOAD = ROOT / "target/perf/load"
+# (layout, workload or GET percentage, clients, approximate operations)
+CASES = [
+    ("hot", "incr", 1, 2000),
+    ("hot", "incr", 100, 3000),
+    ("tag", "incr", 100, 3000),
+    ("spread", "incr", 1, 2000),
+    ("spread", "incr", 8, 10000),
+    ("spread", "incr", 32, 20000),
+    ("spread", "incr", 100, 30000),
+    ("spread", "100", 100, 80000),
+    ("spread", "90", 100, 60000),
+    ("spread", "50", 100, 40000),
+    ("spread", "0", 100, 30000),
+]
+
+
+def seed(port, keys, value):
+    def put(part):
+        with Client(port) as c:
+            for key in part:
+                assert c("BR.SET", key, value) == "OK"
+
+    n = min(16, len(keys))
+    with ThreadPoolExecutor(n) as pool:
+        list(pool.map(put, [keys[i::n] for i in range(n)]))
+
+
+def trial(ctrl, port, case, backend, index, scale):
+    layout, op, clients, n = case
+    prefix = "perf:{same}:" if layout == "tag" else "perf:"
+    keys = [f"{prefix}{i:04d}" for i in range(1 if layout == "hot" else 1024)]
+    slots = {binascii.crc_hqx(("same" if layout == "tag" else key).encode(), 0) % 16384
+             for key in keys}
+    assert len(slots) == (1024 if layout == "spread" else 1)
+    seed(port, keys, 0 if op == "incr" else "x" * 256)
+    before = ctrl.stats()
+    count = max(1, round(n * scale / clients))
+    p = subprocess.run([LOAD, str(port), str(clients), str(count), op],
+                       input="\n".join(keys), text=True, stdout=subprocess.PIPE, check=True)
+    result = json.loads(p.stdout)
+    after = ctrl.stats()
+    diff = {k.removeprefix("bifrost_"): v - before[k] for k, v in after.items()}
+    assert diff["errors"] == diff["timeouts"] == diff["rejected"] == 0, diff
+    # The native driver issues a final GET for every counter after stopping its clock.
+    assert diff["accepted"] == clients * count + (len(keys) if op == "incr" else 0), diff
+    row = dict(backend=backend, run=index, layout=layout, keys=len(keys),
+               slots=len(slots), op=op, clients=clients, **result)
+    # Optional timing counters from an instrumented copy of the library.
+    if diff.get("samples"):
+        assert diff["samples"] == result["write"]["n"]
+        row["write_us"] = {k[:-3]: round(v / diff["samples"] / 1000, 3)
+                           for k, v in diff.items() if k.endswith("_ns")}
+    print(json.dumps(row), flush=True)
+
+
+def run(backend, cases, args):
+    kind = "memory" if backend == "backend=memory" else "tikv"
+    with valkey(backend, "cache_entries=0") as port, Client(port) as ctrl:
+        assert ctrl("BR.SET", "warmup", 0) == "OK"
+        for _ in range(50):
+            assert isinstance(ctrl("BR.INCRBY", "warmup", 1), int)
+        for i in range(args.rounds):
+            for case in (cases if i % 2 == 0 else reversed(cases)):
+                trial(ctrl, port, case, kind, i + 1, args.scale)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--scale", type=float, default=1.0)
+    parser.add_argument("--writes-only", action="store_true")
+    args = parser.parse_args()
+    assert args.rounds > 0 and args.scale > 0
+    LOAD.parent.mkdir(exist_ok=True, parents=True)
+    subprocess.run(["rustc", "--edition=2021", "-O", Path(__file__).with_name("load.rs"),
+                    "-o", LOAD], check=True)
+    if args.writes_only:
+        cases = [c for c in CASES if c[1] in ("incr", "0") and (c[0] == "hot" or c[2] == 100)]
+    else:
+        run("backend=memory", [("hot", "incr", 100, 100000),
+                               ("spread", "100", 100, 100000)], args)
+        cases = CASES
+    with tikv() as pd:
+        run(f"pd_endpoints={pd}", cases, args)
