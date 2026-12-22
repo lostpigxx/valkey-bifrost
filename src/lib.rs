@@ -2,6 +2,6 @@
 pub mod protocol;
 mod record;
 pub mod storage;
-pub use record::Owner;
+pub use record::{Owner, State};
 mod cache;
 mod module;

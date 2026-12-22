@@ -132,6 +132,35 @@ impl Store {
             .await
     }
 
+    /// Read the current authority without requiring the caller to own the slot.
+    pub async fn status(&self, slot: u16) -> Result<State> {
+        if slot >= 16384 {
+            return Err(Error::Arguments);
+        }
+        let client = self.client().await?;
+        let ts = client.current_timestamp().await.map_err(unavailable)?;
+        let mut snapshot = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        State::decode(snapshot.get(slot_key(slot)).await.map_err(unavailable)?)
+    }
+
+    /// Called only by a coordinator with the expected owner and epoch.
+    /// Each transition uses the same first lock as every data mutation.
+    pub async fn transfer(&self, slot: u16, next_id: u64) -> Result<State> {
+        if slot >= 16384 || next_id == 0 || next_id == self.owner.id {
+            return Err(Error::Arguments);
+        }
+        let epoch = self.owner.epoch.checked_add(1).ok_or(Error::Overflow)?;
+        let meta = slot_key(slot);
+        let (mut tx, mut state) = lock_state(self.client().await?, &meta, self.owner).await?;
+        state.owner = Owner { id: next_id, epoch };
+        let staged = tx
+            .put(meta, state.encode())
+            .await
+            .map(|_| state)
+            .map_err(unavailable);
+        finish(tx, staged).await
+    }
+
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         let meta = slot_key(req.slot);
         let key = data_key(req.slot, &req.key);
@@ -275,6 +304,59 @@ async fn finish<T>(mut tx: Transaction, staged: Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn handoff_waits_for_writer_and_fences_old_generation() {
+        use std::time::Duration;
+        let pd = std::env::var("BIFROST_TEST_PD").unwrap();
+        let old = Store::tikv(vec![pd.clone()], Owner::default());
+        let coordinator = Store::tikv(vec![pd.clone()], Owner::default());
+        let slot = 1200;
+        let meta = slot_key(slot);
+        let (mut tx, mut state) = lock_state(old.client().await.unwrap(), &meta, old.owner)
+            .await
+            .unwrap();
+        let mut transfer = tokio::spawn(async move { coordinator.transfer(slot, 2).await });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), &mut transfer)
+                .await
+                .is_err()
+        );
+        state.revision += 1;
+        tx.put(meta, state.encode()).await.unwrap();
+        tx.put(
+            data_key(slot, b"k"),
+            Record {
+                expires: 0,
+                value: b"written".to_vec(),
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let new = transfer.await.unwrap().unwrap();
+        assert_eq!(new.revision, 1);
+        assert_eq!(new.owner, Owner { id: 2, epoch: 2 });
+        assert_eq!(old.transfer(slot, 3).await, Err(Error::Fenced));
+        assert_eq!(
+            old.execute(Request::parse(slot, &[b"BR.SET", b"other", b"x"]).unwrap())
+                .await,
+            Err(Error::Fenced)
+        );
+        let get = || Request::parse(slot, &[b"BR.GET", b"k"]).unwrap();
+        assert_eq!(old.execute(get()).await, Err(Error::Fenced));
+        let current = Store::tikv(vec![pd.clone()], new.owner);
+        assert_eq!(
+            current.execute(get()).await,
+            Ok(Reply::Value(Some(b"written".to_vec())))
+        );
+        let back = current.transfer(slot, 1).await.unwrap();
+        assert_eq!(back.owner, Owner { id: 1, epoch: 3 });
+        assert_eq!(old.execute(get()).await, Err(Error::Fenced));
+        assert_eq!(old.status(slot).await, Ok(back));
+    }
 
     #[test]
     fn expiration_and_integer_boundaries() {
