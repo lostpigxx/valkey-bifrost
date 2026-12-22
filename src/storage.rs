@@ -4,7 +4,8 @@ use crate::protocol::{integer, Error, Operation, Reply, Request, Result};
 use crate::record::{data_key, slot_key, Owner, Record, State};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tikv_client::{CheckLevel, Transaction, TransactionClient, TransactionOptions};
+use tikv_client::transaction::Mutation;
+use tikv_client::{CheckLevel, KvPair, Transaction, TransactionClient, TransactionOptions};
 use tokio::sync::{Mutex, OnceCell};
 
 type Map = HashMap<Vec<u8>, Vec<u8>>;
@@ -151,13 +152,17 @@ impl Store {
         }
         let epoch = self.owner.epoch.checked_add(1).ok_or(Error::Overflow)?;
         let meta = slot_key(slot);
-        let (mut tx, mut state) = lock_state(self.client().await?, &meta, self.owner).await?;
-        state.owner = Owner { id: next_id, epoch };
-        let staged = tx
-            .put(meta, state.encode())
-            .await
-            .map(|_| state)
-            .map_err(unavailable);
+        let (mut tx, mut values) = lock_current(self.client().await?, vec![meta.clone()]).await?;
+        let staged = async {
+            let mut state = State::decode(values.remove(&meta))?;
+            state.check(self.owner)?;
+            state.owner = Owner { id: next_id, epoch };
+            tx.put(meta, state.encode())
+                .await
+                .map(|_| state)
+                .map_err(unavailable)
+        }
+        .await;
         finish(tx, staged).await
     }
 
@@ -213,22 +218,25 @@ impl Store {
             return visible(snapshot.get(key).await.map_err(unavailable)?, now);
         }
 
-        let (mut tx, mut state) = lock_state(client, &meta, self.owner).await?;
+        let (mut tx, mut values) = lock_current(client, vec![meta.clone(), key.clone()]).await?;
         let staged = async {
             // A snapshot get here could predate the transaction that just released the slot.
-            let raw = tx.get_for_update(key.clone()).await.map_err(unavailable)?;
+            let mut state = State::decode(values.remove(&meta))?;
+            state.check(self.owner)?;
+            let raw = values.remove(&key);
             let now = client
                 .current_timestamp()
                 .await
                 .map_err(unavailable)?
                 .physical as u64;
             let (reply, next) = apply(req.op, &mut state, raw, now)?;
-            tx.put(meta, state.encode()).await.map_err(unavailable)?;
-            match next {
-                Some(v) => tx.put(key, v).await,
-                None => tx.delete(key).await,
-            }
-            .map_err(unavailable)?;
+            let data = match next {
+                Some(v) => Mutation::Put(key.into(), v),
+                None => Mutation::Delete(key.into()),
+            };
+            tx.batch_mutate([Mutation::Put(meta.into(), state.encode()), data])
+                .await
+                .map_err(unavailable)?;
             Ok(reply)
         }
         .await;
@@ -256,31 +264,30 @@ fn lock_conflict(e: &tikv_client::Error) -> bool {
     }
 }
 
-async fn lock_state(
+// Only existing keys are returned, potentially reordered across Regions.
+fn by_key(pairs: impl IntoIterator<Item = KvPair>) -> Map {
+    pairs
+        .into_iter()
+        .map(|KvPair(k, v)| (k.into(), v))
+        .collect()
+}
+
+async fn lock_current(
     client: &TransactionClient,
-    meta: &[u8],
-    expected: Owner,
-) -> Result<(Transaction, State)> {
+    keys: Vec<Vec<u8>>,
+) -> Result<(Transaction, Map)> {
     // Another process may commit between fetching for_update_ts and taking the
     // first lock. Only this pre-mutation conflict can restart the transaction.
     for attempt in 0..=12 {
         let mut tx = begin(client).await?;
-        let raw = match tx.get_for_update(meta.to_vec()).await {
-            Ok(v) => v,
+        match tx.batch_get_for_update(keys.clone()).await {
+            Ok(pairs) => return Ok((tx, by_key(pairs))),
             Err(e) => {
                 let _ = tx.rollback().await;
                 if !lock_conflict(&e) {
                     return Err(unavailable(e));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(1 << attempt.min(5))).await;
-                continue;
-            }
-        };
-        match State::decode(raw).and_then(|s| s.check(expected).map(|()| s)) {
-            Ok(state) => return Ok((tx, state)),
-            Err(e) => {
-                let _ = tx.rollback().await;
-                return Err(e);
             }
         }
     }
@@ -314,9 +321,10 @@ mod tests {
         let coordinator = Store::tikv(vec![pd.clone()], Owner::default());
         let slot = 1200;
         let meta = slot_key(slot);
-        let (mut tx, mut state) = lock_state(old.client().await.unwrap(), &meta, old.owner)
+        let (mut tx, mut values) = lock_current(old.client().await.unwrap(), vec![meta.clone()])
             .await
             .unwrap();
+        let mut state = State::decode(values.remove(&meta)).unwrap();
         let mut transfer = tokio::spawn(async move { coordinator.transfer(slot, 2).await });
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut transfer)
@@ -356,6 +364,19 @@ mod tests {
         assert_eq!(back.owner, Owner { id: 1, epoch: 3 });
         assert_eq!(old.execute(get()).await, Err(Error::Fenced));
         assert_eq!(old.status(slot).await, Ok(back));
+    }
+
+    #[test]
+    fn sparse_or_reordered_batches_keep_data_separate_from_authority() {
+        let meta = slot_key(7);
+        let key = data_key(7, b"k");
+        let data = KvPair(key.clone().into(), vec![9]);
+        let mut values = by_key([data.clone()]);
+        assert_eq!(values.remove(&meta), None);
+        assert_eq!(values.remove(&key), Some(vec![9]));
+        let mut values = by_key([data, KvPair(meta.clone().into(), vec![8])]);
+        assert_eq!(values.remove(&meta), Some(vec![8]));
+        assert_eq!(values.remove(&key), Some(vec![9]));
     }
 
     #[test]
