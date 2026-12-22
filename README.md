@@ -90,11 +90,16 @@ python3 tests/regions.py
 python3 tests/recovery.py
 python3 tests/stack.py python3 tests/bench.py
 python3 tests/stack.py python3 tests/bench.py --counter --clients 100 --count 1000
+python3 tests/matrix.py --rounds 3 --hot-operations 100000 > target/final.jsonl
 ```
 
 `tests/stack.py` 启动绑定回环地址的临时 PD 和 TiKV，测试完成后自动关闭并清理数据。`regions.py` 和 `recovery.py` 自建临时栈，分别测试 Region 切分和终止临时 TiKV 后的恢复。不要把 `BIFROST_TEST_PD` 手动指向已有环境，测试会写入数据并修改槽位归属。
 
-### 本次本机验证
+### 优化后的本机验证
+
+100 条连接、每轮 10 万次同键递增，Rust 客户端三轮中位数为 **44,130 次/秒**，P99 为 2.75 毫秒。原 Python 客户端单轮为 24,953 次/秒。每轮均验证返回值完整覆盖 1 到 100,000。五项优化的独立对照、混合负载尾延迟与复现命令见 [性能验收](performance.md)。
+
+### 优化前的本机基线
 
 macOS ARM64，Valkey 9.1.0 开启 4 个 I/O 线程，单实例 TiKV 8.5.2 与 PD 8.5.2。PD 使用 Rosetta 运行 x86_64 发行包。以下为 Release 构建的单轮观测，包含本机回环网络和 Python 客户端开销。
 
