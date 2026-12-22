@@ -2,13 +2,13 @@
 
 **建议先做单节点持久化 KV 原型。** 如果目标是让已有 Valkey 客户端通过自定义命令访问 TiKV，可以立项验证。如果上线前提是现有应用无需改动、切槽时始终强一致且没有任何 `fork()`，当前方案不能通过验收。
 
-评审对象为 [design.md](design.md)。当前只有设计稿。以下区分 Valkey 9.1.0 最小模块实测、TiKV 接口与事务语义分析、批处理模型估算。没有实测 Bifrost、Rust 绑定或真实 TiKV 的吞吐和延迟。
+评审对象为 [初版设计稿](https://github.com/lostpigxx/valkey-bifrost/blob/978ac71/design.md)。评审时只有设计稿，后续实施见 [四命令方案](design.md)。以下区分 Valkey 9.1.0 最小模块实测、TiKV 接口与事务语义分析、批处理模型估算。没有实测 Bifrost、Rust 绑定或真实 TiKV 的吞吐和延迟。
 
 ## 一、立项前要改的三条约束
 
 ### 1. 写入事务必须保护槽位版本
 
-[§6.2](design.md#62-fencing-token-原子防脑裂流程) 只规定在同一事务内读版本号、比较、写业务键。如果用普通快照读，就允许以下顺序。
+[§6.2](https://github.com/lostpigxx/valkey-bifrost/blob/978ac71/design.md#L175-L180) 只规定在同一事务内读版本号、比较、写业务键。如果用普通快照读，就允许以下顺序。
 
 | 时刻 | 旧节点 A | 新节点 B |
 | --- | --- | --- |
@@ -32,7 +32,7 @@
 
 ### 3. 客户端断开与后台事务结束要分开处理
 
-[设计稿 §7.1、§8](design.md) 要求断连后置空句柄，同时禁止工作线程调用模块 API。普通 `BlockClient` 的句柄仍由模块负责完成清理。断连后只丢弃句柄会遗漏解阻塞，且超时不会触发同一断连回调。参见 [Valkey 9.1.0 对句柄回收的说明](https://github.com/valkey-io/valkey/blob/9.1.0/src/module.c#L8267-L8301) 和 [阻塞命令指南](https://valkey.io/topics/modules-blocking-ops/)。
+[初版设计稿 §7.1、§8](https://github.com/lostpigxx/valkey-bifrost/blob/978ac71/design.md#L186-L239) 要求断连后置空句柄，同时禁止工作线程调用模块 API。普通 `BlockClient` 的句柄仍由模块负责完成清理。断连后只丢弃句柄会遗漏解阻塞，且超时不会触发同一断连回调。参见 [Valkey 9.1.0 对句柄回收的说明](https://github.com/valkey-io/valkey/blob/9.1.0/src/module.c#L8267-L8301) 和 [阻塞命令指南](https://valkey.io/topics/modules-blocking-ops/)。
 
 建议主线程持有请求 ID 到句柄的映射，Tokio 只传 ID 和结果。通过受控的通知通道把完成事件送回主线程，由同一处处理完成、超时、断连，确保每个成功挂起的句柄只解阻塞一次。客户端断开后丢弃回包，已提交的写仍要完成缓存处理。卸载前停止接单、排空任务和回调、等待线程退出。
 
