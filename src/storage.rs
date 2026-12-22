@@ -161,9 +161,8 @@ impl Store {
             return visible(snapshot.get(key).await.map_err(unavailable)?, now);
         }
 
-        let mut tx = begin(client).await?;
+        let (mut tx, mut state) = lock_state(client, &meta, self.owner).await?;
         let staged = async {
-            let mut state = lock_state(&mut tx, &meta, self.owner).await?;
             // A snapshot get here could predate the transaction that just released the slot.
             let raw = tx.get_for_update(key.clone()).await.map_err(unavailable)?;
             let now = client
@@ -193,14 +192,47 @@ async fn begin(client: &TransactionClient) -> Result<Transaction> {
         .map_err(unavailable)
 }
 
-async fn lock_state(tx: &mut Transaction, meta: &[u8], expected: Owner) -> Result<State> {
-    let state = State::decode(
-        tx.get_for_update(meta.to_vec())
-            .await
-            .map_err(unavailable)?,
-    )?;
-    state.check(expected)?;
-    Ok(state)
+fn lock_conflict(e: &tikv_client::Error) -> bool {
+    use tikv_client::Error::*;
+    match e {
+        PessimisticLockError { inner, .. } => lock_conflict(inner),
+        MultipleKeyErrors(errors) | ExtractedErrors(errors) => {
+            !errors.is_empty() && errors.iter().all(lock_conflict)
+        }
+        KeyError(e) => e.conflict.is_some(),
+        _ => false,
+    }
+}
+
+async fn lock_state(
+    client: &TransactionClient,
+    meta: &[u8],
+    expected: Owner,
+) -> Result<(Transaction, State)> {
+    // Another process may commit between fetching for_update_ts and taking the
+    // first lock. Only this pre-mutation conflict can restart the transaction.
+    for attempt in 0..=12 {
+        let mut tx = begin(client).await?;
+        let raw = match tx.get_for_update(meta.to_vec()).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tx.rollback().await;
+                if !lock_conflict(&e) {
+                    return Err(unavailable(e));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1 << attempt.min(5))).await;
+                continue;
+            }
+        };
+        match State::decode(raw).and_then(|s| s.check(expected).map(|()| s)) {
+            Ok(state) => return Ok((tx, state)),
+            Err(e) => {
+                let _ = tx.rollback().await;
+                return Err(e);
+            }
+        }
+    }
+    Err(Error::Unavailable)
 }
 
 async fn finish<T>(mut tx: Transaction, staged: Result<T>) -> Result<T> {
