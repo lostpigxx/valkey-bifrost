@@ -57,6 +57,8 @@ def trial(ctrl, port, case, backend, index, scale):
     assert diff["accepted"] == clients * count + (len(keys) if op == "incr" else 0), diff
     row = dict(backend=backend, run=index, layout=layout, keys=len(keys),
                slots=len(slots), op=op, clients=clients, **result)
+    if "grouped" in diff:
+        row["grouped"] = diff["grouped"]
     # Optional timing counters from an instrumented copy of the library.
     if diff.get("samples"):
         assert diff["samples"] == result["write"]["n"]

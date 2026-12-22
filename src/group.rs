@@ -1,0 +1,188 @@
+//! FIFO admission for a local write lane. The active ticket owns the lane
+//! through commit. No timer, detached task or outstanding work after teardown.
+use crate::protocol::{Error, Operation, Reply, Request, Result};
+use std::collections::VecDeque;
+use std::sync::{Mutex, MutexGuard};
+use tokio::sync::oneshot;
+
+const LIMIT: usize = 64;
+type Answer = Result<Reply>;
+
+enum Signal {
+    Run,
+    Done(Answer),
+}
+
+struct Waiter {
+    id: u64,
+    increment: Option<(Vec<u8>, i64)>,
+    send: oneshot::Sender<Signal>,
+}
+
+#[derive(Default)]
+struct Queue {
+    next: u64,
+    active: Option<u64>,
+    waiting: VecDeque<Waiter>,
+}
+
+#[derive(Default)]
+pub struct Lane(Mutex<Queue>);
+
+struct Ticket<'a> {
+    lane: &'a Lane,
+    id: u64,
+}
+
+pub struct Batch<'a> {
+    _ticket: Ticket<'a>,
+    followers: Vec<(i64, oneshot::Sender<Signal>)>,
+}
+
+pub enum Admission<'a> {
+    Lead(Batch<'a>),
+    Finished(Answer),
+}
+
+impl Lane {
+    fn queue(&self) -> MutexGuard<'_, Queue> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn enqueue(&self, req: &Request) -> (Ticket<'_>, Option<oneshot::Receiver<Signal>>) {
+        let mut q = self.queue();
+        q.next = q.next.wrapping_add(1);
+        let id = q.next;
+        let ticket = Ticket { lane: self, id };
+        if q.active.is_none() {
+            q.active = Some(id);
+            return (ticket, None);
+        }
+        let increment = match req.op {
+            Operation::IncrBy(n) => Some((req.key.clone(), n)),
+            _ => None,
+        };
+        let (send, recv) = oneshot::channel();
+        q.waiting.push_back(Waiter {
+            id,
+            increment,
+            send,
+        });
+        (ticket, Some(recv))
+    }
+
+    pub async fn enter(&self, req: &Request) -> Admission<'_> {
+        let (ticket, recv) = self.enqueue(req);
+        let mut followers = vec![];
+        if let Some(recv) = recv {
+            match recv.await {
+                Ok(Signal::Done(answer)) => return Admission::Finished(answer),
+                // The leader timed out or panicked with a possibly submitted write.
+                Err(_) => return Admission::Finished(Err(Error::Unknown)),
+                Ok(Signal::Run) => {}
+            }
+            if matches!(req.op, Operation::IncrBy(_)) {
+                let mut q = self.queue();
+                while followers.len() + 1 < LIMIT {
+                    let Some(next) = q.waiting.front() else { break };
+                    let Some((key, delta)) = &next.increment else {
+                        break;
+                    };
+                    if *key != req.key {
+                        break;
+                    }
+                    let delta = *delta;
+                    followers.push((delta, q.waiting.pop_front().unwrap().send));
+                }
+            }
+        }
+        Admission::Lead(Batch {
+            _ticket: ticket,
+            followers,
+        })
+    }
+}
+
+// Cancellation before selection removes the waiter. Once selected, the
+// leader alone owns the deltas and their fate, even if a receiver disappears.
+impl Drop for Ticket<'_> {
+    fn drop(&mut self) {
+        let mut q = self.lane.queue();
+        if q.active == Some(self.id) {
+            let next = q.waiting.pop_front();
+            q.active = next.as_ref().map(|n| n.id);
+            drop(q);
+            if let Some(next) = next {
+                let _ = next.send.send(Signal::Run);
+            }
+        } else if let Some(pos) = q.waiting.iter().position(|w| w.id == self.id) {
+            q.waiting.remove(pos);
+        }
+    }
+}
+
+impl Batch<'_> {
+    pub fn deltas(&self) -> impl Iterator<Item = i64> + '_ {
+        self.followers.iter().map(|f| f.0)
+    }
+
+    pub fn complete(self, outcome: Result<Vec<Answer>>) -> Answer {
+        match outcome {
+            Ok(replies) => {
+                assert_eq!(replies.len(), 1 + self.followers.len());
+                let mut replies = replies.into_iter();
+                let first = replies.next().unwrap();
+                for ((_, send), reply) in self.followers.into_iter().zip(replies) {
+                    let _ = send.send(Signal::Done(reply));
+                }
+                first
+            }
+            Err(e) => {
+                for (_, send) in self.followers {
+                    let _ = send.send(Signal::Done(Err(e)));
+                }
+                Err(e)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_and_unknown_release_next_waiter_without_replay() {
+        let lane = Lane::default();
+        let req = Request::parse(1, &[b"BR.INCRBY", b"k", b"2"]).unwrap();
+        let other = Request::parse(1, &[b"BR.INCRBY", b"other", b"1"]).unwrap();
+        let (head, _) = lane.enqueue(&req);
+        let leader = async {
+            let Admission::Lead(batch) = lane.enter(&req).await else {
+                panic!()
+            };
+            assert_eq!(batch.deltas().collect::<Vec<_>>(), [2]);
+            drop(batch); // Simulate task cancellation during commit.
+        };
+        let follower = async {
+            assert!(matches!(
+                lane.enter(&req).await,
+                Admission::Finished(Err(Error::Unknown))
+            ));
+        };
+        let tail = async {
+            let Admission::Lead(batch) = lane.enter(&other).await else {
+                panic!()
+            };
+            assert_eq!(batch.deltas().count(), 0);
+        };
+        let release = async {
+            let (cancelled, _) = lane.enqueue(&req);
+            drop(cancelled);
+            assert_eq!(lane.queue().waiting.len(), 3);
+            drop(head);
+        };
+        tokio::join!(biased; leader, follower, tail, release);
+        assert!(lane.queue().active.is_none());
+    }
+}

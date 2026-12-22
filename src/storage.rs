@@ -1,5 +1,6 @@
 //! Writers lock one stripe. Handoff locks all stripes, including absent ones.
 use crate::cache::Cache;
+use crate::group::{Admission, Batch, Lane};
 use crate::protocol::{integer, Error, Operation, Reply, Request, Result};
 use crate::record::{data_key, slot_key, stripe, stripe_key, stripes, Owner, Record, State};
 use std::collections::HashMap;
@@ -23,7 +24,8 @@ pub struct Store {
     cache: Option<Cache>,
     owner: Owner,
     // Local admission only. TiKV also serializes other processes on each stripe.
-    lanes: Vec<Mutex<()>>,
+    lanes: Vec<Lane>,
+    grouped: std::sync::atomic::AtomicU64,
 }
 
 fn unavailable(e: tikv_client::Error) -> Error {
@@ -38,7 +40,7 @@ fn now_ms() -> Result<u64> {
         .as_millis() as u64)
 }
 
-fn change(op: Operation, old: Option<Record>, now: u64) -> Result<(Reply, Option<Record>)> {
+fn change(op: Operation, old: Option<&Record>, now: u64) -> Result<(Reply, Option<Record>)> {
     let live = old.filter(|r| r.live(now));
     match op {
         Operation::Set(value, ttl) => {
@@ -67,15 +69,40 @@ fn change(op: Operation, old: Option<Record>, now: u64) -> Result<(Reply, Option
     }
 }
 
+struct Changes {
+    replies: Vec<Result<Reply>>,
+    value: Option<Vec<u8>>,
+}
+
+// One locked current read and one PD time for the whole group. Only
+// adjacent increments share a transaction. A failed step leaves its exact
+// predecessor intact (in particular, do not sum deltas across overflow).
 fn apply(
     op: Operation,
+    followers: impl Iterator<Item = i64>,
     state: &mut State,
     raw: Option<Vec<u8>>,
     now: u64,
-) -> Result<(Reply, Option<Vec<u8>>)> {
-    let (reply, new) = change(op, raw.map(Record::decode).transpose()?, now)?;
-    state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
-    Ok((reply, new.map(|r| r.encode())))
+) -> Result<Changes> {
+    let mut current = raw.map(Record::decode).transpose()?;
+    let mut replies = Vec::with_capacity(1 + followers.size_hint().0);
+    let original = state.revision;
+    for step in std::iter::once(op).chain(followers.map(Operation::IncrBy)) {
+        let result = change(step, current.as_ref(), now).and_then(|(reply, next)| {
+            state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
+            current = next;
+            Ok(reply)
+        });
+        replies.push(result);
+    }
+    if original == state.revision {
+        // All steps failed on the same input. Roll back without creating a stripe.
+        return Err(replies[0].as_ref().unwrap_err().to_owned());
+    }
+    Ok(Changes {
+        replies,
+        value: current.map(|r| r.encode()),
+    })
 }
 
 fn visible(raw: Option<Vec<u8>>, now: u64) -> Result<Reply> {
@@ -139,13 +166,18 @@ impl Store {
             backend,
             cache: None,
             owner,
-            lanes: (0..16384).map(|_| Mutex::new(())).collect(),
+            lanes: (0..16384).map(|_| Lane::default()).collect(),
+            grouped: 0.into(),
         }
     }
 
     pub fn with_cache(mut self, entries: usize) -> Self {
         self.cache = std::num::NonZeroUsize::new(entries).map(Cache::new);
         self
+    }
+
+    pub fn grouped(&self) -> u64 {
+        self.grouped.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn cache_stats(&self) -> (u64, u64, u64) {
@@ -213,13 +245,6 @@ impl Store {
         let id = stripe(&req.key);
         let meta = stripe_key(req.slot, id);
         let key = data_key(req.slot, &req.key);
-        let _guard = if req.is_read() {
-            None
-        } else {
-            // Bound local mutex memory. Hash collisions only reduce concurrency.
-            let lane = usize::from(req.slot ^ (u16::from(id) << 6));
-            Some(self.lanes[lane].lock().await)
-        };
         if let Backend::Memory(store) = &self.backend {
             let mut db = store.lock().await;
             let mut state = State::decode(db.get(&meta).cloned())?;
@@ -233,9 +258,9 @@ impl Store {
                 }
                 return visible(raw, now);
             }
-            let (reply, next) = apply(req.op, &mut state, raw, now)?;
+            let mut changes = apply(req.op, std::iter::empty(), &mut state, raw, now)?;
             db.insert(meta, state.encode());
-            match next {
+            match changes.value {
                 Some(v) => {
                     db.insert(key, v);
                 }
@@ -243,7 +268,7 @@ impl Store {
                     db.remove(&key);
                 }
             }
-            return Ok(reply);
+            return changes.replies.pop().unwrap();
         }
 
         let client = self.client().await?;
@@ -272,6 +297,30 @@ impl Store {
             return visible(snapshot.get(key).await.map_err(unavailable)?, now);
         }
 
+        // Bound local queue memory. Collisions only reduce concurrency.
+        let lane = usize::from(req.slot ^ (u16::from(id) << 6));
+        let batch = match self.lanes[lane].enter(&req).await {
+            Admission::Finished(reply) => return reply,
+            Admission::Lead(batch) => batch,
+        };
+        let outcome = self.write(client, req, meta, key, &batch).await;
+        if let Ok(replies) = &outcome {
+            self.grouped.fetch_add(
+                (replies.len() - 1) as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+        batch.complete(outcome)
+    }
+
+    async fn write(
+        &self,
+        client: &TransactionClient,
+        req: Request,
+        meta: Vec<u8>,
+        key: Vec<u8>,
+        batch: &Batch<'_>,
+    ) -> Result<Vec<Result<Reply>>> {
         let (mut tx, mut values) = lock_current(client, req.slot, Some((&meta, &key))).await?;
         let staged = async {
             // A snapshot get here could predate the transaction that just released the slot.
@@ -292,15 +341,15 @@ impl Store {
                 .await
                 .map_err(unavailable)?
                 .physical as u64;
-            let (reply, next) = apply(req.op, &mut state, raw, now)?;
-            let data = match next {
+            let result = apply(req.op, batch.deltas(), &mut state, raw, now)?;
+            let data = match result.value {
                 Some(v) => Mutation::Put(key.into(), v),
                 None => Mutation::Delete(key.into()),
             };
             changes.push(Mutation::Put(meta.into(), state.encode()));
             changes.push(data);
             tx.batch_mutate(changes).await.map_err(unavailable)?;
-            Ok(reply)
+            Ok(result.replies)
         }
         .await;
         finish(tx, staged).await
@@ -541,6 +590,99 @@ mod tests {
     }
 
     #[test]
+    fn increments_preserve_ttl_and_individual_overflows() {
+        let mut state = State::default();
+        let max = i64::MAX;
+        let old = Record {
+            expires: 10,
+            value: max.to_string().into_bytes(),
+        }
+        .encode();
+        let result = apply(
+            Operation::IncrBy(1),
+            [-2, 3, 1].into_iter(),
+            &mut state,
+            Some(old),
+            9,
+        )
+        .unwrap();
+        assert_eq!(
+            result.replies,
+            [
+                Err(Error::Overflow),
+                Ok(Reply::Number(max - 2)),
+                Err(Error::Overflow),
+                Ok(Reply::Number(max - 1))
+            ]
+        );
+        assert_eq!(state.revision, 2);
+        assert_eq!(
+            Record::decode(result.value.clone().unwrap())
+                .unwrap()
+                .expires,
+            10
+        );
+        let expired = apply(
+            Operation::IncrBy(-1),
+            [2].into_iter(),
+            &mut state,
+            result.value,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            expired.replies,
+            [Ok(Reply::Number(-1)), Ok(Reply::Number(1))]
+        );
+        assert_eq!(Record::decode(expired.value.unwrap()).unwrap().expires, 0);
+        let bad = Record {
+            expires: 0,
+            value: b"1.2".to_vec(),
+        }
+        .encode();
+        assert!(matches!(
+            apply(
+                Operation::IncrBy(0),
+                [2].into_iter(),
+                &mut state,
+                Some(bad),
+                11
+            ),
+            Err(Error::Integer)
+        ));
+        assert_eq!(state.revision, 4);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn queued_increments_do_not_cross_set_or_delete() {
+        let pd = std::env::var("BIFROST_TEST_PD").unwrap();
+        let db = Store::tikv(vec![pd], Owner::default()).with_cache(8);
+        db.client().await.unwrap();
+        let slot = 1202;
+        let key = b"ordered";
+        let inc = |delta: &[u8]| Request::parse(slot, &[b"BR.INCRBY", key, delta]).unwrap();
+        let set = Request::parse(slot, &[b"BR.SET", key, b"40"]).unwrap();
+        let del = Request::parse(slot, &[b"BR.DEL", key]).unwrap();
+        let lane = &db.lanes[usize::from(slot ^ (u16::from(stripe(key)) << 6))];
+        let head = lane.enter(&set).await;
+        let max = i64::MAX;
+        let (a, b, c, d, e, f, g, ()) = tokio::join!(biased;
+            db.execute(inc(b"9223372036854775807")),db.execute(inc(b"1")),
+            db.execute(inc(b"-1")),db.execute(set),db.execute(inc(b"2")),
+            db.execute(del),db.execute(inc(b"1")),async {drop(head)});
+        assert_eq!(a, Ok(Reply::Number(max)));
+        assert_eq!(b, Err(Error::Overflow));
+        assert_eq!(c, Ok(Reply::Number(max - 1)));
+        assert_eq!(d, Ok(Reply::Ok));
+        assert_eq!(e, Ok(Reply::Number(42)));
+        assert_eq!(f, Ok(Reply::Number(1)));
+        assert_eq!(g, Ok(Reply::Number(1)));
+        assert_eq!(db.status(slot).await.unwrap().revision, 6);
+        assert_eq!(db.grouped(), 2);
+    }
+
+    #[test]
     fn never_acknowledge_a_missing_commit_timestamp() {
         assert_eq!(confirmed(Ok(Some(1))), Ok(()));
         assert_eq!(confirmed::<u64>(Ok(None)), Err(Error::Unknown));
@@ -571,7 +713,7 @@ mod tests {
                 expires: 9,
             })
         };
-        let (_, new) = change(Operation::IncrBy(-1), rec(), 8).unwrap();
+        let (_, new) = change(Operation::IncrBy(-1), rec().as_ref(), 8).unwrap();
         assert_eq!(
             new,
             Some(Record {
@@ -579,7 +721,7 @@ mod tests {
                 expires: 9
             })
         );
-        let (_, new) = change(Operation::IncrBy(5), rec(), 9).unwrap();
+        let (_, new) = change(Operation::IncrBy(5), rec().as_ref(), 9).unwrap();
         assert_eq!(
             new,
             Some(Record {
@@ -588,14 +730,14 @@ mod tests {
             })
         );
         assert_eq!(
-            change(Operation::Del, rec(), 9),
+            change(Operation::Del, rec().as_ref(), 9),
             Ok((Reply::Number(0), None))
         );
         assert_eq!(
             change(Operation::Set(vec![], Some(1)), None, u64::MAX),
             Err(Error::Expiration)
         );
-        let (_, new) = change(Operation::Set(vec![], None), rec(), 8).unwrap();
+        let (_, new) = change(Operation::Set(vec![], None), rec().as_ref(), 8).unwrap();
         assert_eq!(new.unwrap().expires, 0);
     }
 }
