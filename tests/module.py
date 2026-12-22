@@ -1,7 +1,8 @@
 """Black-box tests against real Valkey. Uses only the Python standard library."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import os
+import random
 from pathlib import Path
 import socket
 import sys
@@ -135,6 +136,25 @@ def commands(port):
         assert c("BR.GET", "hot") is None
 
 
+def lost_replies(port):
+    # Wait for admission, not for replies. Drop clients in a deterministic
+    # shuffled order while the hot slot still has writes queued.
+    n = 64
+    with Client(port) as ctrl:
+        assert ctrl("BR.SET", "lost", 0) == "OK"
+        start = ctrl.stats()["bifrost_accepted"]
+        with ExitStack() as stack:
+            clients = [stack.enter_context(Client(port)) for _ in range(n)]
+            random.Random(42).shuffle(clients)
+            for conn in clients:
+                conn.conn.sendall(encode("BR.INCRBY", "lost", 1))
+            wait(lambda: ctrl.stats()["bifrost_accepted"] == start + n)
+        wait(lambda: ctrl.stats()["bifrost_inflight"] == 0)
+        assert ctrl("BR.GET", "lost") == str(n).encode()
+        print("All 64 admitted increments survived discarded replies", ctrl.stats(), flush=True)
+        assert ctrl("MODULE", "UNLOAD", "bifrost") == "OK"
+
+
 def lifecycle():
     # Simulate a PD endpoint accepting TCP connections but returning no RPC reply.
     with socket.socket() as stalled:
@@ -171,6 +191,7 @@ if __name__ == "__main__":
         with valkey(f"pd_endpoints={PD}") as port, Client(port) as client:
             assert client("BR.GET", "hot") == b"200"
             print("Valkey restart with TiKV passed")
+            lost_replies(port)
     else:
         with valkey("backend=memory") as port:
             commands(port)
