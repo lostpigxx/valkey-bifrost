@@ -1,0 +1,177 @@
+//! The only accepted argument shapes. Keep keys and values binary-safe.
+pub const MAX_KEY: usize = 4096;
+pub const MAX_VALUE: usize = 1024 * 1024;
+pub type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    Arguments,
+    TooLarge,
+    Integer,
+    Overflow,
+    Expiration,
+    Corrupt,
+    Fenced,
+    Unavailable,
+    Unknown,
+    Timeout,
+}
+
+impl Error {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::Arguments => "ERR wrong number of arguments or syntax error",
+            Self::TooLarge => "ERR key or value too large",
+            Self::Integer => "ERR value is not an integer or out of range",
+            Self::Overflow => "ERR increment or decrement would overflow",
+            Self::Expiration => "ERR invalid expire time",
+            Self::Corrupt => "ERR invalid Bifrost record",
+            Self::Fenced => "FENCED slot owner or epoch mismatch",
+            Self::Unavailable => "ERR storage unavailable",
+            Self::Unknown => "UNKNOWN write outcome uncertain, do not replay blindly",
+            Self::Timeout => "ERR storage read timeout",
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reply {
+    Ok,
+    Value(Option<Vec<u8>>),
+    Number(i64),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Operation {
+    Get,
+    Set(Vec<u8>, Option<u64>),
+    Del,
+    IncrBy(i64),
+}
+
+#[derive(Debug)]
+pub struct Request {
+    pub(crate) key: Vec<u8>,
+    pub(crate) slot: u16,
+    pub(crate) op: Operation,
+}
+
+pub(crate) fn integer(bytes: &[u8]) -> Result<i64> {
+    if bytes.len() > 20 {
+        return Err(Error::Integer);
+    }
+    let n: i64 = std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .ok_or(Error::Integer)?;
+    if n.to_string().as_bytes() != bytes {
+        return Err(Error::Integer);
+    }
+    Ok(n)
+}
+
+impl Request {
+    // Valkey supplies the slot. The caller must use the same slot for a given key.
+    pub fn parse(slot: u16, args: &[&[u8]]) -> Result<Self> {
+        let [cmd, key, tail @ ..] = args else {
+            return Err(Error::Arguments);
+        };
+        if slot >= 16384 {
+            return Err(Error::Arguments);
+        }
+        if key.len() > MAX_KEY {
+            return Err(Error::TooLarge);
+        }
+        let op = match tail {
+            [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,
+            [] if cmd.eq_ignore_ascii_case(b"BR.DEL") => Operation::Del,
+            [delta] if cmd.eq_ignore_ascii_case(b"BR.INCRBY") => Operation::IncrBy(integer(delta)?),
+            [value, options @ ..] if cmd.eq_ignore_ascii_case(b"BR.SET") => {
+                if value.len() > MAX_VALUE {
+                    return Err(Error::TooLarge);
+                }
+                let ttl_ms = match options {
+                    [] => None,
+                    [ex, seconds] if ex.eq_ignore_ascii_case(b"EX") => {
+                        let n = integer(seconds).map_err(|_| Error::Expiration)?;
+                        if n < 1 {
+                            return Err(Error::Expiration);
+                        }
+                        Some((n as u64).checked_mul(1000).ok_or(Error::Expiration)?)
+                    }
+                    _ => return Err(Error::Arguments),
+                };
+                Operation::Set(value.to_vec(), ttl_ms)
+            }
+            _ => return Err(Error::Arguments),
+        };
+        Ok(Self {
+            slot,
+            key: key.to_vec(),
+            op,
+        })
+    }
+
+    pub fn is_read(&self) -> bool {
+        matches!(self.op, Operation::Get)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn strictly_four_commands() {
+        for args in [
+            &[b"BR.SCAN".as_slice(), b"k"][..],
+            &[b"GET", b"k"],
+            &[b"BR.DEL", b"k", b"other"],
+            &[b"BR.SET", b"k", b"v", b"EX"],
+            &[b"BR.GET"],
+        ] {
+            assert_eq!(Request::parse(0, args).unwrap_err(), Error::Arguments);
+        }
+        for bad in [b"0".as_slice(), b"-1", b"1.1", b"9223372036854775807"] {
+            assert_eq!(
+                Request::parse(1, &[b"BR.SET", b"", b"", b"EX", bad]).unwrap_err(),
+                Error::Expiration
+            );
+        }
+        let r = Request::parse(16383, &[b"br.set", b"\xff\0", b"", b"ex", b"2"]).unwrap();
+        assert_eq!(
+            (r.slot, r.key, r.op),
+            (
+                16383,
+                b"\xff\0".to_vec(),
+                Operation::Set(vec![], Some(2000))
+            )
+        );
+        assert_eq!(
+            Request::parse(0, &[b"BR.GET", &vec![1; MAX_KEY + 1]]).unwrap_err(),
+            Error::TooLarge
+        );
+        assert_eq!(
+            Request::parse(0, &[b"BR.SET", b"k", &vec![1; MAX_VALUE + 1]]).unwrap_err(),
+            Error::TooLarge
+        );
+    }
+    #[test]
+    fn canonical_integer() {
+        for n in [i64::MIN, 0, i64::MAX] {
+            assert_eq!(integer(n.to_string().as_bytes()), Ok(n));
+        }
+        for bad in [
+            b"".as_slice(),
+            b"+1",
+            b"-0",
+            b" 1",
+            b"1 ",
+            b"00",
+            b"01",
+            b"1\0",
+            b"-9223372036854775809",
+        ] {
+            assert_eq!(integer(bad), Err(Error::Integer));
+        }
+    }
+}

@@ -1,0 +1,18 @@
+[package]
+name = "valkey-bifrost"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Four single-key Valkey commands backed by TiKV transactions"
+
+[lib]
+name = "bifrost"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tikv-client = { version = "0.4.0", default-features = false }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+lru = "0.16"
+
+[build-dependencies]
+cc = "1"
