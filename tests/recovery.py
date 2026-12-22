@@ -1,6 +1,7 @@
 """Crash only a locally spawned, disposable TiKV after acknowledged writes."""
 from contextlib import ExitStack
 
+from cross import discarded
 from module import Client, encode, valkey
 from stack import restartable_tikv, wait
 
@@ -19,6 +20,7 @@ def check():
                         assert sorted(client.read() for client in clients) == list(range(1, 65))
                     assert c("BR.GET", key) == c("BR.GET", key) == b"64"
                     assert c.stats()["bifrost_cache_hits"] > 0
+                    keys = discarded(port, c)
                     kv.kill()
                     kv.wait(timeout=10)
                 assert c("BR.GET", key).startswith("-ERR storage")
@@ -26,6 +28,7 @@ def check():
                 wait(lambda: c.stats()["bifrost_inflight"] == 0)
                 with start():
                     wait(lambda: c("BR.GET", key) == b"64")
+                    assert all(c("BR.GET", k) == b"1" for k in keys)
                     assert c("BR.INCRBY", key, 1) == 65
                     assert c("BR.GET", key) == b"65"
                     print("Cached reads failed closed during outage. Acknowledged sequence survived restart.")

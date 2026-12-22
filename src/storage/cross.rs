@@ -14,6 +14,11 @@ pub const MAX_BATCH: usize = 16;
 const MAX_SET: usize = 4096;
 const PARALLEL: usize = 8;
 
+enum Decision {
+    Split,
+    Finished(Vec<Result<Reply>>),
+}
+
 enum Outcome {
     Done(Result<Reply>),
     Single,
@@ -38,6 +43,9 @@ pub(super) struct Pool {
     batches: AtomicU64,
     keys: AtomicU64,
     splits: AtomicU64,
+    isolated: AtomicU64,
+    #[cfg(test)]
+    lose_ack: std::sync::atomic::AtomicBool,
 }
 
 impl Pool {
@@ -49,6 +57,9 @@ impl Pool {
             batches: 0.into(),
             keys: 0.into(),
             splits: 0.into(),
+            isolated: 0.into(),
+            #[cfg(test)]
+            lose_ack: false.into(),
         }
     }
 
@@ -77,12 +88,13 @@ impl Store {
         self
     }
 
-    pub fn cross_stats(&self) -> (u64, u64, u64) {
+    pub fn cross_stats(&self) -> (u64, u64, u64, u64) {
         let pool = &self.cross;
         (
             pool.batches.load(Relaxed),
             pool.keys.load(Relaxed),
             pool.splits.load(Relaxed),
+            pool.isolated.load(Relaxed),
         )
     }
 
@@ -125,14 +137,13 @@ impl Store {
             }
             let result = self.commit_group(client, &group).await;
             match result {
-                Ok(Some(replies)) => {
-                    pool.batches.fetch_add(1, Relaxed);
-                    pool.keys.fetch_add(group.len() as u64, Relaxed);
+                Ok(Decision::Finished(replies)) => {
+                    debug_assert_eq!(group.len(), replies.len());
                     for (m, reply) in group.into_iter().zip(replies) {
-                        let _ = m.send.send(Outcome::Done(Ok(reply)));
+                        let _ = m.send.send(Outcome::Done(reply));
                     }
                 }
-                Ok(None) => {
+                Ok(Decision::Split) => {
                     pool.splits.fetch_add(1, Relaxed);
                     for m in group {
                         let _ = m.send.send(Outcome::Single);
@@ -154,12 +165,8 @@ impl Store {
         }
     }
 
-    // None is only possible before staging, with no transaction left active.
-    async fn commit_group(
-        &self,
-        client: &TransactionClient,
-        group: &[Member],
-    ) -> Result<Option<Vec<Reply>>> {
+    // Split is only possible before staging, with no transaction left active.
+    async fn commit_group(&self, client: &TransactionClient, group: &[Member]) -> Result<Decision> {
         let mut keys: Vec<_> = group
             .iter()
             .flat_map(|m| [m.meta.clone(), m.key.clone()])
@@ -167,7 +174,7 @@ impl Store {
         keys.sort_unstable();
         keys.dedup();
         if keys.len() != 2 * group.len() {
-            return Ok(None);
+            return Ok(Decision::Split);
         }
         let mut tx = begin(client).await?;
         let mut current = match tx.batch_get_for_update(keys).await {
@@ -175,12 +182,18 @@ impl Store {
             Err(e) => {
                 tx.rollback().await.map_err(unavailable)?;
                 return if lock_conflict(&e) {
-                    Ok(None)
+                    Ok(Decision::Split)
                 } else {
                     Err(unavailable(e))
                 };
             }
         };
+        // Only the single-key path can safely initialize an absent stripe
+        // while holding the fallback root. Split before buffering writes.
+        if group.iter().any(|m| !current.contains_key(&m.meta)) {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(Decision::Split);
+        }
         let now = match client.current_timestamp().await {
             Ok(ts) => ts.physical as u64,
             Err(e) => return finish(tx, Err(unavailable(e))).await,
@@ -188,21 +201,50 @@ impl Store {
         let mut mutations = Vec::with_capacity(group.len() * 2);
         let mut replies = Vec::with_capacity(group.len());
         for m in group {
-            let Ok((state, value, reply)) = self.prepare(m, &mut current, now) else {
-                tx.rollback().await.map_err(unavailable)?;
-                return Ok(None);
-            };
-            mutations.push(Mutation::Put(m.meta.clone().into(), state.encode()));
-            mutations.push(Mutation::Put(m.key.clone().into(), value));
+            // All stripes and data keys are distinct and already locked.
+            // Leave failed members locked but unmodified through commit.
+            let reply = self
+                .prepare(m, &mut current, now)
+                .map(|(state, value, reply)| {
+                    mutations.push(Mutation::Put(m.meta.clone().into(), state.encode()));
+                    mutations.push(Mutation::Put(m.key.clone().into(), value));
+                    reply
+                });
             replies.push(reply);
         }
-        // Never split or replay past this point, including missing 1PC acks.
-        let staged = tx
-            .batch_mutate(mutations)
-            .await
-            .map_err(unavailable)
-            .map(|_| Some(replies));
-        finish(tx, staged).await
+        let valid = mutations.len() / 2;
+        self.cross
+            .isolated
+            .fetch_add((group.len() - valid) as u64, Relaxed);
+        if valid == 0 {
+            tx.rollback().await.map_err(unavailable)?;
+            return Ok(Decision::Finished(replies));
+        }
+        // A commit error applies to all candidate writes. Already rejected
+        // commands have no mutations and retain their individual errors.
+        let staged = tx.batch_mutate(mutations).await.map_err(unavailable);
+        let status = finish(tx, staged).await;
+        #[cfg(test)]
+        let status = if self.cross.lose_ack.swap(false, Relaxed) {
+            status.unwrap();
+            Err(Error::Unknown)
+        } else {
+            status
+        };
+        match status {
+            Ok(()) => {
+                self.cross.batches.fetch_add(1, Relaxed);
+                self.cross.keys.fetch_add(valid as u64, Relaxed);
+            }
+            Err(e) => {
+                for reply in &mut replies {
+                    if reply.is_ok() {
+                        *reply = Err(e);
+                    }
+                }
+            }
+        }
+        Ok(Decision::Finished(replies))
     }
 
     fn prepare(
@@ -211,8 +253,6 @@ impl Store {
         current: &mut Map,
         now: u64,
     ) -> Result<(State, Vec<u8>, Reply)> {
-        // An unmaterialized stripe must take the root lock via the single
-        // path. It cannot assume default ownership even if the key is new.
         let raw = current.remove(&member.meta).ok_or(Error::Unavailable)?;
         let mut state = State::decode(Some(raw))?;
         state.check(self.owner)?;
@@ -294,7 +334,7 @@ mod tests {
         assert_eq!(first, Ok(Reply::Number(7)));
         assert_eq!(second, Ok(Reply::Ok));
         assert_eq!(third, Ok(Reply::Number(8)));
-        assert_eq!(db.cross_stats(), (1, 2, 0));
+        assert_eq!(db.cross_stats(), (1, 2, 0, 0));
         assert_eq!(db.status(a).await.unwrap().revision, 3);
         assert_eq!(db.status(b).await.unwrap().revision, 2);
         for (slot, val) in [(a, b"8".as_slice()), (b, b"after")] {
@@ -359,5 +399,108 @@ mod tests {
         assert_eq!(db.status(a).await.unwrap().revision, 2);
         assert_eq!(db.status(b).await.unwrap().revision, 1);
         assert_eq!(db.status(c).await.unwrap().revision, 1);
+        assert_eq!(db.cross_stats(), (0, 0, 1, 0));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn isolate_bad_number_overflow_and_revoked_writer_without_bumping_versions() {
+        let db = store();
+        let (bad, full, revoked, good) = (1217, 1218, 1219, 1220);
+        for (slot, value) in [
+            (bad, b"x".as_slice()),
+            (full, b"9223372036854775807"),
+            (revoked, b"4"),
+            (good, b"8"),
+        ] {
+            db.execute(set(slot, value)).await.unwrap();
+        }
+        db.transfer(revoked, 2).await.unwrap();
+        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let (a, b, c, d, ()) = tokio::join!(biased;
+            db.execute(inc(bad)),db.execute(inc(full)),db.execute(inc(revoked)),
+            db.execute(inc(good)),async {drop(held)});
+        assert_eq!(a, Err(Error::Integer));
+        assert_eq!(b, Err(Error::Overflow));
+        assert_eq!(c, Err(Error::Fenced));
+        assert_eq!(d, Ok(Reply::Number(9)));
+        assert_eq!(db.cross_stats(), (1, 1, 0, 3));
+        for slot in [bad, full, revoked] {
+            assert_eq!(db.status(slot).await.unwrap().revision, 1);
+        }
+        assert_eq!(db.status(good).await.unwrap().revision, 2);
+        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let (a, b, ()) =
+            tokio::join!(biased; db.execute(inc(bad)),db.execute(inc(full)),async {drop(held)});
+        assert_eq!(a, Err(Error::Integer));
+        assert_eq!(b, Err(Error::Overflow));
+        assert_eq!(db.cross_stats(), (1, 1, 0, 5));
+        assert_eq!(
+            db.execute(request(bad, Operation::Get)).await,
+            Ok(Reply::Value(Some(b"x".to_vec())))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn hidden_commit_ack_never_authorizes_replay() {
+        let db = store();
+        let (a, b, bad) = (1221, 1222, 1223);
+        db.execute(set(a, b"0")).await.unwrap();
+        db.execute(set(b, b"0")).await.unwrap();
+        db.execute(set(bad, b"x")).await.unwrap();
+        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        db.cross.lose_ack.store(true, Relaxed);
+        let (first, second, invalid, ()) = tokio::join!(biased;
+            db.execute(inc(a)),db.execute(inc(b)),db.execute(inc(bad)),async {drop(held)});
+        assert_eq!(first, Err(Error::Unknown));
+        assert_eq!(second, Err(Error::Unknown));
+        assert_eq!(invalid, Err(Error::Integer));
+        assert_eq!(db.cross_stats(), (0, 0, 0, 1));
+        for slot in [a, b] {
+            assert_eq!(
+                db.execute(request(slot, Operation::Get)).await,
+                Ok(Reply::Value(Some(b"1".to_vec())))
+            );
+            assert_eq!(db.status(slot).await.unwrap().revision, 2);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn batch_limits_and_cancelled_waiters() {
+        let db = store().with_write_batch(2);
+        let (a, b, c) = (1224, 1225, 1226);
+        for slot in [a, b, c] {
+            db.execute(set(slot, b"0")).await.unwrap();
+        }
+        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let (a1, b1, c1, ()) = tokio::join!(biased;
+            db.execute(inc(a)),db.execute(inc(b)),db.execute(inc(c)),async{drop(held)});
+        for reply in [a1, b1, c1] {
+            assert_eq!(reply, Ok(Reply::Number(1)));
+        }
+        assert_eq!(db.cross_stats(), (1, 2, 0, 0));
+        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let mut lead = Box::pin(db.execute(inc(a)));
+        let mut follower = Box::pin(db.execute(inc(b)));
+        tokio::select! {
+            biased;
+            _=&mut lead=>panic!(),
+            _=&mut follower=>panic!(),
+            _=std::future::ready(())=>{}
+        }
+        drop(follower);
+        drop(held);
+        assert_eq!(lead.await, Ok(Reply::Number(2)));
+        assert_eq!(db.execute(inc(b)).await, Ok(Reply::Number(2)));
+        assert_eq!(db.cross_stats(), (1, 2, 0, 0));
+        let off = store().with_write_batch(1);
+        let _held = off.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(3), off.execute(inc(c)))
+            .await
+            .unwrap();
+        assert_eq!(result, Ok(Reply::Number(2)));
+        assert_eq!(off.cross_stats(), (0, 0, 0, 0));
     }
 }

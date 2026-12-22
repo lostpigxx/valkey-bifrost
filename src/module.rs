@@ -340,10 +340,11 @@ extern "C" fn bf_metrics(ctx: Ptr) {
                 let (hits, loads, joined) = s.store.cache_stats();
                 bf_metric(ctx, c"read_snapshots".as_ptr(), s.store.read_snapshots());
                 bf_metric(ctx, c"grouped".as_ptr(), s.store.grouped());
-                let (batches, keys, splits) = s.store.cross_stats();
+                let (batches, keys, splits, isolated) = s.store.cross_stats();
                 bf_metric(ctx, c"cross_batches".as_ptr(), batches);
                 bf_metric(ctx, c"cross_keys".as_ptr(), keys);
                 bf_metric(ctx, c"cross_splits".as_ptr(), splits);
+                bf_metric(ctx, c"cross_isolated".as_ptr(), isolated);
                 bf_metric(ctx, c"cache_hits".as_ptr(), hits);
                 bf_metric(ctx, c"cache_loads".as_ptr(), loads);
                 bf_metric(ctx, c"cache_joined".as_ptr(), joined);

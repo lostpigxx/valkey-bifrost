@@ -2,11 +2,12 @@
 import json
 import urllib.request
 
+from cross import mixed
 from module import Client, valkey
 from stack import tikv, wait
 
 
-def check(pd):
+def split(pd):
     # The split is local to this throwaway PD. Prefix 02 separates metadata
     # from data. TiKV region boundaries use memcomparable key encoding.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -19,15 +20,24 @@ def check(pd):
             return json.load(response)
 
     boundary = "0200000000000000F8"
+
+    def separated():
+        return any(r["start_key"].upper() == boundary for r in api("regions")["regions"])
+
+    assert api("regions")["count"] == 1
+    api("config", {"max-replicas": 1})
+    api("regions/split", {"split_keys": [boundary]})
+    wait(separated)
+    return separated
+
+
+def check(pd):
     with valkey(f"pd_endpoints={pd}", "cache_entries=16") as port, Client(port) as c:
         key = "{region}n"
         assert c("BR.SET", key, 0) == "OK"
         assert c("BR.INCRBY", key, 1) == 1
         assert c("BR.GET", key) == c("BR.GET", key) == b"1"
-        assert api("regions")["count"] == 1
-        api("config", {"max-replicas": 1})
-        api("regions/split", {"split_keys": [boundary]})
-        wait(lambda: any(r["start_key"].upper() == boundary for r in api("regions")["regions"]))
+        separated = split(pd)
         for i in range(2, 52):
             assert c("BR.INCRBY", key, 1) == i
             assert c("BR.GET", key) == str(i).encode()
@@ -40,6 +50,8 @@ def check(pd):
         assert c("BR.DEL", key) == 1
         assert c("BR.GET", key) is None
         assert c.stats()["bifrost_errors"] == 0
+        mixed(port)
+        assert separated()
         print("Region split, cross-Region writes, read-after-write and deletion passed")
 
 

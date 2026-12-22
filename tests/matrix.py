@@ -44,7 +44,10 @@ def trial(ctrl, port, case, backend, index, scale):
     slots = {binascii.crc_hqx(("same" if layout == "tag" else key).encode(), 0) % 16384
              for key in keys}
     assert len(slots) == (1024 if layout == "spread" else 1)
-    seed(port, keys, 0 if op == "incr" else "x" * 256)
+    counter = op in ("incr", "invalid")
+    seed(port, keys, 0 if counter else "x" * 256)
+    if op == "invalid":
+        seed(port, keys[::5], "bad")
     before = ctrl.stats()
     count = max(1, round(n * scale / clients))
     p = subprocess.run([LOAD, str(port), str(clients), str(count), op],
@@ -52,9 +55,10 @@ def trial(ctrl, port, case, backend, index, scale):
     result = json.loads(p.stdout)
     after = ctrl.stats()
     diff = {k.removeprefix("bifrost_"): v - before[k] for k, v in after.items()}
-    assert diff["errors"] == diff["timeouts"] == diff["rejected"] == 0, diff
+    assert diff["errors"] == result.get("expected_errors", 0), diff
+    assert diff["timeouts"] == diff["rejected"] == 0, diff
     # The native driver issues a final GET for every counter after stopping its clock.
-    assert diff["accepted"] == clients * count + (len(keys) if op == "incr" else 0), diff
+    assert diff["accepted"] == clients * count + (len(keys) if counter else 0), diff
     row = dict(backend=backend, run=index, layout=layout, keys=len(keys),
                slots=len(slots), op=op, clients=clients, **result)
     if "grouped" in diff:
@@ -62,11 +66,13 @@ def trial(ctrl, port, case, backend, index, scale):
     if "cross_batches" in diff:
         for k in ("cross_batches", "cross_keys", "cross_splits"):
             row[k] = diff[k]
-        if result.get("write") and backend != "memory":
+        if "cross_isolated" in diff:
+            row["cross_isolated"] = diff["cross_isolated"]
+        if result.get("write") and backend != "memory" and op != "invalid":
             row["transactions"] = (result["write"]["n"] - diff["grouped"]
                                    - diff["cross_keys"] + diff["cross_batches"])
             assert 0 < row["transactions"] <= result["write"]["n"]
-    if "read_snapshots" in diff and op != "incr":
+    if "read_snapshots" in diff and not counter:
         row["read_snapshots"] = diff["read_snapshots"]
         row["cache_hits"] = diff["cache_hits"]
         row["cache_loads"] = diff["cache_loads"]

@@ -48,7 +48,8 @@ fn main() {
     let port = args[1].parse().unwrap();
     let clients: usize = args[2].parse().unwrap();
     let count: usize = args[3].parse().unwrap();
-    let incr = args[4] == "incr";
+    let invalid = args[4] == "invalid";
+    let incr = args[4] == "incr" || invalid;
     let reads: usize = if incr { 0 } else { args[4].parse().unwrap() };
     let keys: Vec<_> = io::stdin().lock().lines().map(|l| l.unwrap()).collect();
     assert!(clients > 0 && count > 0 && !keys.is_empty() && reads <= 100);
@@ -98,6 +99,9 @@ fn main() {
                             );
                             assert_eq!(&data[256..], b"\r\n");
                             0
+                        } else if invalid && idx.is_multiple_of(5) {
+                            assert_eq!(line, "-ERR value is not an integer or out of range\r\n");
+                            0
                         } else if incr {
                             assert!(line.starts_with(':'), "{line}");
                             line[1..].trim_end().parse::<usize>().unwrap()
@@ -120,6 +124,7 @@ fn main() {
     let seconds = (to - from).as_secs_f64();
     let mut read_times = vec![];
     let mut write_times = vec![];
+    let mut expected_errors = 0;
     let mut seq = vec![vec![]; keys.len()];
     for (_, _, samples) in groups {
         for (ns, read, k, n) in samples {
@@ -128,7 +133,9 @@ fn main() {
             } else {
                 write_times.push(ns)
             }
-            if incr {
+            if invalid && k.is_multiple_of(5) {
+                expected_errors += 1;
+            } else if incr {
                 seq[k].push(n);
             }
         }
@@ -145,13 +152,20 @@ fn main() {
             assert!(head.starts_with('$') && head != "$-1\r\n", "{head}");
             let mut result = String::new();
             c.read_line(&mut result).unwrap();
-            assert_eq!(result, format!("{}\r\n", values.len()));
+            if invalid && idx.is_multiple_of(5) {
+                assert_eq!(result, "bad\r\n");
+            } else {
+                assert_eq!(result, format!("{}\r\n", values.len()));
+            }
         }
     }
     print!(
         r#"{{"elapsed_s":{seconds:.6},"ops_s":{:.1}"#,
         (count * clients) as f64 / seconds
     );
+    if invalid {
+        print!(r#","expected_errors":{expected_errors}"#);
+    }
     stats("read", read_times);
     stats("write", write_times);
     println!("}}");
