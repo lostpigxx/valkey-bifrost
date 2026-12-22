@@ -87,11 +87,12 @@ python3 tests/stack.py cargo test --locked -- --ignored
 python3 tests/stack.py python3 tests/module.py
 python3 tests/stack.py python3 tests/cluster.py
 python3 tests/regions.py
+python3 tests/recovery.py
 python3 tests/stack.py python3 tests/bench.py
 python3 tests/stack.py python3 tests/bench.py --counter --clients 100 --count 1000
 ```
 
-`tests/stack.py` 启动绑定回环地址的临时 PD 和 TiKV，测试完成后自动关闭并清理数据。不要把 `BIFROST_TEST_PD` 手动指向已有环境，测试会写入数据并修改槽位归属。
+`tests/stack.py` 启动绑定回环地址的临时 PD 和 TiKV，测试完成后自动关闭并清理数据。`regions.py` 和 `recovery.py` 自建临时栈，分别测试 Region 切分和终止临时 TiKV 后的恢复。不要把 `BIFROST_TEST_PD` 手动指向已有环境，测试会写入数据并修改槽位归属。
 
 ### 本次本机验证
 

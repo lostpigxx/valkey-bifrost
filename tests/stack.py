@@ -63,18 +63,29 @@ def healthy(url):
 
 
 @contextlib.contextmanager
-def tikv():
+def restartable_tikv():
     pd, peer, kv, status = ports(4)
     addr = f"{HOST}:{pd}"
     with server(["pd-server", f"--client-urls=http://{addr}",
                  f"--peer-urls=http://{HOST}:{peer}", "--data-dir=data",
                  "--log-level=warn"]) as p:
         wait(lambda: healthy(f"http://{addr}/pd/api/v1/health"), p)
-        with server(["tikv-server", f"--pd={addr}", f"--addr={HOST}:{kv}",
-                     f"--status-addr={HOST}:{status}", "--data-dir=data",
-                     "--log-level=warn"]) as k:
-            wait(lambda: healthy(f"http://{HOST}:{status}/status"), k)
-            yield addr
+        with tempfile.TemporaryDirectory(prefix="bifrost-kv-") as data:
+            @contextlib.contextmanager
+            def start():
+                with server(["tikv-server", f"--pd={addr}", f"--addr={HOST}:{kv}",
+                             f"--status-addr={HOST}:{status}", f"--data-dir={data}",
+                             "--log-level=warn"]) as k:
+                    wait(lambda: healthy(f"http://{HOST}:{status}/status"), k)
+                    yield k
+
+            yield addr, start
+
+
+@contextlib.contextmanager
+def tikv():
+    with restartable_tikv() as (addr, start), start():
+        yield addr
 
 
 if __name__ == "__main__":
