@@ -3,3 +3,4 @@ pub mod protocol;
 mod record;
 pub mod storage;
 pub use record::Owner;
+mod module;

@@ -1,0 +1,351 @@
+//! Main-thread-only Valkey handles. Tokio receives owned requests and numeric IDs.
+use crate::{
+    protocol::{Error, Reply, Request, Result},
+    storage::Store,
+    Owner,
+};
+use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::{c_char, c_int, c_void, CString},
+    io::{self, Read, Write},
+    os::{fd::AsRawFd, unix::net::UnixStream},
+    slice,
+    sync::{mpsc, Arc},
+    time::Duration,
+};
+use tokio::runtime::{Builder, Runtime};
+
+type Ptr = *mut c_void;
+type Answer = Result<Reply>;
+
+unsafe extern "C" {
+    fn bf_init(ctx: Ptr) -> c_int;
+    fn bf_register(ctx: Ptr, fd: c_int) -> c_int;
+    fn bf_unregister(fd: c_int) -> c_int;
+    fn bf_arg(s: Ptr, len: *mut usize) -> *const u8;
+    fn bf_block(ctx: Ptr, timeout_ms: i64) -> Ptr;
+    fn bf_complete(bc: Ptr, result: Ptr);
+    fn bf_error(ctx: Ptr, message: *const c_char) -> c_int;
+    fn bf_ok(ctx: Ptr) -> c_int;
+    fn bf_null(ctx: Ptr) -> c_int;
+    fn bf_number(ctx: Ptr, n: i64) -> c_int;
+    fn bf_bytes(ctx: Ptr, bytes: *const u8, len: usize) -> c_int;
+    fn bf_metric(ctx: Ptr, name: *const c_char, value: u64);
+}
+
+struct Config {
+    pd: Vec<String>,
+    owner: Owner,
+    memory: bool,
+    workers: usize,
+    limit: usize,
+    deadline: Duration,
+}
+
+fn bounded<T: std::str::FromStr + Ord>(v: &str, min: T, max: T) -> Option<T> {
+    v.parse().ok().filter(|n| *n >= min && *n <= max)
+}
+
+impl Config {
+    fn parse(args: &[&[u8]]) -> Option<Self> {
+        let mut cfg = Self {
+            pd: vec!["127.0.0.1:2379".into()],
+            owner: Owner::default(),
+            memory: false,
+            workers: 4,
+            limit: 256,
+            deadline: Duration::from_secs(5),
+        };
+        let mut seen = std::collections::HashSet::new();
+        for arg in args {
+            let (k, v) = std::str::from_utf8(arg).ok()?.split_once('=')?;
+            if !seen.insert(k) {
+                return None;
+            }
+            match k {
+                "backend" => {
+                    cfg.memory = match v {
+                        "memory" => true,
+                        "tikv" => false,
+                        _ => return None,
+                    }
+                }
+                "pd_endpoints" if v.split(',').all(|s| !s.is_empty()) => {
+                    cfg.pd = v.split(',').map(str::to_owned).collect()
+                }
+                "owner" => cfg.owner.id = bounded(v, 1, u64::MAX)?,
+                "epoch" => cfg.owner.epoch = bounded(v, 1, u64::MAX)?,
+                "worker_threads" => cfg.workers = bounded(v, 1, 128)?,
+                "max_inflight" => cfg.limit = bounded(v, 1, 4096)?,
+                "timeout_ms" => cfg.deadline = Duration::from_millis(bounded(v, 1, 120_000)?),
+                _ => return None,
+            }
+        }
+        if cfg.memory && (cfg.owner != Owner::default() || seen.contains("pd_endpoints")) {
+            return None;
+        }
+        Some(cfg)
+    }
+}
+
+struct Completion {
+    id: u64,
+    answer: Answer,
+    timeout: bool,
+}
+
+#[derive(Clone)]
+struct Sender {
+    queue: mpsc::Sender<Completion>,
+    notify: Arc<UnixStream>,
+}
+
+impl Sender {
+    fn send(&self, job: Completion) {
+        if self.queue.send(job).is_err() {
+            return;
+        }
+        // Enqueue before signalling. A full socket already has a wakeup pending.
+        loop {
+            match (&*self.notify).write(&[1]) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                _ => break,
+            }
+        }
+    }
+}
+
+struct Service {
+    store: Arc<Store>,
+    runtime: Runtime,
+    send: Sender,
+    recv: mpsc::Receiver<Completion>,
+    wakeup: UnixStream,
+    pending: HashMap<u64, Ptr>,
+    limit: usize,
+    deadline: Duration,
+    next: u64,
+    rejected: u64,
+    timeouts: u64,
+    errors: u64,
+}
+
+thread_local! {
+    static MODULE: RefCell<Option<Service>> = const { RefCell::new(None) };
+}
+
+impl Service {
+    fn new(cfg: Config) -> io::Result<Self> {
+        let (wakeup, notify) = UnixStream::pair()?;
+        wakeup.set_nonblocking(true)?;
+        notify.set_nonblocking(true)?;
+        let (queue, recv) = mpsc::channel();
+        let store = if cfg.memory {
+            Store::memory()
+        } else {
+            Store::tikv(cfg.pd, cfg.owner)
+        };
+        let runtime = Builder::new_multi_thread()
+            .worker_threads(cfg.workers)
+            .thread_name("bifrost-io")
+            .enable_all()
+            .build()?;
+        Ok(Self {
+            store: Arc::new(store),
+            runtime,
+            send: Sender {
+                queue,
+                notify: Arc::new(notify),
+            },
+            recv,
+            wakeup,
+            pending: HashMap::new(),
+            limit: cfg.limit,
+            deadline: cfg.deadline,
+            next: 0,
+            rejected: 0,
+            timeouts: 0,
+            errors: 0,
+        })
+    }
+
+    fn submit(&mut self, ctx: Ptr, slot: u16, args: &[&[u8]]) -> c_int {
+        if self.pending.len() >= self.limit {
+            self.rejected += 1;
+            return error(ctx, "BUSY Bifrost request limit reached");
+        }
+        let req = match Request::parse(slot, args) {
+            Ok(req) => req,
+            Err(e) => return error(ctx, e.message()),
+        };
+        let deadline = tokio::time::Instant::now() + self.deadline;
+        // The server-side watchdog also handles CLIENT UNBLOCK TIMEOUT.
+        let bc = unsafe { bf_block(ctx, self.deadline.as_millis() as i64 + 100) };
+        if bc.is_null() {
+            return error(ctx, "ERR cannot block client");
+        }
+        self.next = self.next.wrapping_add(1);
+        let id = self.next;
+        self.pending.insert(id, bc);
+        let store = self.store.clone();
+        let send = self.send.clone();
+        let timeout_err = if req.is_read() {
+            Error::Timeout
+        } else {
+            Error::Unknown
+        };
+        let task = self
+            .runtime
+            .spawn(async move { tokio::time::timeout_at(deadline, store.execute(req)).await });
+        // Observe task panics too. Each successfully blocked client produces
+        // exactly one completion, even when the client has already gone away.
+        self.runtime.spawn(async move {
+            let (answer, timeout) = match task.await {
+                Ok(Ok(answer)) => (answer, false),
+                Ok(Err(_)) => (Err(timeout_err), true),
+                Err(_) => (Err(Error::Unknown), false),
+            };
+            send.send(Completion {
+                id,
+                answer,
+                timeout,
+            });
+        });
+        0
+    }
+
+    fn drain(&mut self) {
+        let mut buf = [0; 4096];
+        let _ = self.wakeup.read(&mut buf);
+        while let Ok(job) = self.recv.try_recv() {
+            if let Some(bc) = self.pending.remove(&job.id) {
+                self.timeouts += u64::from(job.timeout);
+                self.errors += u64::from(job.answer.is_err());
+                // Valkey owns this Box until its free_privdata callback.
+                unsafe { bf_complete(bc, Box::into_raw(Box::new(job.answer)).cast()) }
+            }
+        }
+    }
+}
+
+// All argv pointers belong to Valkey until the calling callback returns.
+unsafe fn arguments<'a>(argv: *const Ptr, argc: c_int) -> Vec<&'a [u8]> {
+    if argc <= 0 {
+        return vec![];
+    }
+    unsafe { slice::from_raw_parts(argv, argc as usize) }
+        .iter()
+        .map(|s| {
+            let mut len = 0;
+            let ptr = unsafe { bf_arg(*s, &mut len) };
+            if len == 0 {
+                &[][..]
+            } else {
+                unsafe { slice::from_raw_parts(ptr, len) }
+            }
+        })
+        .collect()
+}
+
+fn error(ctx: Ptr, msg: &'static str) -> c_int {
+    let s = CString::new(msg).expect("static message without NUL");
+    unsafe { bf_error(ctx, s.as_ptr()) }
+}
+
+#[no_mangle]
+unsafe extern "C" fn ValkeyModule_OnLoad(ctx: Ptr, argv: *const Ptr, argc: c_int) -> c_int {
+    if unsafe { bf_init(ctx) } != 0 {
+        return 1;
+    }
+    let Some(config) = Config::parse(&unsafe { arguments(argv, argc) }) else {
+        eprintln!("bifrost: invalid module options");
+        return 1;
+    };
+    let Ok(service) = Service::new(config) else {
+        return 1;
+    };
+    if unsafe { bf_register(ctx, service.wakeup.as_raw_fd()) } != 0 {
+        return 1;
+    }
+    MODULE.with(|m| *m.borrow_mut() = Some(service));
+    0
+}
+
+#[no_mangle]
+extern "C" fn ValkeyModule_OnUnload(_: Ptr) -> c_int {
+    MODULE.with(|m| {
+        let mut slot = m.borrow_mut();
+        if let Some(s) = slot.as_ref() {
+            if !s.pending.is_empty() || unsafe { bf_unregister(s.wakeup.as_raw_fd()) } != 0 {
+                return 1;
+            }
+        }
+        drop(slot.take());
+        0
+    })
+}
+
+#[no_mangle]
+unsafe extern "C" fn bf_submit(ctx: Ptr, slot: u32, argv: *const Ptr, argc: c_int) -> c_int {
+    MODULE.with(|m| match m.borrow_mut().as_mut() {
+        Some(s) => s.submit(ctx, slot as u16, &unsafe { arguments(argv, argc) }),
+        None => error(ctx, "ERR module unavailable"),
+    })
+}
+
+#[no_mangle]
+extern "C" fn bf_ready() {
+    MODULE.with(|m| {
+        if let Some(s) = m.borrow_mut().as_mut() {
+            s.drain()
+        }
+    });
+}
+
+#[no_mangle]
+unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
+    // Valkey invokes this before bf_free, and only for connected clients.
+    unsafe {
+        match &*result.cast::<Answer>() {
+            Ok(Reply::Ok) => bf_ok(ctx),
+            Ok(Reply::Value(None)) => bf_null(ctx),
+            Ok(Reply::Value(Some(v))) => bf_bytes(ctx, v.as_ptr(), v.len()),
+            Ok(Reply::Number(n)) => bf_number(ctx, *n),
+            Err(e) => error(ctx, e.message()),
+        }
+    }
+}
+
+#[no_mangle]
+unsafe extern "C" fn bf_free(result: Ptr) {
+    unsafe { drop(Box::from_raw(result.cast::<Answer>())) }
+}
+
+#[no_mangle]
+extern "C" fn bf_metrics(ctx: Ptr) {
+    MODULE.with(|m| {
+        if let Some(s) = m.borrow().as_ref() {
+            unsafe {
+                bf_metric(ctx, c"inflight".as_ptr(), s.pending.len() as u64);
+                bf_metric(ctx, c"accepted".as_ptr(), s.next);
+                bf_metric(ctx, c"rejected".as_ptr(), s.rejected);
+                bf_metric(ctx, c"timeouts".as_ptr(), s.timeouts);
+                bf_metric(ctx, c"errors".as_ptr(), s.errors);
+            }
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn config_limits() {
+        assert!(!Config::parse(&[]).unwrap().memory);
+        assert!(Config::parse(&[b"backend=memory", b"timeout_ms=0"]).is_none());
+        assert!(Config::parse(&[b"backend=memory", b"owner=2"]).is_none());
+        assert!(Config::parse(&[b"owner=2", b"owner=1"]).is_none());
+        assert!(Config::parse(&[b"pd_endpoint=typo"]).is_none());
+    }
+}
