@@ -1,7 +1,7 @@
-//! Slot metadata is the lock shared by data writers and the handoff tool.
+//! Writers lock one stripe. Handoff locks all stripes, including absent ones.
 use crate::cache::Cache;
 use crate::protocol::{integer, Error, Operation, Reply, Request, Result};
-use crate::record::{data_key, slot_key, Owner, Record, State};
+use crate::record::{data_key, slot_key, stripe, stripe_key, stripes, Owner, Record, State};
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tikv_client::transaction::Mutation;
@@ -22,7 +22,7 @@ pub struct Store {
     backend: Backend,
     cache: Option<Cache>,
     owner: Owner,
-    // Local admission only. TiKV also serializes other processes on the slot record.
+    // Local admission only. TiKV also serializes other processes on each stripe.
     lanes: Vec<Mutex<()>>,
 }
 
@@ -87,6 +87,38 @@ fn visible(raw: Option<Vec<u8>>, now: u64) -> Result<Reply> {
     ))
 }
 
+// The root retains the v1 revision. Each stripe starts at that revision,
+// so the sum of deltas gives the logical count without a global write lock.
+struct Authority {
+    root: State,
+    active: Vec<(Vec<u8>, State)>,
+    total: State,
+}
+
+impl Authority {
+    fn decode(slot: u16, mut values: Map) -> Result<Self> {
+        let root = State::root(values.remove(&slot_key(slot)))?;
+        let mut total = root;
+        let mut active = Vec::with_capacity(values.len());
+        for (key, raw) in values {
+            let state = State::decode(Some(raw))?;
+            if state.owner != root.owner || state.revision <= root.revision {
+                return Err(Error::Corrupt);
+            }
+            total.revision = total
+                .revision
+                .checked_add(state.revision - root.revision)
+                .ok_or(Error::Overflow)?;
+            active.push((key, state));
+        }
+        Ok(Self {
+            root,
+            active,
+            total,
+        })
+    }
+}
+
 impl Store {
     pub fn memory() -> Self {
         Self::new(Backend::Memory(Mutex::new(Map::new())), Owner::default())
@@ -141,38 +173,52 @@ impl Store {
         let client = self.client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
         let mut snapshot = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
-        State::decode(snapshot.get(slot_key(slot)).await.map_err(unavailable)?)
+        let mut keys = stripes(slot);
+        keys.push(slot_key(slot));
+        let values = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
+        Ok(Authority::decode(slot, values)?.total)
     }
 
     /// Called only by a coordinator with the expected owner and epoch.
-    /// Each transition uses the same first lock as every data mutation.
+    /// Update every materialized stripe and the fallback root atomically.
     pub async fn transfer(&self, slot: u16, next_id: u64) -> Result<State> {
         if slot >= 16384 || next_id == 0 || next_id == self.owner.id {
             return Err(Error::Arguments);
         }
         let epoch = self.owner.epoch.checked_add(1).ok_or(Error::Overflow)?;
-        let meta = slot_key(slot);
-        let (mut tx, mut values) = lock_current(self.client().await?, vec![meta.clone()]).await?;
+        let owner = Owner { id: next_id, epoch };
+        let (mut tx, values) = lock_current(self.client().await?, slot, None).await?;
         let staged = async {
-            let mut state = State::decode(values.remove(&meta))?;
-            state.check(self.owner)?;
-            state.owner = Owner { id: next_id, epoch };
-            tx.put(meta, state.encode())
-                .await
-                .map(|_| state)
-                .map_err(unavailable)
+            let authority = Authority::decode(slot, values)?;
+            authority.root.check(self.owner)?;
+            let root = State {
+                owner,
+                ..authority.root
+            };
+            let mut changes = vec![Mutation::Put(slot_key(slot).into(), root.encode_root())];
+            for (k, state) in authority.active {
+                changes.push(Mutation::Put(k.into(), State { owner, ..state }.encode()));
+            }
+            tx.batch_mutate(changes).await.map_err(unavailable)?;
+            Ok(State {
+                owner,
+                ..authority.total
+            })
         }
         .await;
         finish(tx, staged).await
     }
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
-        let meta = slot_key(req.slot);
+        let id = stripe(&req.key);
+        let meta = stripe_key(req.slot, id);
         let key = data_key(req.slot, &req.key);
         let _guard = if req.is_read() {
             None
         } else {
-            Some(self.lanes[req.slot as usize].lock().await)
+            // Bound local mutex memory. Hash collisions only reduce concurrency.
+            let lane = usize::from(req.slot ^ (u16::from(id) << 6));
+            Some(self.lanes[lane].lock().await)
         };
         if let Backend::Memory(store) = &self.backend {
             let mut db = store.lock().await;
@@ -206,7 +252,15 @@ impl Store {
             let now = ts.physical as u64;
             let mut snapshot =
                 client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
-            let state = State::decode(snapshot.get(meta).await.map_err(unavailable)?)?;
+            let state = match snapshot.get(meta).await.map_err(unavailable)? {
+                Some(raw) => State::decode(Some(raw))?,
+                None => State::root(
+                    snapshot
+                        .get(slot_key(req.slot))
+                        .await
+                        .map_err(unavailable)?,
+                )?,
+            };
             state.check(self.owner)?;
             if let Some(cache) = &self.cache {
                 return cache
@@ -218,10 +272,19 @@ impl Store {
             return visible(snapshot.get(key).await.map_err(unavailable)?, now);
         }
 
-        let (mut tx, mut values) = lock_current(client, vec![meta.clone(), key.clone()]).await?;
+        let (mut tx, mut values) = lock_current(client, req.slot, Some((&meta, &key))).await?;
         let staged = async {
             // A snapshot get here could predate the transaction that just released the slot.
-            let mut state = State::decode(values.remove(&meta))?;
+            let mut changes = Vec::with_capacity(3);
+            let mut state = match values.remove(&meta) {
+                Some(raw) => State::decode(Some(raw))?,
+                None => {
+                    let root = slot_key(req.slot);
+                    let state = State::root(values.remove(&root))?;
+                    changes.push(Mutation::Put(root.into(), state.encode_root()));
+                    state
+                }
+            };
             state.check(self.owner)?;
             let raw = values.remove(&key);
             let now = client
@@ -234,9 +297,9 @@ impl Store {
                 Some(v) => Mutation::Put(key.into(), v),
                 None => Mutation::Delete(key.into()),
             };
-            tx.batch_mutate([Mutation::Put(meta.into(), state.encode()), data])
-                .await
-                .map_err(unavailable)?;
+            changes.push(Mutation::Put(meta.into(), state.encode()));
+            changes.push(data);
+            tx.batch_mutate(changes).await.map_err(unavailable)?;
             Ok(reply)
         }
         .await;
@@ -279,14 +342,32 @@ fn by_key(pairs: impl IntoIterator<Item = KvPair>) -> Map {
 
 async fn lock_current(
     client: &TransactionClient,
-    keys: Vec<Vec<u8>>,
+    slot: u16,
+    target: Option<(&[u8], &[u8])>,
 ) -> Result<(Transaction, Map)> {
+    let keys = match target {
+        Some((stripe, data)) => vec![stripe.to_vec(), data.to_vec()],
+        None => stripes(slot),
+    };
     // Another process may commit between fetching for_update_ts and taking the
     // first lock. Only this pre-mutation conflict can restart the transaction.
     for attempt in 0..=12 {
         let mut tx = begin(client).await?;
-        match tx.batch_get_for_update(keys.clone()).await {
-            Ok(pairs) => return Ok((tx, by_key(pairs))),
+        let locked = async {
+            let mut values = by_key(tx.batch_get_for_update(keys.clone()).await?);
+            // Always lock stripes before the root, even during handoff.
+            // An absent stripe must inherit the latest root, never default 1/1.
+            if target.is_none_or(|(stripe, _)| !values.contains_key(stripe)) {
+                let root = slot_key(slot);
+                if let Some(raw) = tx.get_for_update(root.clone()).await? {
+                    values.insert(root, raw);
+                }
+            }
+            Ok(values)
+        }
+        .await;
+        match locked {
+            Ok(values) => return Ok((tx, values)),
             Err(e) => {
                 let _ = tx.rollback().await;
                 if !lock_conflict(&e) {
@@ -334,10 +415,15 @@ mod tests {
         let old = Store::tikv(vec![pd.clone()], Owner::default());
         let coordinator = Store::tikv(vec![pd.clone()], Owner::default());
         let slot = 1200;
-        let meta = slot_key(slot);
-        let (mut tx, mut values) = lock_current(old.client().await.unwrap(), vec![meta.clone()])
+        old.execute(Request::parse(slot, &[b"BR.SET", b"k", b"first"]).unwrap())
             .await
             .unwrap();
+        let meta = stripe_key(slot, stripe(b"k"));
+        let key = data_key(slot, b"k");
+        let (mut tx, mut values) =
+            lock_current(old.client().await.unwrap(), slot, Some((&meta, &key)))
+                .await
+                .unwrap();
         let mut state = State::decode(values.remove(&meta)).unwrap();
         let mut transfer = tokio::spawn(async move { coordinator.transfer(slot, 2).await });
         assert!(
@@ -359,7 +445,7 @@ mod tests {
         .unwrap();
         tx.commit().await.unwrap();
         let new = transfer.await.unwrap().unwrap();
-        assert_eq!(new.revision, 1);
+        assert_eq!(new.revision, 2);
         assert_eq!(new.owner, Owner { id: 2, epoch: 2 });
         assert_eq!(old.transfer(slot, 3).await, Err(Error::Fenced));
         assert_eq!(
@@ -378,6 +464,80 @@ mod tests {
         assert_eq!(back.owner, Owner { id: 1, epoch: 3 });
         assert_eq!(old.execute(get()).await, Err(Error::Fenced));
         assert_eq!(old.status(slot).await, Ok(back));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn legacy_slot_promotes_atomically_and_transfers_sparse_stripes() {
+        let pd = std::env::var("BIFROST_TEST_PD").unwrap();
+        let slot = 1201;
+        let owner = Owner { id: 8, epoch: 3 };
+        let db = Store::tikv(vec![pd.clone()], owner).with_cache(8);
+        let client = db.client().await.unwrap();
+        let mut tx = begin(client).await.unwrap();
+        let base = State {
+            owner,
+            revision: 16,
+        };
+        tx.put(slot_key(slot), base.encode()).await.unwrap();
+        tx.put(
+            data_key(slot, b"a"),
+            Record {
+                expires: 0,
+                value: b"1".to_vec(),
+            }
+            .encode(),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let get = |k: &[u8]| Request::parse(slot, &[b"BR.GET", k]).unwrap();
+        let inc = |k: &[u8]| Request::parse(slot, &[b"BR.INCRBY", k, b"1"]).unwrap();
+        assert_eq!(db.status(slot).await, Ok(base));
+        assert_eq!(
+            db.execute(get(b"a")).await,
+            Ok(Reply::Value(Some(b"1".to_vec())))
+        );
+        assert_eq!(db.execute(get(b"c")).await, Ok(Reply::Value(None)));
+        let (a, b) = tokio::join!(db.execute(inc(b"a")), db.execute(inc(b"b")));
+        assert_eq!(a, Ok(Reply::Number(2)));
+        assert_eq!(b, Ok(Reply::Number(1)));
+        assert_eq!(
+            db.execute(get(b"a")).await,
+            Ok(Reply::Value(Some(b"2".to_vec())))
+        );
+        let mut legacy = begin(client).await.unwrap();
+        assert_eq!(
+            State::decode(legacy.get_for_update(slot_key(slot)).await.unwrap()),
+            Err(Error::Corrupt)
+        );
+        legacy.rollback().await.unwrap();
+
+        // Holding stripe a must not delay an already materialized stripe b.
+        let (mut held, _) = lock_current(
+            client,
+            slot,
+            Some((&stripe_key(slot, stripe(b"a")), &data_key(slot, b"a"))),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), db.execute(inc(b"b")))
+                .await
+                .unwrap(),
+            Ok(Reply::Number(2))
+        );
+        held.rollback().await.unwrap();
+        let next = db.transfer(slot, 9).await.unwrap();
+        assert_eq!(next.revision, 19);
+        assert_eq!(db.status(slot).await, Ok(next));
+        for key in [b"a", b"b", b"c"] {
+            assert_eq!(db.execute(get(key)).await, Err(Error::Fenced));
+            assert_eq!(db.execute(inc(key)).await, Err(Error::Fenced));
+        }
+        let new = Store::tikv(vec![pd], next.owner);
+        assert_eq!(new.execute(inc(b"c")).await, Ok(Reply::Number(1)));
+        assert_eq!(new.status(slot).await.unwrap().revision, 20);
     }
 
     #[test]
