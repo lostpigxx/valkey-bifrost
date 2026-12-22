@@ -247,7 +247,12 @@ impl Store {
 async fn begin(client: &TransactionClient) -> Result<Transaction> {
     // Dropping a request at its deadline must not panic across the module boundary.
     client
-        .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+        // The client disables 1PC if prewrite spans multiple Regions or batches.
+        .begin_with_options(
+            TransactionOptions::new_pessimistic()
+                .try_one_pc()
+                .drop_check(CheckLevel::Warn),
+        )
         .await
         .map_err(unavailable)
 }
@@ -294,11 +299,20 @@ async fn lock_current(
     Err(Error::Unavailable)
 }
 
+// Every successful write must have a commit timestamp. In particular a
+// OnePcFailure is not permission to start a second transaction.
+fn confirmed<T>(outcome: tikv_client::Result<Option<T>>) -> Result<()> {
+    match outcome {
+        Ok(Some(_)) => Ok(()),
+        _ => Err(Error::Unknown),
+    }
+}
+
 async fn finish<T>(mut tx: Transaction, staged: Result<T>) -> Result<T> {
     match staged {
         Ok(reply) => {
             // Never resubmit an increment on a missing commit acknowledgement.
-            tx.commit().await.map_err(|_| Error::Unknown)?;
+            confirmed(tx.commit().await)?;
             Ok(reply)
         }
         Err(err) => {
@@ -364,6 +378,16 @@ mod tests {
         assert_eq!(back.owner, Owner { id: 1, epoch: 3 });
         assert_eq!(old.execute(get()).await, Err(Error::Fenced));
         assert_eq!(old.status(slot).await, Ok(back));
+    }
+
+    #[test]
+    fn never_acknowledge_a_missing_commit_timestamp() {
+        assert_eq!(confirmed(Ok(Some(1))), Ok(()));
+        assert_eq!(confirmed::<u64>(Ok(None)), Err(Error::Unknown));
+        assert_eq!(
+            confirmed::<u64>(Err(tikv_client::Error::OnePcFailure)),
+            Err(Error::Unknown)
+        );
     }
 
     #[test]
