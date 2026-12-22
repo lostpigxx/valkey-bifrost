@@ -39,6 +39,7 @@ struct Config {
     owner: Owner,
     memory: bool,
     workers: usize,
+    cache_entries: usize,
     limit: usize,
     deadline: Duration,
 }
@@ -54,6 +55,7 @@ impl Config {
             owner: Owner::default(),
             memory: false,
             workers: 4,
+            cache_entries: 0,
             limit: 256,
             deadline: Duration::from_secs(5),
         };
@@ -76,6 +78,7 @@ impl Config {
                 }
                 "owner" => cfg.owner.id = bounded(v, 1, u64::MAX)?,
                 "epoch" => cfg.owner.epoch = bounded(v, 1, u64::MAX)?,
+                "cache_entries" => cfg.cache_entries = bounded(v, 0, 4096)?,
                 "worker_threads" => cfg.workers = bounded(v, 1, 128)?,
                 "max_inflight" => cfg.limit = bounded(v, 1, 4096)?,
                 "timeout_ms" => cfg.deadline = Duration::from_millis(bounded(v, 1, 120_000)?),
@@ -152,7 +155,7 @@ impl Service {
             .enable_all()
             .build()?;
         Ok(Self {
-            store: Arc::new(store),
+            store: Arc::new(store.with_cache(cfg.cache_entries)),
             runtime,
             send: Sender {
                 queue,
@@ -327,6 +330,10 @@ extern "C" fn bf_metrics(ctx: Ptr) {
     MODULE.with(|m| {
         if let Some(s) = m.borrow().as_ref() {
             unsafe {
+                let (hits, loads, joined) = s.store.cache_stats();
+                bf_metric(ctx, c"cache_hits".as_ptr(), hits);
+                bf_metric(ctx, c"cache_loads".as_ptr(), loads);
+                bf_metric(ctx, c"cache_joined".as_ptr(), joined);
                 bf_metric(ctx, c"inflight".as_ptr(), s.pending.len() as u64);
                 bf_metric(ctx, c"accepted".as_ptr(), s.next);
                 bf_metric(ctx, c"rejected".as_ptr(), s.rejected);

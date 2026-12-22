@@ -1,4 +1,5 @@
 //! Slot metadata is the lock shared by data writers and the handoff tool.
+use crate::cache::Cache;
 use crate::protocol::{integer, Error, Operation, Reply, Request, Result};
 use crate::record::{data_key, slot_key, Owner, Record, State};
 use std::collections::HashMap;
@@ -18,6 +19,7 @@ enum Backend {
 
 pub struct Store {
     backend: Backend,
+    cache: Option<Cache>,
     owner: Owner,
     // Local admission only. TiKV also serializes other processes on the slot record.
     lanes: Vec<Mutex<()>>,
@@ -102,9 +104,19 @@ impl Store {
     fn new(backend: Backend, owner: Owner) -> Self {
         Self {
             backend,
+            cache: None,
             owner,
             lanes: (0..16384).map(|_| Mutex::new(())).collect(),
         }
+    }
+
+    pub fn with_cache(mut self, entries: usize) -> Self {
+        self.cache = std::num::NonZeroUsize::new(entries).map(Cache::new);
+        self
+    }
+
+    pub fn cache_stats(&self) -> (u64, u64, u64) {
+        self.cache.as_ref().map(Cache::stats).unwrap_or_default()
     }
 
     async fn client(&self) -> Result<&TransactionClient> {
@@ -135,6 +147,10 @@ impl Store {
             let now = now_ms()?;
             let raw = db.get(&key).cloned();
             if req.is_read() {
+                drop(db);
+                if let Some(cache) = &self.cache {
+                    return cache.read(&key, state, now, async { Ok(raw) }).await;
+                }
                 return visible(raw, now);
             }
             let (reply, next) = apply(req.op, &mut state, raw, now)?;
@@ -158,6 +174,13 @@ impl Store {
                 client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
             let state = State::decode(snapshot.get(meta).await.map_err(unavailable)?)?;
             state.check(self.owner)?;
+            if let Some(cache) = &self.cache {
+                return cache
+                    .read(&key, state, now, async {
+                        snapshot.get(key.clone()).await.map_err(unavailable)
+                    })
+                    .await;
+            }
             return visible(snapshot.get(key).await.map_err(unavailable)?, now);
         }
 
