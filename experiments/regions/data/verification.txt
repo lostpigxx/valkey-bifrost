@@ -1,0 +1,22 @@
+Deadlock sample from the probe before deadlock handling
+bifrost storage: Multiple key errors: [KeyError(KeyError { locked: None, retryable: "", abort: "", conflict: None, already_exist: None, deadlock: Some(Deadlock { lock_ts: 471316776487747879, lock_key: [2, 25, 167, 115, 104, 97, 114, 101, 100, 58, 49, 48, 56], deadlock_key_hash: 18380363748600264886, wait_chain: [WaitForEntry { txn: 471316776487747879, wait_for_txn: 471316776487747865, key_hash: 18380363748600264886, key: [1, 25, 167, 129], resource_group_tag: [], wait_time: 0 }, WaitForEntry { txn: 471316776487747865, wait_for_txn: 471316776487747879, key_hash: 14203854522225719563, key: [2, 25, 167, 115, 104, 97, 114, 101, 100, 58, 49, 48, 56], resource_group_tag: [], wait_time: 0 }] }), commit_ts_expired: None, txn_not_found: None, commit_ts_too_large: None, assertion_failed: None, primary_mismatch: None })]
+
+TiKV tests after deadlock handling and lock reuse
+test storage::cross::tests::leader_cancellation_cannot_cause_a_second_submission ... ok
+test storage::tests::queued_increments_do_not_cross_set_or_delete ... ok
+test storage::cross::tests::batch_limits_and_cancelled_waiters ... ok
+test storage::cross::tests::hidden_commit_ack_never_authorizes_replay ... ok
+test storage::cross::tests::cold_stripe_and_invalid_values_do_not_poison_neighbors ... ok
+test storage::cross::tests::cross_commit_preserves_lane_order_ttl_cache_and_versions ... ok
+test storage::cross::tests::isolate_bad_number_overflow_and_revoked_writer_without_bumping_versions ... ok
+test storage::tests::legacy_slot_promotes_atomically_and_transfers_sparse_stripes ... ok
+test storage::tests::handoff_waits_for_writer_and_fences_old_generation ... ok
+test storage::tests::read_batches_cover_full_values_and_do_not_reuse_a_pre_write_snapshot ... ok
+
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 13 filtered out; finished in 0.15s
+
+Cross-Region checks with both changes
+Two writers verified 2880 increments, including cached reads
+Mixed writes: 320 expected errors, 320 committed updates {'bifrost_disconnects': 0, 'bifrost_client_timeouts': 0, 'bifrost_zfut': 20023081, 'bifrost_zpre': 85385705, 'bifrost_zpc1': 0, 'bifrost_zprim': 65868176, 'bifrost_zpc2': 149, 'bifrost_zshards': 298, 'bifrost_zcts': 9949543, 'bifrost_zsec': 75056620, 'bifrost_zsecn': 147, 'bifrost_zstart': 3953499, 'bifrost_zlock': 37406751, 'bifrost_zttl': 4084793, 'bifrost_zprep': 386836, 'bifrost_zfinish': 67109873, 'bifrost_zsingle': 204093624, 'bifrost_zsingn': 144, 'bifrost_zwait': 860861657, 'bifrost_zwn': 576, 'bifrost_zlane': 232738, 'bifrost_zln': 720, 'bifrost_zttlcount': 40, 'bifrost_zbatchtime': 113039418, 'bifrost_zweights': 1658837000, 'bifrost_zskipped': 149, 'bifrost_zrelock': 0, 'bifrost_zfirst': 264, 'bifrost_zdeadlock': 0, 'bifrost_read_snapshots': 80, 'bifrost_grouped': 0, 'bifrost_cross_batches': 40, 'bifrost_cross_keys': 291, 'bifrost_cross_splits': 0, 'bifrost_cross_isolated': 285, 'bifrost_cache_hits': 0, 'bifrost_cache_loads': 80, 'bifrost_cache_joined': 0, 'bifrost_inflight': 0, 'bifrost_accepted': 800, 'bifrost_rejected': 0, 'bifrost_timeouts': 0, 'bifrost_errors': 320}
+reused 225 first 404 relock 0 2pc 225
+mixed, discarded and concurrent writers OK
