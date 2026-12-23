@@ -1,0 +1,387 @@
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -7,9 +7,9 @@
+
+ [lib]
+-name = "bifrost"
++name = "region_probe"
+ crate-type = ["cdylib", "rlib"]
+
+ [dependencies]
+-tikv-client = { version = "0.4.0", default-features = false }
++tikv-client = { path = "sdk", default-features = false }
+ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+ lru = "0.16"
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -1024,6 +1024,4 @@
+ name = "tikv-client"
+ version = "0.4.0"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "c62c2bb14a0b248e1d03a9357fac74b148edfc6190fbb04cc7c332eb50d7995d"
+ dependencies = [
+  "async-recursion",
+--- a/src/module.rs
++++ b/src/module.rs
+@@ -338,4 +338,41 @@
+         if let Some(s) = m.borrow().as_ref() {
+             unsafe {
++                for (i, field) in [
++                    c"zfut",
++                    c"zpre",
++                    c"zpc1",
++                    c"zprim",
++                    c"zpc2",
++                    c"zshards",
++                    c"zcts",
++                    c"zsec",
++                    c"zsecn",
++                    c"zstart",
++                    c"zlock",
++                    c"zttl",
++                    c"zprep",
++                    c"zfinish",
++                    c"zsingle",
++                    c"zsingn",
++                    c"zwait",
++                    c"zwn",
++                    c"zlane",
++                    c"zln",
++                    c"zttlcount",
++                    c"zbatchtime",
++                    c"zweights",
++                    c"zskipped",
++                    c"zrelock",
++                    c"zfirst",
++                ]
++                .iter()
++                .enumerate()
++                {
++                    bf_metric(
++                        ctx,
++                        field.as_ptr(),
++                        tikv_client::PROBE[i].load(std::sync::atomic::Ordering::Relaxed),
++                    );
++                }
+                 let (hits, loads, joined) = s.store.cache_stats();
+                 bf_metric(ctx, c"read_snapshots".as_ptr(), s.store.read_snapshots());
+--- a/src/storage.rs
++++ b/src/storage.rs
+@@ -9,4 +9,16 @@
+ use std::time::{SystemTime, UNIX_EPOCH};
+ mod cross;
++use std::time::Instant;
++use tikv_client::mark;
++pub(crate) fn flag(name: &str) -> usize {
++    std::env::var(name)
++        .ok()
++        .and_then(|s| s.parse().ok())
++        .unwrap_or(0)
++}
++pub(crate) static LOCAL: std::sync::LazyLock<usize> =
++    std::sync::LazyLock::new(|| flag("BFR_LOCAL"));
++static TWO: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| flag("BFR_TWO"));
++static PERM: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| flag("BFR_PERM"));
+ pub use cross::MAX_BATCH;
+ use tikv_client::transaction::Mutation;
+@@ -205,6 +217,7 @@
+                 TransactionClient::new_with_config(
+                     endpoints.clone(),
+-                    tikv_client::Config::default()
+-                        .with_grpc_max_decoding_message_size(RESPONSE_LIMIT),
++                    tikv_client::Config::default().with_grpc_max_decoding_message_size(
++                        RESPONSE_LIMIT.max((1 + (flag("BFR_CAP").max(16))) * 1024 * 1024),
++                    ),
+                 )
+                 .await
+@@ -323,8 +336,11 @@
+         // Bound local queue memory. Collisions only reduce concurrency.
+         let lane = usize::from(req.slot ^ (u16::from(id) << 6));
++        let start_lane = Instant::now();
+         let batch = match self.lanes[lane].enter(&req).await {
+             Admission::Finished(reply) => return reply,
+             Admission::Lead(batch) => batch,
+         };
++        mark(18, start_lane.elapsed().as_nanos() as u64);
++        mark(19, 1);
+         let outcome = self.dispatch(client, req, meta, key, &batch).await;
+         if let Ok(replies) = &outcome {
+@@ -345,4 +361,5 @@
+         batch: &Batch,
+     ) -> Result<Vec<Result<Reply>>> {
++        let start_single = Instant::now();
+         let (mut tx, mut values) = lock_current(client, req.slot, Some((&meta, &key))).await?;
+         let staged = async {
+@@ -376,5 +393,8 @@
+         }
+         .await;
+-        finish(tx, staged).await
++        let result = finish(tx, staged).await;
++        mark(14, start_single.elapsed().as_nanos() as u64);
++        mark(15, 1);
++        result
+     }
+ }
+@@ -385,7 +405,10 @@
+         // The client disables 1PC if prewrite spans multiple Regions or batches.
+         .begin_with_options(
+-            TransactionOptions::new_pessimistic()
+-                .try_one_pc()
+-                .drop_check(CheckLevel::Warn),
++            (if *TWO == 0 {
++                TransactionOptions::new_pessimistic().try_one_pc()
++            } else {
++                TransactionOptions::new_pessimistic()
++            })
++            .drop_check(CheckLevel::Warn),
+         )
+         .await
+--- a/src/storage/cross.rs
++++ b/src/storage/cross.rs
+@@ -33,4 +33,5 @@
+     _ticket: Arc<Ticket>,
+     send: oneshot::Sender<Outcome>,
++    qtime: Instant,
+ }
+
+@@ -40,5 +41,5 @@
+     limit: usize,
+     slots: Semaphore,
+-    tail: StdMutex<Weak<Window>>,
++    tail: [StdMutex<Weak<Window>>; 2],
+     batches: AtomicU64,
+     keys: AtomicU64,
+@@ -52,7 +53,15 @@
+     pub(super) fn new(limit: usize) -> Self {
+         Self {
+-            limit,
+-            slots: Semaphore::new(PARALLEL),
+-            tail: StdMutex::default(),
++            limit: if flag("BFR_CAP") > 0 {
++                flag("BFR_CAP")
++            } else {
++                limit
++            },
++            slots: Semaphore::new(if flag("BFR_N") > 0 {
++                flag("BFR_N")
++            } else {
++                PARALLEL
++            }),
++            tail: Default::default(),
+             batches: 0.into(),
+             keys: 0.into(),
+@@ -67,5 +76,10 @@
+     // holds a strong reference to its window while waiting for a permit.
+     fn register(&self, member: Member) -> Option<Arc<Window>> {
+-        let mut tail = self.tail.lock().unwrap();
++        let idx = if *LOCAL == 2 {
++            (member.meta[1] >> 5) as usize
++        } else {
++            0
++        };
++        let mut tail = self.tail[idx].lock().unwrap();
+         if let Some(window) = tail.upgrade() {
+             if let Some(group) = window.lock().unwrap().as_mut() {
+@@ -128,4 +142,5 @@
+             _ticket: batch.ticket.clone(),
+             send,
++            qtime: Instant::now(),
+         };
+         if let Some(window) = pool.register(member) {
+@@ -136,5 +151,14 @@
+                 return self.write(client, req, meta, key, batch).await;
+             }
++            let now = Instant::now();
++            let wait: u64 = group
++                .iter()
++                .map(|m| now.duration_since(m.qtime).as_nanos() as u64)
++                .sum();
++            mark(16, wait);
++            mark(17, group.len() as u64);
+             let result = self.commit_group(client, &group).await;
++            mark(21, now.elapsed().as_nanos() as u64);
++            mark(22, now.elapsed().as_nanos() as u64 * group.len() as u64);
+             match result {
+                 Ok(Decision::Finished(replies)) => {
+@@ -177,5 +201,7 @@
+             return Ok(Decision::Split);
+         }
++        let t0 = Instant::now();
+         let mut tx = begin(client).await?;
++        let t1 = Instant::now();
+         let mut current = match tx.batch_get_for_update(keys).await {
+             Ok(pairs) => by_key(pairs),
+@@ -195,8 +221,21 @@
+             return Ok(Decision::Split);
+         }
+-        let now = match client.current_timestamp().await {
+-            Ok(ts) => ts.physical as u64,
+-            Err(e) => return finish(tx, Err(unavailable(e))).await,
+-        };
++        let t2 = Instant::now();
++        let needs = *PERM == 0
++            || group.iter().any(|m| {
++                current
++                    .get(&m.key)
++                    .is_some_and(|v| v.get(..8) != Some(&[0u8; 8][..]))
++            });
++        let now = if !needs {
++            0
++        } else {
++            mark(20, 1);
++            match client.current_timestamp().await {
++                Ok(ts) => ts.physical as u64,
++                Err(e) => return finish(tx, Err(unavailable(e))).await,
++            }
++        };
++        let t3 = Instant::now();
+         let mut mutations = Vec::with_capacity(group.len() * 2);
+         let mut replies = Vec::with_capacity(group.len());
+@@ -224,5 +263,12 @@
+         // commands have no mutations and retain their individual errors.
+         let staged = tx.batch_mutate(mutations).await.map_err(unavailable);
++        let t4 = Instant::now();
+         let status = finish(tx, staged).await;
++        for (i, v) in [t1 - t0, t2 - t1, t3 - t2, t4 - t3, t4.elapsed()]
++            .iter()
++            .enumerate()
++        {
++            mark(i + 9, v.as_nanos() as u64);
++        }
+         #[cfg(test)]
+         let status = if self.cross.lose_ack.swap(false, Relaxed) {
+--- a/src/record.rs
++++ b/src/record.rs
+@@ -3,5 +3,5 @@
+ pub fn slot_key(slot: u16) -> Vec<u8> {
+     let [hi, lo] = slot.to_be_bytes();
+-    vec![1, hi, lo]
++    vec![if *crate::storage::LOCAL == 3 { 3 } else { 1 }, hi, lo]
+ }
+ // Part of the storage format. Hash the complete binary key, not its hash tag.
+@@ -13,5 +13,10 @@
+ pub fn stripe_key(slot: u16, stripe: u8) -> Vec<u8> {
+     let [hi, lo] = slot.to_be_bytes();
+-    vec![1, hi, lo, stripe]
++    vec![
++        if *crate::storage::LOCAL == 3 { 3 } else { 1 },
++        hi,
++        lo,
++        stripe,
++    ]
+ }
+
+@@ -21,5 +26,11 @@
+
+ pub fn data_key(slot: u16, key: &[u8]) -> Vec<u8> {
+-    [&[2u8][..], &slot.to_be_bytes(), key].concat()
++    if *crate::storage::LOCAL == 3 {
++        [&[4u8][..], &slot.to_be_bytes(), key].concat()
++    } else if *crate::storage::LOCAL != 0 {
++        [&[1u8][..], &slot.to_be_bytes(), &[0xfe, 0x00], key].concat()
++    } else {
++        [&[2u8][..], &slot.to_be_bytes(), key].concat()
++    }
+ }
+
+--- a/sdk/src/lib.rs
++++ b/sdk/src/lib.rs
+@@ -169,2 +169,8 @@
+ #[doc(inline)]
+ pub use crate::transaction::TransactionOptions;
++
++pub static PROBE: [std::sync::atomic::AtomicU64; 32] =
++    [const { std::sync::atomic::AtomicU64::new(0) }; 32];
++pub fn mark(i: usize, n: u64) {
++    PROBE[i].fetch_add(n, std::sync::atomic::Ordering::Relaxed);
++}
+--- a/sdk/src/transaction/buffer.rs
++++ b/sdk/src/transaction/buffer.rs
+@@ -182,4 +182,7 @@
+
+     /// Lock the given key if necessary.
++    pub fn known_locked(&self, key: &Key) -> bool {
++        self.is_pessimistic && matches!(self.entry_map.get(key), Some(BufferEntry::Locked(_)))
++    }
+     pub fn lock(&mut self, key: Key) {
+         self.primary_key.get_or_insert_with(|| key.clone());
+--- a/sdk/src/transaction/transaction.rs
++++ b/sdk/src/transaction/transaction.rs
+@@ -570,6 +570,12 @@
+             .collect();
+         if self.is_pessimistic() {
+-            self.pessimistic_lock(mutations.iter().map(|m| m.key().clone()), false)
+-                .await?;
++            static REUSE: std::sync::LazyLock<bool> =
++                std::sync::LazyLock::new(|| std::env::var("BFR_REUSE").unwrap_or_default() == "1");
++            if *REUSE && mutations.iter().all(|m| self.buffer.known_locked(m.key())) {
++                crate::mark(23, 1);
++            } else {
++                self.pessimistic_lock(mutations.iter().map(|m| m.key().clone()), false)
++                    .await?;
++            }
+             for m in mutations {
+                 self.buffer.mutate(m);
+@@ -848,5 +854,8 @@
+             .get_primary_key()
+             .unwrap_or_else(|| first_key.clone());
++        crate::mark(if need_value { 25 } else { 24 }, 1);
++        let timer0 = Instant::now();
+         let for_update_ts = self.rpc.clone().get_timestamp().await?;
++        crate::mark(0, timer0.elapsed().as_nanos() as u64);
+         self.options.push_for_update_ts(for_update_ts.clone());
+         let request = new_pessimistic_lock_request(
+@@ -1277,5 +1286,7 @@
+         debug!("committing");
+
++        let timer0 = Instant::now();
+         let min_commit_ts = self.prewrite().await?;
++        crate::mark(1, timer0.elapsed().as_nanos() as u64);
+
+         fail_point!("after-prewrite", |_| {
+@@ -1287,4 +1298,5 @@
+         // If we didn't use 1pc, prewrite will set `try_one_pc` to false.
+         if self.options.try_one_pc {
++            crate::mark(2, 1);
+             return Ok(min_commit_ts);
+         }
+@@ -1294,6 +1306,11 @@
+             min_commit_ts.unwrap()
+         } else {
++            let timer1 = Instant::now();
+             match self.commit_primary_with_retry().await {
+-                Ok(commit_ts) => commit_ts,
++                Ok(commit_ts) => {
++                    crate::mark(3, timer1.elapsed().as_nanos() as u64);
++                    crate::mark(4, 1);
++                    commit_ts
++                }
+                 Err(e) => {
+                     return if self.undetermined {
+@@ -1356,4 +1373,5 @@
+         let response = plan.execute().await?;
+
++        crate::mark(5, response.len() as u64);
+         if self.options.try_one_pc && response.len() == 1 {
+             if response[0].one_pc_commit_ts == 0 {
+@@ -1382,5 +1400,7 @@
+         debug!("committing primary");
+         let primary_key = self.primary_key.clone().into_iter();
++        let timer0 = Instant::now();
+         let commit_version = self.rpc.clone().get_timestamp().await?;
++        crate::mark(6, timer0.elapsed().as_nanos() as u64);
+         let req = new_commit_request(
+             primary_key,
+@@ -1460,4 +1480,5 @@
+     async fn commit_secondary(self, commit_version: Timestamp) -> Result<()> {
+         debug!("committing secondary");
++        let timer0 = Instant::now();
+         let start_version = self.start_version.clone();
+         let mutations_len = self.mutations.len();
+@@ -1514,4 +1535,6 @@
+             .plan();
+         plan.execute().await?;
++        crate::mark(7, timer0.elapsed().as_nanos() as u64);
++        crate::mark(8, 1);
+         Ok(())
+     }

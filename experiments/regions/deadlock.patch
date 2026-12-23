@@ -1,0 +1,23 @@
+--- a/src/module.rs
++++ b/src/module.rs
+@@ -365,4 +365,5 @@
+                     c"zrelock",
+                     c"zfirst",
++                    c"zdeadlock",
+                 ]
+                 .iter()
+--- a/src/storage.rs
++++ b/src/storage.rs
+@@ -423,5 +423,11 @@
+             !errors.is_empty() && errors.iter().all(lock_conflict)
+         }
+-        KeyError(e) => e.conflict.is_some(),
++        KeyError(e) => {
++            if e.deadlock.is_some() {
++                mark(26, 1);
++                return true;
++            }
++            e.conflict.is_some()
++        }
+         _ => false,
+     }
