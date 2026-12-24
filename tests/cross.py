@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 import random
+import time
 from threading import Barrier
 
 from module import Client, encode, valkey
@@ -44,12 +45,19 @@ def writers(pd):
     with ExitStack() as stack:
         ports = [stack.enter_context(valkey(f"pd_endpoints={pd}", "cache_entries=128"))
                  for _ in range(2)]
+        race(ports)
+        print("Two writers verified 2880 increments, including cached reads", flush=True)
+
+
+def race(ports, allow_unavailable=False):
+    with ExitStack() as stack:
         a, b = [stack.enter_context(Client(port)) for port in ports]
         keys = [f"shared:{i}" for i in range(128)]
         for key in keys:
             assert a("BR.SET", key, 0) == "OK"
             assert b("BR.GET", key) == b"0"
-        barrier = Barrier(48, timeout=10)
+        times = []
+        barrier = Barrier(48, timeout=10, action=lambda: times.append(time.perf_counter()))
 
         def increments(worker):
             rng = random.Random(worker)
@@ -59,18 +67,27 @@ def writers(pd):
                 for _ in range(60):
                     key = rng.choice(keys)
                     results.append((key, client("BR.INCRBY", key, 1)))
-                return results
+                return results, time.perf_counter()
 
         replies = {key: [] for key in keys}
+        unavailable = 0
         with ThreadPoolExecutor(48) as pool:
-            for result in pool.map(increments, range(48)):
+            for result, end in pool.map(increments, range(48)):
+                times.append(end)
                 for key, reply in result:
-                    assert isinstance(reply, int), (key, reply)
-                    replies[key].append(reply)
+                    if isinstance(reply, int):
+                        replies[key].append(reply)
+                    else:
+                        assert allow_unavailable and reply == "-ERR storage unavailable", (key, reply)
+                        unavailable += 1
         for key, seq in replies.items():
             assert sorted(seq) == list(range(1, len(seq) + 1))
             assert a("BR.GET", key) == b("BR.GET", key) == str(len(seq)).encode()
-        print("Two writers verified 2880 increments, including cached reads", flush=True)
+        elapsed = max(times) - times[0]
+        success = sum(map(len, replies.values()))
+        assert success + unavailable == 2880
+        return dict(success=success, unavailable=unavailable, elapsed_s=round(elapsed, 6),
+                    ops_s=round(success / elapsed, 1))
 
 
 def discarded(port, ctrl):

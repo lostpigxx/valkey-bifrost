@@ -181,7 +181,7 @@ impl Store {
             Ok(pairs) => by_key(pairs),
             Err(e) => {
                 tx.rollback().await.map_err(unavailable)?;
-                return if lock_conflict(&e) {
+                return if lock_failure(&e).is_some() {
                     Ok(Decision::Split)
                 } else {
                     Err(unavailable(e))

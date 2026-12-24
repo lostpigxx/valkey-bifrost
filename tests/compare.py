@@ -15,6 +15,9 @@ CASES = {
               ("hot", "incr", 100, 30000), ("spread", "incr", 1, 1000)],
     "isolation": [("spread", "invalid", 100, 20000), ("spread", "incr", 100, 30000),
                   ("spread", "0", 100, 20000)],
+    "phase2": [("spread", "incr", 100, 30000), ("spread", "0", 100, 20000),
+               ("spread", "incr", 32, 12000), ("hot", "incr", 100, 20000),
+               ("spread", "incr", 1, 800)],
     "split": [("spread", "incr", 100, 15000)],
     "txn": [HOT, SPREAD],
     "fence": [("tag", "incr", 100, 2000), SPREAD],
@@ -50,14 +53,14 @@ def paired(args):
             for n in range(1, 51):
                 assert ctrl("BR.INCRBY", "warm", 1) == n
             builds.append((path.stem, port, ctrl))
-        if args.suite == "split":
+        if args.suite in ("split", "phase2"):
             from regions import split
             separated = split(pd)
         for index in range(args.rounds):
             for case in CASES[args.suite]:
                 for name, port, ctrl in builds[::1 if index % 2 == 0 else -1]:
                     matrix.trial(ctrl, port, case, name, index + 1, 1)
-                    if args.suite == "split":
+                    if args.suite in ("split", "phase2"):
                         assert separated()
 
 
@@ -73,7 +76,7 @@ if __name__ == "__main__":
     matrix.LOAD.parent.mkdir(exist_ok=True, parents=True)
     subprocess.run(["rustc", "--edition=2021", "-O", Path(__file__).with_name("load.rs"),
                     "-o", matrix.LOAD], check=True)
-    if args.paired or args.suite == "split":
+    if args.paired or args.suite in ("split", "phase2"):
         paired(args)
         raise SystemExit
     for i in range(args.rounds):

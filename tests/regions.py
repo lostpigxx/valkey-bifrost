@@ -21,10 +21,16 @@ def split(pd):
 
     boundary = "0200000000000000F8"
 
-    def separated():
-        return any(r["start_key"].upper() == boundary for r in api("regions")["regions"])
+    def cuts():
+        return [r["start_key"].upper() for r in api("regions")["regions"]
+                if "01" < r["start_key"].upper() < "0440"]
 
-    assert api("regions")["count"] == 1
+    def separated():
+        return cuts() == [boundary]
+
+    # PD may already have split unrelated system key ranges.
+    wait(lambda: api("regions")["count"] >= 1)
+    assert not cuts(), cuts()
     api("config", {"max-replicas": 1})
     api("regions/split", {"split_keys": [boundary]})
     wait(separated)

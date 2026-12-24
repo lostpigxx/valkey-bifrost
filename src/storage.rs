@@ -392,17 +392,38 @@ async fn begin(client: &TransactionClient) -> Result<Transaction> {
         .map_err(unavailable)
 }
 
-fn lock_conflict(e: &tikv_client::Error) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LockFailure {
+    Conflict,
+    Deadlock,
+}
+
+// Only call on errors from the initial current read. The SDK rolls back
+// partial successes before unwrapping them. Never retry an uncleaned shard,
+// mixed/unknown error, or a message that merely contains "deadlock".
+fn lock_failure(e: &tikv_client::Error) -> Option<LockFailure> {
     use tikv_client::Error::*;
     match e {
-        PessimisticLockError { inner, .. } => lock_conflict(inner),
-        MultipleKeyErrors(errors) | ExtractedErrors(errors) => {
-            !errors.is_empty() && errors.iter().all(lock_conflict)
+        PessimisticLockError {
+            inner,
+            success_keys,
+        } if success_keys.is_empty() => lock_failure(inner),
+        MultipleKeyErrors(errors) | ExtractedErrors(errors) if !errors.is_empty() => {
+            let mut kind = LockFailure::Conflict;
+            for error in errors {
+                if lock_failure(error)? == LockFailure::Deadlock {
+                    kind = LockFailure::Deadlock;
+                }
+            }
+            Some(kind)
         }
-        KeyError(e) => e.conflict.is_some(),
-        _ => false,
+        KeyError(e) if e.abort.is_empty() && e.deadlock.is_some() => Some(LockFailure::Deadlock),
+        KeyError(e) if e.abort.is_empty() && e.conflict.is_some() => Some(LockFailure::Conflict),
+        _ => None,
     }
 }
+
+const LOCK_RETRIES: usize = 12;
 
 // Only existing keys are returned, potentially reordered across Regions.
 pub(crate) fn by_key(pairs: impl IntoIterator<Item = KvPair>) -> Map {
@@ -422,8 +443,8 @@ async fn lock_current(
         None => stripes(slot),
     };
     // Another process may commit between fetching for_update_ts and taking the
-    // first lock. Only this pre-mutation conflict can restart the transaction.
-    for attempt in 0..=12 {
+    // first lock, or concurrent Region requests can form a wait cycle.
+    for attempt in 0..=LOCK_RETRIES {
         let mut tx = begin(client).await?;
         let locked = async {
             let mut values = by_key(tx.batch_get_for_update(keys.clone()).await?);
@@ -442,7 +463,7 @@ async fn lock_current(
             Ok(values) => return Ok((tx, values)),
             Err(e) => {
                 tx.rollback().await.map_err(unavailable)?;
-                if !lock_conflict(&e) {
+                if lock_failure(&e).is_none() || attempt == LOCK_RETRIES {
                     return Err(unavailable(e));
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(1 << attempt.min(5))).await;
@@ -478,6 +499,40 @@ async fn finish<T>(mut tx: Transaction, staged: Result<T>) -> Result<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_retry_explicit_lock_failures_after_cleanup() {
+        use tikv_client::Error as E;
+        let key_error = |deadlock: bool| {
+            let mut e = E::KeyError(Default::default());
+            if let E::KeyError(k) = &mut e {
+                if deadlock {
+                    k.deadlock = Some(Default::default());
+                } else {
+                    k.conflict = Some(Default::default());
+                }
+            }
+            e
+        };
+        let wrapped = |success_keys| E::PessimisticLockError {
+            inner: Box::new(E::MultipleKeyErrors(vec![
+                key_error(true),
+                key_error(false),
+            ])),
+            success_keys,
+        };
+        assert_eq!(lock_failure(&key_error(false)), Some(LockFailure::Conflict));
+        assert_eq!(lock_failure(&wrapped(vec![])), Some(LockFailure::Deadlock));
+        assert_eq!(lock_failure(&wrapped(vec![b"a".to_vec()])), None);
+        for err in [
+            E::KeyError(Default::default()),
+            E::MultipleKeyErrors(vec![]),
+            E::ExtractedErrors(vec![key_error(true), E::OnePcFailure]),
+            E::StringError("deadlock".into()),
+        ] {
+            assert_eq!(lock_failure(&err), None);
+        }
+    }
 
     #[tokio::test]
     #[ignore = "requires isolated TiKV via tests/stack.py"]
