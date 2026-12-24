@@ -41,6 +41,7 @@ struct Config {
     workers: usize,
     cache_entries: usize,
     write_batch: usize,
+    write_adaptive: bool,
     limit: usize,
     deadline: Duration,
 }
@@ -58,6 +59,7 @@ impl Config {
             workers: 4,
             cache_entries: 0,
             write_batch: MAX_BATCH,
+            write_adaptive: true,
             limit: 256,
             deadline: Duration::from_secs(5),
         };
@@ -80,6 +82,7 @@ impl Config {
                 }
                 "owner" => cfg.owner.id = bounded(v, 1, u64::MAX)?,
                 "epoch" => cfg.owner.epoch = bounded(v, 1, u64::MAX)?,
+                "write_adaptive" => cfg.write_adaptive = bounded(v, 0, 1)? == 1,
                 "write_batch" => cfg.write_batch = bounded(v, 1, MAX_BATCH)?,
                 "cache_entries" => cfg.cache_entries = bounded(v, 0, 4096)?,
                 "worker_threads" => cfg.workers = bounded(v, 1, 128)?,
@@ -161,7 +164,8 @@ impl Service {
             store: Arc::new(
                 store
                     .with_cache(cfg.cache_entries)
-                    .with_write_batch(cfg.write_batch),
+                    .with_write_batch(cfg.write_batch)
+                    .with_adaptive_writes(cfg.write_adaptive),
             ),
             runtime,
             send: Sender {
@@ -367,6 +371,13 @@ mod tests {
         assert!(Config::parse(&[b"backend=memory", b"timeout_ms=0"]).is_none());
         assert!(Config::parse(&[b"backend=memory", b"owner=2"]).is_none());
         assert!(Config::parse(&[b"owner=2", b"owner=1"]).is_none());
+        assert!(Config::parse(&[]).unwrap().write_adaptive);
+        assert!(
+            !Config::parse(&[b"write_adaptive=0"])
+                .unwrap()
+                .write_adaptive
+        );
+        assert!(Config::parse(&[b"write_adaptive=2"]).is_none());
         assert_eq!(Config::parse(&[]).unwrap().write_batch, 16);
         assert_eq!(Config::parse(&[b"write_batch=1"]).unwrap().write_batch, 1);
         assert!(Config::parse(&[b"write_batch=0"]).is_none());

@@ -1,0 +1,6 @@
+{"backend": "p21", "run": 1, "success": 2880, "unavailable": 0, "elapsed_s": 0.362465, "ops_s": 7945.6}
+{"backend": "p22", "run": 1, "success": 2880, "unavailable": 0, "elapsed_s": 0.372616, "ops_s": 7729.1}
+{"backend": "p22", "run": 2, "success": 2880, "unavailable": 0, "elapsed_s": 0.370613, "ops_s": 7770.9}
+{"backend": "p21", "run": 2, "success": 2880, "unavailable": 0, "elapsed_s": 0.352327, "ops_s": 8174.2}
+{"backend": "p21", "run": 3, "success": 2880, "unavailable": 0, "elapsed_s": 0.413305, "ops_s": 6968.2}
+{"backend": "p22", "run": 3, "success": 2880, "unavailable": 0, "elapsed_s": 0.356826, "ops_s": 8071.2}

@@ -3,16 +3,37 @@
 use super::*;
 use crate::group::Ticket;
 use std::sync::{
-    atomic::{AtomicU64, Ordering::Relaxed},
+    atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     Mutex as StdMutex, Weak,
 };
+use std::time::Instant;
 use tokio::sync::{oneshot, Semaphore};
 
 // The client can decode 16 previous 1 MiB values plus metadata and framing.
 // Limit new SET payloads to 64 KiB per batch.
 pub const MAX_BATCH: usize = 16;
 const MAX_SET: usize = 4096;
-const PARALLEL: usize = 8;
+// 24 units divide evenly into 4, 6 or 8 concurrent transactions. Acquire
+// all units atomically through the same FIFO semaphore, never in stages.
+const UNITS: u32 = 24;
+const MAX_PARALLEL: usize = 8;
+const INPUT_BYTES: usize = 64 * 1024;
+const WAIT_US: u64 = 2_000;
+const _: () = assert!((MAX_BATCH + 1) * crate::protocol::MAX_VALUE <= RESPONSE_LIMIT);
+
+struct Demand<'a>(&'a AtomicUsize);
+
+impl Drop for Demand<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Relaxed);
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Plan {
+    units: u32,
+    cap: usize,
+}
 
 enum Decision {
     Split,
@@ -34,10 +55,19 @@ struct Member {
     send: oneshot::Sender<Outcome>,
 }
 
-type Window = StdMutex<Option<Vec<Member>>>;
+struct Group {
+    members: Vec<Member>,
+    cap: usize,
+    bytes: usize,
+}
+
+type Window = StdMutex<Option<Group>>;
 
 pub(super) struct Pool {
     limit: usize,
+    adaptive: bool,
+    active: AtomicUsize,
+    wait_us: AtomicU64,
     slots: Semaphore,
     tail: StdMutex<Weak<Window>>,
     batches: AtomicU64,
@@ -52,7 +82,10 @@ impl Pool {
     pub(super) fn new(limit: usize) -> Self {
         Self {
             limit,
-            slots: Semaphore::new(PARALLEL),
+            adaptive: true,
+            active: 0.into(),
+            wait_us: 0.into(),
+            slots: Semaphore::new(UNITS as usize),
             tail: StdMutex::default(),
             batches: 0.into(),
             keys: 0.into(),
@@ -63,19 +96,65 @@ impl Pool {
         }
     }
 
+    // Count eligible lane heads including followers. Sampling is advisory:
+    // neither cancellation nor a stale observation can exceed the hard caps.
+    fn enter(&self) -> (Demand<'_>, Plan) {
+        let active = self.active.fetch_add(1, Relaxed) + 1;
+        let guard = Demand(&self.active);
+        let plan =
+            if !self.adaptive || active <= MAX_PARALLEL || self.wait_us.load(Relaxed) >= WAIT_US {
+                Plan {
+                    units: UNITS / MAX_PARALLEL as u32,
+                    cap: self.limit,
+                }
+            } else {
+                let parallel = match active.div_ceil(self.limit) {
+                    0..=4 => 4,
+                    5..=6 => 6,
+                    _ => 8,
+                };
+                // Leave room for multiple windows; never wait for a target fill.
+                Plan {
+                    units: UNITS / parallel,
+                    cap: self.limit.min(active.div_ceil(2)),
+                }
+            };
+        (guard, plan)
+    }
+
+    fn observe_wait(&self, us: u64) {
+        // EWMA over queued leaders only. A slow queue restores full
+        // parallelism. A single outlier must not dominate forever.
+        let sample = us.min(16 * WAIT_US);
+        let previous = self.wait_us.load(Relaxed);
+        self.wait_us.store((previous * 7 + sample) / 8, Relaxed);
+    }
+
     // None means a previous leader now owns this member. Only a leader
     // holds a strong reference to its window while waiting for a permit.
-    fn register(&self, member: Member) -> Option<Arc<Window>> {
+    fn register(&self, member: Member, cap: usize) -> Option<Arc<Window>> {
+        let bytes = member.meta.len()
+            + member.key.len()
+            + match &member.op {
+                Operation::Set(value, _) => value.len(),
+                _ => std::mem::size_of::<i64>(),
+            };
+        debug_assert!(bytes <= INPUT_BYTES);
         let mut tail = self.tail.lock().unwrap();
         if let Some(window) = tail.upgrade() {
             if let Some(group) = window.lock().unwrap().as_mut() {
-                if group.len() < self.limit {
-                    group.push(member);
+                if group.members.len() < group.cap && group.bytes + bytes <= INPUT_BYTES {
+                    group.bytes += bytes;
+                    group.members.push(member);
                     return None;
                 }
             }
         }
-        let window = Arc::new(StdMutex::new(Some(vec![member])));
+        let window = Arc::new(StdMutex::new(Some(Group {
+            members: vec![member],
+            cap,
+            bytes,
+        })));
         *tail = Arc::downgrade(&window);
         Some(window)
     }
@@ -85,6 +164,11 @@ impl Store {
     pub(crate) fn with_write_batch(mut self, limit: usize) -> Self {
         assert!((1..=MAX_BATCH).contains(&limit));
         self.cross = Pool::new(limit);
+        self
+    }
+
+    pub(crate) fn with_adaptive_writes(mut self, enabled: bool) -> Self {
+        self.cross.adaptive = enabled;
         self
     }
 
@@ -116,7 +200,8 @@ impl Store {
             return self.write(client, req, meta, key, batch).await;
         }
         // No backlog: spend a permit on a normal single-key transaction.
-        if let Ok(_permit) = pool.slots.try_acquire() {
+        let (_demand, plan) = pool.enter();
+        if let Ok(_permit) = pool.slots.try_acquire_many(plan.units) {
             return self.write(client, req, meta, key, batch).await;
         }
 
@@ -128,9 +213,11 @@ impl Store {
             _ticket: batch.ticket.clone(),
             send,
         };
-        if let Some(window) = pool.register(member) {
-            let _permit = pool.slots.acquire().await.unwrap();
-            let mut group = window.lock().unwrap().take().unwrap();
+        if let Some(window) = pool.register(member, plan.cap) {
+            let start = Instant::now();
+            let _permit = pool.slots.acquire_many(plan.units).await.unwrap();
+            let mut group = window.lock().unwrap().take().unwrap().members;
+            pool.observe_wait(start.elapsed().as_micros() as u64);
             group.retain(|m| !m.send.is_closed());
             if group.len() == 1 {
                 return self.write(client, req, meta, key, batch).await;
@@ -295,6 +382,66 @@ mod tests {
         .with_cache(32)
     }
 
+    #[test]
+    fn pressure_and_queue_delay_only_change_admission() {
+        let mut pool = Pool::new(MAX_BATCH);
+        let mut heads = Vec::new();
+        for n in 1..=100 {
+            let (guard, plan) = pool.enter();
+            heads.push(guard);
+            match n {
+                1..=8 | 97..=100 => assert_eq!(plan.units, 3),
+                9..=64 => assert_eq!(plan.units, 6),
+                _ => assert_eq!(plan.units, 4),
+            }
+            if n == 9 {
+                assert_eq!(plan.cap, 5);
+            }
+            assert!(plan.cap <= MAX_BATCH);
+        }
+        heads.truncate(31);
+        pool.observe_wait(8 * WAIT_US);
+        assert_eq!(pool.enter().1.units, 3);
+        pool.observe_wait(0);
+        assert_eq!(pool.enter().1.units, 6);
+        drop(heads);
+        assert_eq!(pool.active.load(Relaxed), 0);
+
+        pool.adaptive = false;
+        let fixed: Vec<_> = (0..32).map(|_| pool.enter()).collect();
+        assert!(fixed
+            .iter()
+            .all(|(_, p)| p.units == 3 && p.cap == MAX_BATCH));
+    }
+
+    #[tokio::test]
+    async fn new_window_on_input_byte_limit_even_when_member_count_fits() {
+        let pool = Pool::new(MAX_BATCH);
+        let mut leaders = vec![];
+        for slot in 0..8 {
+            let req = set(slot, &vec![1; MAX_SET]);
+            let lane = Arc::new(Lane::default());
+            let Admission::Lead(batch) = lane.enter(&req).await else {
+                panic!()
+            };
+            let member = Member {
+                meta: stripe_key(slot, 0),
+                key: data_key(slot, &vec![0; crate::protocol::MAX_KEY]),
+                op: req.op,
+                _ticket: batch.ticket,
+                send: oneshot::channel().0,
+            };
+            if let Some(window) = pool.register(member, MAX_BATCH) {
+                leaders.push(window);
+            }
+        }
+        assert_eq!(leaders.len(), 2);
+        let window = leaders[0].lock().unwrap();
+        let group = window.as_ref().unwrap();
+        assert_eq!(group.members.len(), 7);
+        assert!(group.bytes <= INPUT_BYTES);
+    }
+
     #[tokio::test]
     async fn cancelled_member_cannot_release_selected_lane_early() {
         let lane = Arc::new(Lane::default());
@@ -327,7 +474,7 @@ mod tests {
             db.execute(request(slot, Operation::Get)).await.unwrap();
         }
         // Force both lane heads into one window before the first lock request.
-        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
         let (first, second, third, ()) = tokio::join!(biased;
             db.execute(inc(a)), db.execute(set(b,b"after")), db.execute(inc(a)),
             async {drop(held)});
@@ -361,7 +508,7 @@ mod tests {
         let (a, b) = (1212, 1213);
         db.execute(set(a, b"0")).await.unwrap();
         db.execute(set(b, b"0")).await.unwrap();
-        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
         let mut lead = Box::pin(db.execute(inc(a)));
         let mut other = Box::pin(db.execute(inc(b)));
         tokio::select! {
@@ -390,7 +537,7 @@ mod tests {
         let (a, b, c) = (1214, 1215, 1216);
         db.execute(set(a, b"0")).await.unwrap();
         db.execute(set(b, b"bad")).await.unwrap();
-        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
         let (ok, bad, cold, ()) = tokio::join!(biased;
             db.execute(inc(a)),db.execute(inc(b)),db.execute(inc(c)),async {drop(held)});
         assert_eq!(ok, Ok(Reply::Number(1)));
@@ -416,7 +563,7 @@ mod tests {
             db.execute(set(slot, value)).await.unwrap();
         }
         db.transfer(revoked, 2).await.unwrap();
-        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
         let (a, b, c, d, ()) = tokio::join!(biased;
             db.execute(inc(bad)),db.execute(inc(full)),db.execute(inc(revoked)),
             db.execute(inc(good)),async {drop(held)});
@@ -429,7 +576,7 @@ mod tests {
             assert_eq!(db.status(slot).await.unwrap().revision, 1);
         }
         assert_eq!(db.status(good).await.unwrap().revision, 2);
-        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
         let (a, b, ()) =
             tokio::join!(biased; db.execute(inc(bad)),db.execute(inc(full)),async {drop(held)});
         assert_eq!(a, Err(Error::Integer));
@@ -449,7 +596,7 @@ mod tests {
         db.execute(set(a, b"0")).await.unwrap();
         db.execute(set(b, b"0")).await.unwrap();
         db.execute(set(bad, b"x")).await.unwrap();
-        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
         db.cross.lose_ack.store(true, Relaxed);
         let (first, second, invalid, ()) = tokio::join!(biased;
             db.execute(inc(a)),db.execute(inc(b)),db.execute(inc(bad)),async {drop(held)});
@@ -474,14 +621,14 @@ mod tests {
         for slot in [a, b, c] {
             db.execute(set(slot, b"0")).await.unwrap();
         }
-        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
         let (a1, b1, c1, ()) = tokio::join!(biased;
             db.execute(inc(a)),db.execute(inc(b)),db.execute(inc(c)),async{drop(held)});
         for reply in [a1, b1, c1] {
             assert_eq!(reply, Ok(Reply::Number(1)));
         }
         assert_eq!(db.cross_stats(), (1, 2, 0, 0));
-        let held = db.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
         let mut lead = Box::pin(db.execute(inc(a)));
         let mut follower = Box::pin(db.execute(inc(b)));
         tokio::select! {
@@ -493,10 +640,12 @@ mod tests {
         drop(follower);
         drop(held);
         assert_eq!(lead.await, Ok(Reply::Number(2)));
+        assert_eq!(db.cross.active.load(Relaxed), 0);
+        assert_eq!(db.cross.slots.available_permits(), UNITS as usize);
         assert_eq!(db.execute(inc(b)).await, Ok(Reply::Number(2)));
         assert_eq!(db.cross_stats(), (1, 2, 0, 0));
         let off = store().with_write_batch(1);
-        let _held = off.cross.slots.acquire_many(PARALLEL as u32).await.unwrap();
+        let _held = off.cross.slots.acquire_many(UNITS).await.unwrap();
         let result = tokio::time::timeout(Duration::from_secs(3), off.execute(inc(c)))
             .await
             .unwrap();

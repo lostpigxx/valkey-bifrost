@@ -55,6 +55,7 @@ valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
 | `max_inflight` | 256 | 最多挂起 1 至 4096 个请求，满时返回 BUSY |
 | `timeout_ms` | 5000 | 异步处理时间上限，1 至 120000 毫秒 |
 | `write_batch` | 16 | TiKV 跨键合批上限，取 1 到 16。设为 1 关闭跨键合批，保留同键递增合批 |
+| `write_adaptive` | 1 | 根据积压和排队耗时调整并发及每批上限。设为 0 固定 8 路并发。两种模式每批编码键和输入值合计最多 64 KiB |
 | `cache_entries` | 0 | 0 关闭缓存，最多 4096 项。按条目限制，单个值最大 1 MiB |
 
 `INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。`bifrost_read_snapshots` 统计 TiKV 读取申请快照的次数。`bifrost_cross_batches` 和 `bifrost_cross_keys` 分别统计确认提交的跨键批次及其中的成功命令，`bifrost_cross_splits` 统计退回单键处理的批次数，`bifrost_cross_isolated` 统计在跨键批内被单独拒绝的命令数。缓存命中仍要访问 TiKV 校验分区版本。过期记录在读取时过滤，直到删除或覆盖才回收。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY`。
