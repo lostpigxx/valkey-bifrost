@@ -247,7 +247,7 @@ impl Store {
             for (k, state) in authority.active {
                 changes.push(Mutation::Put(k.into(), State { owner, ..state }.encode()));
             }
-            tx.batch_mutate(changes).await.map_err(unavailable)?;
+            tx.batch_mutate_locked(changes).map_err(unavailable)?;
             Ok(State {
                 owner,
                 ..authority.total
@@ -371,7 +371,7 @@ impl Store {
             };
             changes.push(Mutation::Put(meta.into(), state.encode()));
             changes.push(data);
-            tx.batch_mutate(changes).await.map_err(unavailable)?;
+            tx.batch_mutate_locked(changes).map_err(unavailable)?;
             Ok(result.replies)
         }
         .await;

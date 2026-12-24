@@ -1,0 +1,9 @@
+# Bifrost changes to tikv-client 0.4.0
+
+Source is the crates.io release of [tikv-client 0.4.0](https://crates.io/crates/tikv-client/0.4.0), Apache-2.0. The original crate checksum from Cargo.lock is `c62c2bb14a0b248e1d03a9357fac74b148edfc6190fbb04cc7c332eb50d7995d`. We keep the library sources and LICENSE. Cargo.toml comes from Cargo.toml.orig with the workspace, dev dependencies and test target omitted. This copy is built as a path dependency. Never edit the registry cache.
+
+- `src/proto.rs` allows unused generated protobuf types for local builds.
+- `src/transaction/buffer.rs` recognizes only explicit Locked entries of a pessimistic transaction.
+- `src/transaction/transaction.rs` adds `batch_mutate_locked`. It checks the active state and **all** encoded keys before changing the buffer. A missing lock rejects the whole call. The original `batch_mutate` is unchanged. Original server-side prewrite checks, heartbeat, timestamp and rollback rules remain in force.
+
+During upgrades, diff these sources against the published crate and review the buffer transitions on partial lock failure, `DoPessimisticCheck`, primary selection and 1PC fallback. Run the isolated TiKV tests including [expired lock rejection](../../tests/locked.rs).

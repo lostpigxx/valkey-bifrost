@@ -222,7 +222,7 @@ impl Store {
         }
         // A commit error applies to all candidate writes. Already rejected
         // commands have no mutations and retain their individual errors.
-        let staged = tx.batch_mutate(mutations).await.map_err(unavailable);
+        let staged = tx.batch_mutate_locked(mutations).map_err(unavailable);
         let status = finish(tx, staged).await;
         #[cfg(test)]
         let status = if self.cross.lose_ack.swap(false, Relaxed) {

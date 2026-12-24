@@ -1,0 +1,67 @@
+//! Contract tests for the small local tikv-client extension.
+use std::time::Duration;
+use tikv_client::transaction::{HeartbeatOption, Mutation};
+use tikv_client::{CheckLevel, TransactionClient, TransactionOptions};
+
+async fn connect() -> TransactionClient {
+    let pd = std::env::var("BIFROST_TEST_PD").unwrap();
+    TransactionClient::new(vec![pd]).await.unwrap()
+}
+
+fn put(key: &str, value: u8) -> Mutation {
+    Mutation::Put(key.to_owned().into(), vec![value])
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TiKV via tests/stack.py"]
+async fn locked_batch_requires_the_entire_set_in_the_same_active_transaction() {
+    let client = connect().await;
+    let a = "locked:a";
+    let b = "locked:b";
+    let mut tx = client.begin_pessimistic().await.unwrap();
+    assert_eq!(tx.get_for_update(a.to_owned()).await.unwrap(), None);
+    assert_eq!(tx.get(b.to_owned()).await.unwrap(), None);
+    assert!(tx.batch_mutate_locked([put(a, 1), put(b, 2)]).is_err());
+    // The first key must still be unmodified despite the rejected batch.
+    assert_eq!(tx.get(a.to_owned()).await.unwrap(), None);
+    let mut other = client.begin_pessimistic().await.unwrap();
+    assert!(other.batch_mutate_locked([put(a, 3)]).is_err());
+    other.rollback().await.unwrap();
+    tx.batch_mutate_locked([put(a, 4)]).unwrap();
+    assert!(tx.batch_mutate_locked([put(a, 5)]).is_err());
+    tx.rollback().await.unwrap();
+    assert!(tx.batch_mutate_locked([put(a, 6)]).is_err());
+
+    let mut optimistic = client.begin_optimistic().await.unwrap();
+    assert_eq!(optimistic.get_for_update(a.to_owned()).await.unwrap(), None);
+    assert!(optimistic.batch_mutate_locked([put(a, 7)]).is_err());
+    optimistic.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated TiKV and expiration of a real 20s pessimistic lock"]
+async fn prewrite_rejects_expired_lock_after_another_writer_commits() {
+    let client = connect().await;
+    let key = "locked:expired";
+    // Only the abandoned transaction in this test disables heartbeats.
+    let options = TransactionOptions::new_pessimistic()
+        .heartbeat_option(HeartbeatOption::NoHeartbeat)
+        .try_one_pc()
+        .drop_check(CheckLevel::Warn);
+    let mut stale = client.begin_with_options(options).await.unwrap();
+    stale.get_for_update(key.to_owned()).await.unwrap();
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    let mut winner = client.begin_pessimistic().await.unwrap();
+    winner.put(key.to_owned(), vec![9]).await.unwrap();
+    assert!(winner.commit().await.unwrap().is_some());
+
+    // The buffer still has a Locked entry, but it cannot authorize a write.
+    stale.batch_mutate_locked([put(key, 8)]).unwrap();
+    assert!(stale.commit().await.is_err());
+    let mut check = client.begin_pessimistic().await.unwrap();
+    assert_eq!(
+        check.get_for_update(key.to_owned()).await.unwrap(),
+        Some(vec![9])
+    );
+    check.rollback().await.unwrap();
+}
