@@ -56,6 +56,7 @@ def race(ports, allow_unavailable=False):
         for key in keys:
             assert a("BR.SET", key, 0) == "OK"
             assert b("BR.GET", key) == b"0"
+        before = [a.stats(), b.stats()]
         times = []
         barrier = Barrier(48, timeout=10, action=lambda: times.append(time.perf_counter()))
 
@@ -80,6 +81,18 @@ def race(ports, allow_unavailable=False):
                     else:
                         assert allow_unavailable and reply == "-ERR storage unavailable", (key, reply)
                         unavailable += 1
+        metrics = {}
+        if "bifrost_commit_2pc" in before[0]:
+            after = [a.stats(), b.stats()]
+            for k in ("lock_deadlocks", "lock_conflicts", "lock_retries", "lock_exhausted",
+                      "cross_lock_splits", "commit_1pc", "commit_2pc", "commit_unconfirmed",
+                      "rollback_failed", "unknown", "txn_rollback_calls"):
+                name = "bifrost_" + k
+                metrics[k] = sum(y[name] - x[name] for x, y in zip(before, after))
+            assert metrics["lock_exhausted"] == metrics["commit_unconfirmed"] == 0, metrics
+            assert metrics["rollback_failed"] == metrics["unknown"] == 0, metrics
+            assert metrics["lock_deadlocks"] + metrics["lock_conflicts"] == (
+                metrics["cross_lock_splits"] + metrics["lock_retries"]), metrics
         for key, seq in replies.items():
             assert sorted(seq) == list(range(1, len(seq) + 1))
             assert a("BR.GET", key) == b("BR.GET", key) == str(len(seq)).encode()
@@ -87,7 +100,7 @@ def race(ports, allow_unavailable=False):
         success = sum(map(len, replies.values()))
         assert success + unavailable == 2880
         return dict(success=success, unavailable=unavailable, elapsed_s=round(elapsed, 6),
-                    ops_s=round(success / elapsed, 1))
+                    ops_s=round(success / elapsed, 1), **metrics)
 
 
 def discarded(port, ctrl):

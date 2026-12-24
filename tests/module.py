@@ -178,6 +178,7 @@ def lifecycle():
             assert c("BR.INCRBY", "pending", 1).startswith("-UNKNOWN")
             stats = c.stats()
             print("Disconnect and timeout", stats, flush=True)
+            assert stats["bifrost_unknown"] >= 1 and stats["bifrost_commit_unconfirmed"] == 0
             assert stats["bifrost_disconnects"] >= 1 and stats["bifrost_rejected"] == 1
             assert stats["bifrost_client_timeouts"] >= 1 and stats["bifrost_timeouts"] >= 1
             assert c("MODULE", "UNLOAD", "bifrost") == "OK"

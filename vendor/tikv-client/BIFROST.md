@@ -5,5 +5,6 @@ Source is the crates.io release of [tikv-client 0.4.0](https://crates.io/crates/
 - `src/proto.rs` allows unused generated protobuf types for local builds.
 - `src/transaction/buffer.rs` recognizes only explicit Locked entries of a pessimistic transaction.
 - `src/transaction/transaction.rs` adds `batch_mutate_locked`. It checks the active state and **all** encoded keys before changing the buffer. A missing lock rejects the whole call. The original `batch_mutate` is unchanged. Original server-side prewrite checks, heartbeat, timestamp and rollback rules remain in force.
+- `src/transaction/mod.rs` and `transaction.rs` expose per-call `CommitStats`. The existing commit flow records elapsed prewrite and primary time, prewrite response count and the actual 1PC branch. No background task, shared counters or retry logic is added.
 
 During upgrades, diff these sources against the published crate and review the buffer transitions on partial lock failure, `DoPessimisticCheck`, primary selection and 1PC fallback. Run the isolated TiKV tests including [expired lock rejection](../../tests/locked.rs).

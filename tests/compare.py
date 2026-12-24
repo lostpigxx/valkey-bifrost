@@ -38,7 +38,7 @@ def measure(path, cases, index, cache):
                 matrix.trial(ctrl, port, case, path.stem, index, 1)
 
 
-def paired(args):
+def paired(args, rounds):
     # Both modules must use compatible on-disk formats. Alternate within each
     # case on the same temporary database, never drive both at once.
     assert args.cache == 0, "paired trials require cache_entries=0"
@@ -53,14 +53,14 @@ def paired(args):
             for n in range(1, 51):
                 assert ctrl("BR.INCRBY", "warm", 1) == n
             builds.append((path.stem, port, ctrl))
-        if args.suite in ("split", "phase2"):
+        if args.split:
             from regions import split
             separated = split(pd)
-        for index in range(args.rounds):
+        for index in rounds:
             for case in CASES[args.suite]:
                 for name, port, ctrl in builds[::1 if index % 2 == 0 else -1]:
-                    matrix.trial(ctrl, port, case, name, index + 1, 1)
-                    if args.suite in ("split", "phase2"):
+                    matrix.trial(ctrl, port, case, name, index + 1, 1, split=args.split)
+                    if args.split:
                         assert separated()
 
 
@@ -69,15 +69,24 @@ if __name__ == "__main__":
     parser.add_argument("suite", choices=CASES)
     parser.add_argument("modules", nargs=2, type=Path)
     parser.add_argument("--paired", action="store_true")
+    parser.add_argument("--split", action="store_true",
+                        help="force and verify a metadata/data Region boundary (implies --paired)")
+    parser.add_argument("--fresh-pairs", action="store_true",
+                        help="restart the temporary store between rounds (implies --paired)")
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--cache", type=int, default=0)
     args = parser.parse_args()
+    args.split = args.split or args.suite in ("split", "phase2")
     assert args.rounds > 0 and args.modules[0].stem != args.modules[1].stem
     matrix.LOAD.parent.mkdir(exist_ok=True, parents=True)
     subprocess.run(["rustc", "--edition=2021", "-O", Path(__file__).with_name("load.rs"),
                     "-o", matrix.LOAD], check=True)
-    if args.paired or args.suite in ("split", "phase2"):
-        paired(args)
+    if args.fresh_pairs:
+        for index in range(args.rounds):
+            paired(args, [index])
+        raise SystemExit
+    if args.paired or args.split:
+        paired(args, range(args.rounds))
         raise SystemExit
     for i in range(args.rounds):
         for build in args.modules[::1 if i % 2 == 0 else -1]:

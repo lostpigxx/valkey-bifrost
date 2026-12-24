@@ -37,7 +37,7 @@ def seed(port, keys, value):
         list(pool.map(put, [keys[i::n] for i in range(n)]))
 
 
-def trial(ctrl, port, case, backend, index, scale):
+def trial(ctrl, port, case, backend, index, scale, split=False):
     layout, op, clients, n = case
     prefix = "perf:{same}:" if layout == "tag" else "perf:"
     keys = [f"{prefix}{i:04d}" for i in range(1 if layout == "hot" else 1024)]
@@ -76,6 +76,20 @@ def trial(ctrl, port, case, backend, index, scale):
         row["read_snapshots"] = diff["read_snapshots"]
         row["cache_hits"] = diff["cache_hits"]
         row["cache_loads"] = diff["cache_loads"]
+    if "txn_commit_calls" in diff and "transactions" in row:
+        committed = row["transactions"]
+        assert diff["commit_1pc"] + diff["commit_2pc"] == committed, diff
+        assert diff["txn_primary_calls"] == diff["commit_2pc"], diff
+        assert diff["txn_stage_calls"] == diff["txn_commit_calls"] == committed, diff
+        assert diff["txn_prewrite_calls"] == committed, diff
+        assert diff["commit_unconfirmed"] == diff["unknown"] == diff["rollback_failed"] == 0, diff
+        assert diff["reused_locks"] == 2 * (result["write"]["n"] - diff["grouped"]), diff
+        if split:
+            assert diff["commit_2pc"] == committed, diff
+            assert diff["prewrite_responses"] >= 2 * committed, diff
+        row["metrics"] = {k: v for k, v in diff.items() if k.startswith(
+            ("txn_", "commit_", "prewrite_", "lock_", "cross_wait_", "lane_wait_",
+             "cross_lock_", "cross_cold_", "rollback_", "reused_", "unknown"))}
     # Optional timing counters from an instrumented copy of the library.
     if diff.get("samples"):
         assert diff["samples"] == result["write"]["n"]

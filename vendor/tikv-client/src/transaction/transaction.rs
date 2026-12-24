@@ -669,6 +669,16 @@ impl<PdC: PdClient> Transaction<PdC> {
     /// # });
     /// ```
     pub async fn commit(&mut self) -> Result<Option<Timestamp>> {
+        self.commit_with_stats(&mut CommitStats::default()).await
+    }
+
+    /// Bifrost extension. Observe this commit without inferring the protocol
+    /// from the requested options. Timings exclude background secondaries.
+    pub async fn commit_with_stats(
+        &mut self,
+        stats: &mut CommitStats,
+    ) -> Result<Option<Timestamp>> {
+        *stats = CommitStats::default();
         debug!("commiting transaction");
         if !self.transit_status(
             |status| {
@@ -701,7 +711,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             self.buffer.get_write_size() as u64,
             self.start_instant,
         )
-        .commit()
+        .commit(stats)
         .await;
 
         if res.is_ok() {
@@ -1275,6 +1285,15 @@ impl Mutation {
     }
 }
 
+/// Per-attempt observations. Only a successful commit timestamp confirms a write.
+#[derive(Default)]
+pub struct CommitStats {
+    pub prewrite: Option<Duration>,
+    pub prewrite_responses: usize,
+    pub primary: Option<Duration>,
+    pub one_pc: bool,
+}
+
 /// A struct wrapping the details of two-phase commit protocol (2PC).
 ///
 /// The two phases are `prewrite` and `commit`.
@@ -1298,10 +1317,13 @@ struct Committer<PdC: PdClient = PdRpcClient> {
 }
 
 impl<PdC: PdClient> Committer<PdC> {
-    async fn commit(mut self) -> Result<Option<Timestamp>> {
+    async fn commit(mut self, stats: &mut CommitStats) -> Result<Option<Timestamp>> {
         debug!("committing");
 
-        let min_commit_ts = self.prewrite().await?;
+        let start = Instant::now();
+        let prewrite = self.prewrite(stats).await;
+        stats.prewrite = Some(start.elapsed());
+        let min_commit_ts = prewrite?;
 
         fail_point!("after-prewrite", |_| {
             Err(Error::StringError(
@@ -1311,6 +1333,7 @@ impl<PdC: PdClient> Committer<PdC> {
 
         // If we didn't use 1pc, prewrite will set `try_one_pc` to false.
         if self.options.try_one_pc {
+            stats.one_pc = true;
             return Ok(min_commit_ts);
         }
 
@@ -1318,7 +1341,10 @@ impl<PdC: PdClient> Committer<PdC> {
             // FIXME: min_commit_ts == 0 => fallback to normal 2PC
             min_commit_ts.unwrap()
         } else {
-            match self.commit_primary_with_retry().await {
+            let start = Instant::now();
+            let primary = self.commit_primary_with_retry().await;
+            stats.primary = Some(start.elapsed());
+            match primary {
                 Ok(commit_ts) => commit_ts,
                 Err(e) => {
                     return if self.undetermined {
@@ -1337,7 +1363,7 @@ impl<PdC: PdClient> Committer<PdC> {
         Ok(Some(commit_ts))
     }
 
-    async fn prewrite(&mut self) -> Result<Option<Timestamp>> {
+    async fn prewrite(&mut self, stats: &mut CommitStats) -> Result<Option<Timestamp>> {
         debug!("prewriting");
         let primary_lock = self.primary_key.clone().unwrap();
         let elapsed = self.start_instant.elapsed().as_millis() as u64;
@@ -1380,6 +1406,7 @@ impl<PdC: PdClient> Committer<PdC> {
             .plan();
         let response = plan.execute().await?;
 
+        stats.prewrite_responses = response.len();
         if self.options.try_one_pc && response.len() == 1 {
             if response[0].one_pc_commit_ts == 0 {
                 return Err(Error::OnePcFailure);

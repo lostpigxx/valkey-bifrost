@@ -8,7 +8,7 @@
 
 ## 快速运行
 
-准备稳定版 Rust、C 编译器和 Valkey 9.1.x。项目内含 [Valkey 9.1.0 模块头文件与许可](vendor/valkey/README.md)。在仓库根目录执行以下命令，使用单独的本地端口和内存后端。
+准备稳定版 Rust、C 编译器和 Valkey 9.1.x。项目内含 [Valkey 9.1.0 模块头文件与许可](vendor/valkey/README.md)和[带锁复用与提交计时扩展的 tikv-client 0.4.0](vendor/tikv-client/BIFROST.md)。在仓库根目录执行以下命令，使用单独的本地端口和内存后端。
 
 ```sh
 cargo build --locked --release
@@ -100,7 +100,11 @@ python3 tests/matrix.py --rounds 3 --hot-operations 100000 > target/final.jsonl
 
 `tests/stack.py` 启动绑定回环地址的临时 PD 和 TiKV，测试完成后自动关闭并清理数据。`regions.py` 和 `recovery.py` 自建临时栈，分别测试 Region 切分和终止临时 TiKV 后的恢复。不要把 `BIFROST_TEST_PD` 手动指向已有环境，测试会写入数据并修改槽位归属。
 
-### 跨键合批与错误隔离
+### Phase 2 跨 Region 写入
+
+保留悲观当前读和预写检查。加锁阶段的明确死锁在确认回滚后处理，已锁齐的写集合直接暂存。跨键合批按压力调节并发。`INFO bifrost` 提供分阶段耗时、实际 1PC / 2PC 确认数、锁冲突与拆批原因。本机 100 并发跨区递增在五轮直接对照中吞吐提高 15.7%，写 P99 从 8.23 升至 9.73 ms。参见[逐项压测、尾延迟回退、指标口径和复现步骤](experiments/phase2/README.md)。
+
+### 早期跨键合批与错误隔离
 
 在同一个临时 TiKV 上交替测试原版与最终版，100 条连接写入 1,024 个不同槽的键，三轮中位数如下。
 
@@ -112,7 +116,7 @@ python3 tests/matrix.py --rounds 3 --hot-operations 100000 > target/final.jsonl
 
 加入约 20% 非整数错误后，启用批内错误隔离使合法写入从每秒 10,006.5 次升至 25,611.9 次。单热点在最终版对照中吞吐下降 2.7%。本机独立重启测试波动明显，见[逐项压测、回退结果和复现步骤](cross-performance.md)。
 
-跨 Region 的分阶段计时、双实例死锁复现和未合入正式模块的实验见[跨 Region 悲观写入分析](experiments/regions/README.md)。
+历史分阶段计时、双实例死锁复现和键布局实验见[跨 Region 悲观写入分析](experiments/regions/README.md)。
 
 ### 上一轮五项优化的本机验证
 

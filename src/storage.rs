@@ -8,7 +8,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 mod cross;
+mod metrics;
 pub use cross::MAX_BATCH;
+use metrics::Metrics;
+use std::sync::atomic::Ordering::Relaxed;
 use tikv_client::transaction::Mutation;
 use tikv_client::{CheckLevel, KvPair, Transaction, TransactionClient, TransactionOptions};
 use tokio::sync::{Mutex, OnceCell};
@@ -27,6 +30,7 @@ pub struct Store {
     backend: Backend,
     cache: Option<Cache>,
     reads: Reads,
+    metrics: Metrics,
     owner: Owner,
     // Local admission only. TiKV also serializes other processes on each stripe.
     lanes: Vec<Arc<Lane>>,
@@ -172,6 +176,7 @@ impl Store {
             backend,
             cache: None,
             reads: Reads::new(),
+            metrics: Metrics::default(),
             owner,
             lanes: (0..16384).map(|_| Arc::new(Lane::default())).collect(),
             cross: cross::Pool::new(MAX_BATCH),
@@ -235,7 +240,8 @@ impl Store {
         }
         let epoch = self.owner.epoch.checked_add(1).ok_or(Error::Overflow)?;
         let owner = Owner { id: next_id, epoch };
-        let (mut tx, values) = lock_current(self.client().await?, slot, None).await?;
+        let (mut tx, values) =
+            lock_current(&self.metrics, self.client().await?, slot, None).await?;
         let staged = async {
             let authority = Authority::decode(slot, values)?;
             authority.root.check(self.owner)?;
@@ -247,14 +253,14 @@ impl Store {
             for (k, state) in authority.active {
                 changes.push(Mutation::Put(k.into(), State { owner, ..state }.encode()));
             }
-            tx.batch_mutate_locked(changes).map_err(unavailable)?;
+            self.metrics.stage(&mut tx, changes)?;
             Ok(State {
                 owner,
                 ..authority.total
             })
         }
         .await;
-        finish(tx, staged).await
+        finish(&self.metrics, tx, staged).await
     }
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
@@ -322,10 +328,12 @@ impl Store {
 
         // Bound local queue memory. Collisions only reduce concurrency.
         let lane = usize::from(req.slot ^ (u16::from(id) << 6));
+        let waiting = std::time::Instant::now();
         let batch = match self.lanes[lane].enter(&req).await {
             Admission::Finished(reply) => return reply,
             Admission::Lead(batch) => batch,
         };
+        self.metrics.lane_wait.record(waiting.elapsed());
         let outcome = self.dispatch(client, req, meta, key, &batch).await;
         if let Ok(replies) = &outcome {
             self.grouped.fetch_add(
@@ -344,7 +352,8 @@ impl Store {
         key: Vec<u8>,
         batch: &Batch,
     ) -> Result<Vec<Result<Reply>>> {
-        let (mut tx, mut values) = lock_current(client, req.slot, Some((&meta, &key))).await?;
+        let (mut tx, mut values) =
+            lock_current(&self.metrics, client, req.slot, Some((&meta, &key))).await?;
         let staged = async {
             // A snapshot get here could predate the transaction that just released the slot.
             let mut changes = Vec::with_capacity(3);
@@ -359,8 +368,10 @@ impl Store {
             };
             state.check(self.owner)?;
             let raw = values.remove(&key);
-            let now = client
-                .current_timestamp()
+            let now = self
+                .metrics
+                .txn_clock
+                .time(client.current_timestamp())
                 .await
                 .map_err(unavailable)?
                 .physical as u64;
@@ -371,11 +382,11 @@ impl Store {
             };
             changes.push(Mutation::Put(meta.into(), state.encode()));
             changes.push(data);
-            tx.batch_mutate_locked(changes).map_err(unavailable)?;
+            self.metrics.stage(&mut tx, changes)?;
             Ok(result.replies)
         }
         .await;
-        finish(tx, staged).await
+        finish(&self.metrics, tx, staged).await
     }
 }
 
@@ -434,6 +445,7 @@ pub(crate) fn by_key(pairs: impl IntoIterator<Item = KvPair>) -> Map {
 }
 
 async fn lock_current(
+    metrics: &Metrics,
     client: &TransactionClient,
     slot: u16,
     target: Option<(&[u8], &[u8])>,
@@ -445,27 +457,35 @@ async fn lock_current(
     // Another process may commit between fetching for_update_ts and taking the
     // first lock, or concurrent Region requests can form a wait cycle.
     for attempt in 0..=LOCK_RETRIES {
-        let mut tx = begin(client).await?;
-        let locked = async {
-            let mut values = by_key(tx.batch_get_for_update(keys.clone()).await?);
-            // Always lock stripes before the root, even during handoff.
-            // An absent stripe must inherit the latest root, never default 1/1.
-            if target.is_none_or(|(stripe, _)| !values.contains_key(stripe)) {
-                let root = slot_key(slot);
-                if let Some(raw) = tx.get_for_update(root.clone()).await? {
-                    values.insert(root, raw);
+        let mut tx = metrics.txn_begin.time(begin(client)).await?;
+        let locked = metrics
+            .txn_lock
+            .time(async {
+                let mut values = by_key(tx.batch_get_for_update(keys.clone()).await?);
+                // Always lock stripes before the root, even during handoff.
+                // An absent stripe must inherit the latest root, never default 1/1.
+                if target.is_none_or(|(stripe, _)| !values.contains_key(stripe)) {
+                    let root = slot_key(slot);
+                    if let Some(raw) = tx.get_for_update(root.clone()).await? {
+                        values.insert(root, raw);
+                    }
                 }
-            }
-            Ok(values)
-        }
-        .await;
+                Ok(values)
+            })
+            .await;
         match locked {
             Ok(values) => return Ok((tx, values)),
             Err(e) => {
-                tx.rollback().await.map_err(unavailable)?;
-                if lock_failure(&e).is_none() || attempt == LOCK_RETRIES {
+                let kind = metrics.classify(&e);
+                metrics.rollback(&mut tx).await?;
+                if kind.is_none() {
                     return Err(unavailable(e));
                 }
+                if attempt == LOCK_RETRIES {
+                    metrics.lock_exhausted.fetch_add(1, Relaxed);
+                    return Err(unavailable(e));
+                }
+                metrics.lock_retries.fetch_add(1, Relaxed);
                 tokio::time::sleep(std::time::Duration::from_millis(1 << attempt.min(5))).await;
             }
         }
@@ -482,15 +502,15 @@ fn confirmed<T>(outcome: tikv_client::Result<Option<T>>) -> Result<()> {
     }
 }
 
-async fn finish<T>(mut tx: Transaction, staged: Result<T>) -> Result<T> {
+async fn finish<T>(metrics: &Metrics, mut tx: Transaction, staged: Result<T>) -> Result<T> {
     match staged {
         Ok(reply) => {
             // Never resubmit an increment on a missing commit acknowledgement.
-            confirmed(tx.commit().await)?;
+            metrics.commit(&mut tx).await?;
             Ok(reply)
         }
         Err(err) => {
-            let _ = tx.rollback().await;
+            let _ = metrics.rollback(&mut tx).await;
             Err(err)
         }
     }
@@ -547,10 +567,14 @@ mod tests {
             .unwrap();
         let meta = stripe_key(slot, stripe(b"k"));
         let key = data_key(slot, b"k");
-        let (mut tx, mut values) =
-            lock_current(old.client().await.unwrap(), slot, Some((&meta, &key)))
-                .await
-                .unwrap();
+        let (mut tx, mut values) = lock_current(
+            &old.metrics,
+            old.client().await.unwrap(),
+            slot,
+            Some((&meta, &key)),
+        )
+        .await
+        .unwrap();
         let mut state = State::decode(values.remove(&meta)).unwrap();
         let mut transfer = tokio::spawn(async move { coordinator.transfer(slot, 2).await });
         assert!(
@@ -642,6 +666,7 @@ mod tests {
 
         // Holding stripe a must not delay an already materialized stripe b.
         let (mut held, _) = lock_current(
+            &db.metrics,
             client,
             slot,
             Some((&stripe_key(slot, stripe(b"a")), &data_key(slot, b"a"))),

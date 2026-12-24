@@ -1,0 +1,6 @@
+{"backend": "base", "run": 1, "success": 2854, "unavailable": 26, "elapsed_s": 0.487659, "ops_s": 5852.5}
+{"backend": "p23", "run": 1, "success": 2880, "unavailable": 0, "elapsed_s": 0.379299, "ops_s": 7593.0, "lock_deadlocks": 10, "lock_conflicts": 310, "lock_retries": 146, "lock_exhausted": 0, "cross_lock_splits": 174, "commit_1pc": 0, "commit_2pc": 1781, "commit_unconfirmed": 0, "rollback_failed": 0, "unknown": 0, "txn_rollback_calls": 320}
+{"backend": "p23", "run": 2, "success": 2880, "unavailable": 0, "elapsed_s": 0.372182, "ops_s": 7738.1, "lock_deadlocks": 8, "lock_conflicts": 330, "lock_retries": 164, "lock_exhausted": 0, "cross_lock_splits": 174, "commit_1pc": 0, "commit_2pc": 1788, "commit_unconfirmed": 0, "rollback_failed": 0, "unknown": 0, "txn_rollback_calls": 338}
+{"backend": "base", "run": 2, "success": 2864, "unavailable": 16, "elapsed_s": 0.485336, "ops_s": 5901.1}
+{"backend": "base", "run": 3, "success": 2862, "unavailable": 18, "elapsed_s": 0.490925, "ops_s": 5829.8}
+{"backend": "p23", "run": 3, "success": 2880, "unavailable": 0, "elapsed_s": 0.385608, "ops_s": 7468.7, "lock_deadlocks": 9, "lock_conflicts": 345, "lock_retries": 170, "lock_exhausted": 0, "cross_lock_splits": 184, "commit_1pc": 0, "commit_2pc": 1828, "commit_unconfirmed": 0, "rollback_failed": 0, "unknown": 0, "txn_rollback_calls": 354}

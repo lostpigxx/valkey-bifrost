@@ -79,7 +79,7 @@ macOS ARM64，本机单 PD 8.5.2、单 TiKV 8.5.2、Valkey 9.1.0，Rust 1.100.1 
 
 ## 复现
 
-在本报告对应的提交下，从仓库根目录执行。按[项目说明](../../README.md)准备 Rust、Python 和各服务程序。先构建正式模块以缓存锁定依赖。实验脚本只在 `target/` 下的独立副本应用补丁，产生的 `libregion_probe` 仅供测试。测试自行启动空的本地临时数据库，新的输出与本目录的历史数据分开保存。
+历史实验补丁以 [`c08619a`](https://github.com/lostpigxx/valkey-bifrost/tree/c08619a) 为准。请在该提交的独立工作树根目录执行。当前模块见 [Phase 2 正式对照](../phase2/README.md)。按[项目说明](../../README.md)准备 Rust、Python 和各服务程序。先构建正式模块以缓存锁定依赖。实验脚本只在 `target/` 下的独立副本应用补丁，产生的 `libregion_probe` 仅供测试。测试自行启动空的本地临时数据库，新的输出与本目录的历史数据分开保存。
 
 ```sh
 set -eu

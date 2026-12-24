@@ -43,10 +43,21 @@ def check(pd):
         assert c("BR.SET", key, 0) == "OK"
         assert c("BR.INCRBY", key, 1) == 1
         assert c("BR.GET", key) == c("BR.GET", key) == b"1"
+        before = c.stats()
+        assert before["bifrost_commit_1pc"] == 2
+        assert before["bifrost_commit_2pc"] == 0
+        assert before["bifrost_reused_locks"] == 5
         separated = split(pd)
         for i in range(2, 52):
             assert c("BR.INCRBY", key, 1) == i
             assert c("BR.GET", key) == str(i).encode()
+        after = c.stats()
+        assert after["bifrost_commit_1pc"] == 2
+        assert after["bifrost_commit_2pc"] == after["bifrost_txn_primary_calls"] == 50
+        assert after["bifrost_prewrite_responses"] == 102
+        for stage in ("begin", "lock", "clock", "stage", "commit", "prewrite"):
+            assert after[f"bifrost_txn_{stage}_calls"] == 52
+            assert after[f"bifrost_txn_{stage}_ns"] > 0
         # Without the cache, batch_get spans both Regions in one snapshot.
         with valkey(f"pd_endpoints={pd}") as other, Client(other) as plain:
             assert plain("BR.GET", key) == b"51"

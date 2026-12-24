@@ -14,6 +14,8 @@ pub(crate) use lock::resolve_locks;
 pub(crate) use lock::HasLocks;
 pub use snapshot::Snapshot;
 pub use transaction::CheckLevel;
+// Bifrost extension for per-attempt measurements.
+pub use transaction::CommitStats;
 #[doc(hidden)]
 pub use transaction::HeartbeatOption;
 pub use transaction::Mutation;

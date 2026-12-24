@@ -137,6 +137,7 @@ struct Service {
     next: u64,
     rejected: u64,
     timeouts: u64,
+    unknown: u64,
     errors: u64,
 }
 
@@ -180,6 +181,7 @@ impl Service {
             next: 0,
             rejected: 0,
             timeouts: 0,
+            unknown: 0,
             errors: 0,
         })
     }
@@ -236,6 +238,7 @@ impl Service {
             if let Some(bc) = self.pending.remove(&job.id) {
                 self.timeouts += u64::from(job.timeout);
                 self.errors += u64::from(job.answer.is_err());
+                self.unknown += u64::from(matches!(job.answer, Err(Error::Unknown)));
                 // Valkey owns this Box until its free_privdata callback.
                 unsafe { bf_complete(bc, Box::into_raw(Box::new(job.answer)).cast()) }
             }
@@ -357,6 +360,9 @@ extern "C" fn bf_metrics(ctx: Ptr) {
                 bf_metric(ctx, c"rejected".as_ptr(), s.rejected);
                 bf_metric(ctx, c"timeouts".as_ptr(), s.timeouts);
                 bf_metric(ctx, c"errors".as_ptr(), s.errors);
+                bf_metric(ctx, c"unknown".as_ptr(), s.unknown);
+                s.store
+                    .write_metrics(|name, value| bf_metric(ctx, name.as_ptr(), value));
             }
         }
     });

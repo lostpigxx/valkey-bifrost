@@ -217,7 +217,9 @@ impl Store {
             let start = Instant::now();
             let _permit = pool.slots.acquire_many(plan.units).await.unwrap();
             let mut group = window.lock().unwrap().take().unwrap().members;
-            pool.observe_wait(start.elapsed().as_micros() as u64);
+            let elapsed = start.elapsed();
+            self.metrics.cross_wait.record(elapsed);
+            pool.observe_wait(elapsed.as_micros() as u64);
             group.retain(|m| !m.send.is_closed());
             if group.len() == 1 {
                 return self.write(client, req, meta, key, batch).await;
@@ -263,12 +265,15 @@ impl Store {
         if keys.len() != 2 * group.len() {
             return Ok(Decision::Split);
         }
-        let mut tx = begin(client).await?;
-        let mut current = match tx.batch_get_for_update(keys).await {
+        let metrics = &self.metrics;
+        let mut tx = metrics.txn_begin.time(begin(client)).await?;
+        let mut current = match metrics.txn_lock.time(tx.batch_get_for_update(keys)).await {
             Ok(pairs) => by_key(pairs),
             Err(e) => {
-                tx.rollback().await.map_err(unavailable)?;
-                return if lock_failure(&e).is_some() {
+                let kind = metrics.classify(&e);
+                metrics.rollback(&mut tx).await?;
+                return if kind.is_some() {
+                    metrics.cross_lock_splits.fetch_add(1, Relaxed);
                     Ok(Decision::Split)
                 } else {
                     Err(unavailable(e))
@@ -278,12 +283,13 @@ impl Store {
         // Only the single-key path can safely initialize an absent stripe
         // while holding the fallback root. Split before buffering writes.
         if group.iter().any(|m| !current.contains_key(&m.meta)) {
-            tx.rollback().await.map_err(unavailable)?;
+            metrics.rollback(&mut tx).await?;
+            metrics.cross_cold_splits.fetch_add(1, Relaxed);
             return Ok(Decision::Split);
         }
-        let now = match client.current_timestamp().await {
+        let now = match metrics.txn_clock.time(client.current_timestamp()).await {
             Ok(ts) => ts.physical as u64,
-            Err(e) => return finish(tx, Err(unavailable(e))).await,
+            Err(e) => return finish(metrics, tx, Err(unavailable(e))).await,
         };
         let mut mutations = Vec::with_capacity(group.len() * 2);
         let mut replies = Vec::with_capacity(group.len());
@@ -304,13 +310,13 @@ impl Store {
             .isolated
             .fetch_add((group.len() - valid) as u64, Relaxed);
         if valid == 0 {
-            tx.rollback().await.map_err(unavailable)?;
+            metrics.rollback(&mut tx).await?;
             return Ok(Decision::Finished(replies));
         }
         // A commit error applies to all candidate writes. Already rejected
         // commands have no mutations and retain their individual errors.
-        let staged = tx.batch_mutate_locked(mutations).map_err(unavailable);
-        let status = finish(tx, staged).await;
+        let staged = metrics.stage(&mut tx, mutations);
+        let status = finish(metrics, tx, staged).await;
         #[cfg(test)]
         let status = if self.cross.lose_ack.swap(false, Relaxed) {
             status.unwrap();
@@ -440,6 +446,41 @@ mod tests {
         let group = window.as_ref().unwrap();
         assert_eq!(group.members.len(), 7);
         assert!(group.bytes <= INPUT_BYTES);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn largest_window_reads_all_old_values_before_overwriting() {
+        let db = store();
+        let slots = 1300..1300 + MAX_BATCH as u16;
+        let old = vec![b'x'; crate::protocol::MAX_VALUE];
+        for slot in slots.clone() {
+            assert_eq!(db.execute(set(slot, &old)).await, Ok(Reply::Ok));
+        }
+        // Prevent early sealing. Only the small replacement values are
+        // eligible for grouping. The locked read still returns all 16 MiB.
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
+        let mut writes = Vec::new();
+        for slot in slots.clone() {
+            let mut task = Box::pin(db.execute(set(slot, b"new")));
+            tokio::select! {
+                biased;
+                _ = &mut task => panic!("early execution"),
+                _ = std::future::ready(()) => {}
+            }
+            writes.push(task);
+        }
+        drop(held);
+        for task in writes {
+            assert_eq!(task.await, Ok(Reply::Ok));
+        }
+        assert_eq!(db.cross_stats(), (1, MAX_BATCH as u64, 0, 0));
+        for slot in slots {
+            assert_eq!(
+                db.execute(request(slot, Operation::Get)).await,
+                Ok(Reply::Value(Some(b"new".to_vec())))
+            );
+        }
     }
 
     #[tokio::test]
