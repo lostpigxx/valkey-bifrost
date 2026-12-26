@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import secrets
 
 from bifrost import Client, Ticket
+import bifrost_business as business
 
 
 class LostLease(Exception):
@@ -82,11 +83,17 @@ class Queue:
                 raise InvalidState(job) from exc
         return State(payload, owner, attempt, limit, done, dead, tuple(row[1] for row in data))
 
-    def _transition(self, job, state, actions, label, *, grant=False):
+    def business_key(self, name: bytes) -> bytes:
+        return self.prefix + b"data:" + _id(name)
+
+    def _terms(self, job, state, actions):
         # Cover the whole observation, including absent terminal records.
         keys = self._keys(job)
         indices = list(actions) + [i for i in range(len(keys)) if i not in actions]
-        terms = [(keys[i], state.versions[i], *actions.get(i, ("CHECK",))) for i in indices]
+        return [(keys[i], state.versions[i], *actions.get(i, ("CHECK",))) for i in indices]
+
+    def _transition(self, job, state, actions, label, *, grant=False):
+        terms = self._terms(job, state, actions)
         send = self.client.applyv if grant else self.client.apply
         return send(*terms, label=label)
 
@@ -179,13 +186,24 @@ class Queue:
             raise LostLease(lease.job)
         return self._handle(lease.job, owner, answer.versions[0])
 
-    def ack(self, lease: Lease, result: bytes = b""):
-        if not isinstance(result, bytes):
-            raise TypeError("expected a binary result")
+    def _finish_terms(self, lease, result, changes):
         state = self._owned(lease)
         actions = {1: ("DEL",), 0: ("DEL",), 2: ("DEL",), 3: ("SET", result)}
-        answer = self._transition(lease.job, state, actions, b"ack")
+        return self._terms(lease.job, state, actions) + business.prepare(self, changes)
+
+    def ack(self, lease: Lease, result: bytes = b"", *, changes=()):
+        if not isinstance(result, bytes):
+            raise TypeError("expected a binary result")
+        changes = tuple(changes)
+        if len(changes) > 7:
+            raise ValueError("at most seven business actions")
+        terms = self._finish_terms(lease, result, changes)
+        send = self.client.applyv if changes else self.client.apply
+        answer = send(*terms, label=b"ack")
         if not answer.applied:
+            if changes:
+                self._owned(lease)
+                raise business.ConditionFailed(lease.job)
             raise LostLease(lease.job)
         return answer
 

@@ -22,3 +22,9 @@
 新增 `BR.APPLYV n (key token action ...)* [ID id]`，沿用 [APPLY 动作](phase13.md)，支持 1～12 项，最多 64 参数。成功返回 [1, 依次对应的版本数组]，CHECK 原样返回，删除给出缺失版本。冲突返回 [0, 空数组]。只从事务待提交记录生成版本，带 ID 时 03/FFFA 保存版本和规范请求并带独立 CRC，含该记录时归档使用 BFRST008。旧命令和 1～7 版备份继续兼容。先停流统一升级工具、模块及客户端。
 
 Python applyv 的 Result.versions 按原顺序保存在 SQLite 的 grants 表。新领取和续期使用该版本，恢复必须同时匹配当前随机持有者和原始版本。旧日志缺少版本时不能恢复操作权。两后端、RESP2/3、12 个同分区键、同 ID 竞争、真实 Cluster 交接、P15 恢复及 8 份损坏归档验证通过。
+
+## P16.3 任务确认与同槽业务变更原子提交
+
+Queue.ack 可附加最多 7 个不同业务键的 SetValue、Adjust 或 Check。通过 queue.business_key 映射到独立的 data 命名空间。Adjust 对缺失按零计算，保留既有期限，仅接受规范有符号 64 位整数和明确上下限。SetValue 可指定旧值或缺失条件。客户端先读后计算，最终由同一笔事务校验任务五键和业务键。条件冲突抛 ConditionFailed，失去租约抛 LostLease。
+
+[p16_business](tests/p16_business.py) 在内存和双实例切分 TiKV 通过。核对整数边界、错误类型、末项前提失败和重复目标的原子性。12 个任务争 1 件库存，只有一笔同时完成任务并增加积分。
