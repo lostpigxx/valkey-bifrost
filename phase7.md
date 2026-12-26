@@ -31,3 +31,7 @@
 ## P7.6 同槽 ZSet 集合运算与原子 STORE
 
 - `tests/p7_zset.py` 的 algebra 在两后端对照原生通过。ZUNION、ZINTER、ZDIFF、ZINTERCARD 和三个 STORE，Set 隐式分数 1，重复源的独立权重，SUM/MIN/MAX，LIMIT，动态键位置，跨槽拒绝和目标与源重叠。错误时保留目标值和 TTL，成功替换清 TTL，空输出删除目标。
+
+## P7.7 ZSet 版本缓存、整键过期与两类索引回收
+
+- fault 模块 `tests/p7_zset.py` 的 lifetime 及 `python3 tests/p7_lifecycle.py` 通过。包括类型隔离、TTL 保留与更新、缓存负结果、覆盖、授权转移、锁前变化和补锁时源过期。晚到的旧缓存填充不遮蔽新分数。过期候选被 Hash 替换后只回收旧代 05/06，未改变新对象和 revision。

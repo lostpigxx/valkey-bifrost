@@ -190,5 +190,30 @@ def algebra(c, port):
         c("DEL", key)
         c("BR.DEL", key)
 
+def lifetime(c, port):
+    from stack import wait
+    assert c("BR.ZADD", K, 2, F) == 1
+    for op in [("GET", K), ("HGET", K, F), ("SADD", K, F), ("INCR", K)]:
+        assert c("BR."+op[0], *op[1:]).startswith("-WRONGTYPE")
+    assert c("BR.MGET", K, K) == [None, None] and c("BR.EXISTS", K) == 1
+    assert c("BR.PEXPIRE", K, 60000) == 1
+    assert c("BR.ZINCRBY", K, 1, F) == b"3" and c("BR.PTTL", K) > 0
+    assert c("BR.PERSIST", K) == 1 and c("BR.PTTL", K) == -1
+    assert c("BR.ZSCORE", K, "") is None
+    assert c("BR.ZADD", K, 4, "") == 1 and c("BR.ZSCORE", K, "") == b"4"
+    assert c("BR.PEXPIRE", K, 450) == 1
+    assert c("BR.ZSCORE", K, "") == b"4"
+    wait(lambda: c("BR.ZSCORE", K, "") is None)
+    assert c("BR.ZADD", K, 8, F) == 1 and c("BR.ZCARD", K) == 1
+    assert c("BR.EXPIRE", K, 120) == 1 and c("BR.SET", K, "str", "XX", "KEEPTTL") == "OK"
+    assert c("BR.PTTL", K) > 0 and c("BR.ZCARD", K).startswith("-WRONGTYPE")
+    assert c("BR.DEL", K) == 1
+    for op in [("SADD", K, F), ("HSET", K, F, 5)]:
+        assert c("BR."+op[0], *op[1:]) == 1 and c("BR.ZADD", K, 1, F).startswith("-WRONGTYPE")
+        assert c("BR.DEL", K) == 1
+    assert c("BR.ZADD", K, 1, F) == 1 and c("BR.MSET", K, "s", A, "t") == "OK"
+    assert c("BR.MGET", K, A) == [b"s", b"t"]
+    assert c("BR.DEL", K) == c("BR.DEL", A) == 1
+
 if __name__ == "__main__":
-    run(basic, options, ranges, increments, scan_trim, algebra)
+    run(basic, options, ranges, increments, scan_trim, algebra, lifetime)

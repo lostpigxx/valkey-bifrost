@@ -168,13 +168,20 @@ pub(super) fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8>
 }
 
 pub(super) fn field_parts(key: &[u8]) -> Result<(&[u8], u64, &[u8])> {
-    let [5, _, _, hi, lo, body @ ..] = key else {
+    let [5 | 6, _, _, hi, lo, body @ ..] = key else {
         return Err(Error::Corrupt);
     };
     let len = u16::from_be_bytes([*hi, *lo]) as usize;
     let (name, rest) = body.split_at_checked(len).ok_or(Error::Corrupt)?;
     let (version, field) = rest.split_at_checked(8).ok_or(Error::Corrupt)?;
     let generation = u64::from_be_bytes(version.try_into().unwrap());
+    let field = if key[0] == 6 {
+        let (score, m) = field.split_at_checked(8).ok_or(Error::Corrupt)?;
+        crate::protocol::Score::decode(score)?;
+        m
+    } else {
+        field
+    };
     if len > crate::protocol::MAX_KEY || field.len() > crate::protocol::MAX_FIELD || generation == 0
     {
         return Err(Error::Corrupt);

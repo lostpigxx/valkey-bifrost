@@ -261,12 +261,45 @@ impl Plan<'_> {
     }
 }
 
+async fn cached_score(
+    cache: &Cache,
+    key: &[u8],
+    state: State,
+    now: u64,
+    expires: u64,
+    fetch: impl std::future::Future<Output = Result<Option<Vec<u8>>>>,
+) -> Result<Reply> {
+    let reply = cache
+        .read(key, state, now, async {
+            Ok(fetch.await?.map(|value| Record { expires, value }.encode()))
+        })
+        .await?;
+    let Reply::Value(value) = reply else {
+        return Err(Error::Corrupt);
+    };
+    Ok(Reply::Score(
+        value.as_deref().map(Score::decode).transpose()?,
+    ))
+}
+
 impl Store {
     pub(in crate::storage) async fn sorted(&self, req: &Request, op: &ZOp) -> Result<Reply> {
         let slot = req.slot;
         if let Backend::Memory(db) = &self.backend {
             let mut db = db.lock().await;
-            let (reply, changes) = Plan::new(req, self.owner, &db, now_ms()?).sorted(req, op)?;
+            let now = now_ms()?;
+            let plan = Plan::new(req, self.owner, &db, now);
+            if let (Some(cache), ZOp::Score(m)) = (&self.cache, op) {
+                let Some(h) = plan.zheader(&req.key, false)? else {
+                    return Ok(Reply::Score(None));
+                };
+                let key = member_key(slot, &req.key, h.generation, m);
+                let state = plan.state(&req.key)?;
+                let value = db.get(&key).cloned();
+                drop(db);
+                return cached_score(cache, &key, state, now, h.expires, async { Ok(value) }).await;
+            }
+            let (reply, changes) = plan.sorted(req, op)?;
             apply_memory(&mut db, slot, changes)?;
             return Ok(reply);
         }
@@ -302,6 +335,27 @@ impl Store {
             else {
                 continue;
             };
+            if let (Some(cache), ZOp::Score(m)) = (&self.cache, op) {
+                let key = member_key(slot, name, h.generation, m);
+                let state = Plan::new(req, self.owner, &view, now).state(name)?;
+                let reply = cached_score(cache, &key, state, now, h.expires, async {
+                    #[cfg(feature = "fault-injection")]
+                    tikv_client::test_gate::pause("zset_fill").await;
+                    let value = snapshot.get(key.clone()).await.map_err(unavailable)?;
+                    if let Some(raw) = &value {
+                        let index =
+                            object::order_key(slot, name, h.generation, Score::decode(raw)?, m);
+                        if snapshot.get(index).await.map_err(unavailable)?.as_deref() != Some(&[]) {
+                            return Err(Error::Corrupt);
+                        }
+                    }
+                    check_snapshot(client, version).await?;
+                    Ok(value)
+                })
+                .await?;
+                check_snapshot(client, version).await?;
+                return Ok(reply);
+            }
             for range in ranges(slot, name, h) {
                 view.extend(by_key(
                     snapshot
