@@ -25,6 +25,12 @@ static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return submit(ctx, argv, argc, 1);
 }
 
+// The variadic ID forms put the ID before all business arguments.
+static int after_id(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (argc < 3) return ValkeyModule_WrongArity(ctx);
+    return submit(ctx, argv, argc, 2);
+}
+
 // A routing key does not authorize enumeration of other names in the slot.
 static int slot_scan(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     ValkeyModuleString *name = ValkeyModule_GetCurrentUserName(ctx);
@@ -166,6 +172,8 @@ int bf_register(void *ctx, int fd) {
                                       "write blocking deny-script getkeys-api", 0, 0, 0))
             return VALKEYMODULE_ERR;
     return ValkeyModule_CreateCommand(ctx, "br.smove", command, write, 1, 2, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.delid", after_id, write, 2, -1, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.msetnxid", after_id, write, 2, -1, 2)
         || ValkeyModule_CreateCommand(ctx, "br.copy", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.rename", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.renamenx", command, write, 1, 2, 1)

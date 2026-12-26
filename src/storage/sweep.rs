@@ -8,11 +8,11 @@ pub(super) fn entry<'a>(key: &'a [u8], raw: &[u8]) -> Result<(&'a [u8], u64)> {
             Ok((name, Record::decode(raw.to_vec())?.expires))
         }
         [3, _, _, hi, lo, body @ ..] => {
-            receipt::validate(raw, u16::from_be_bytes([key[1], key[2]]))?;
             let n = u16::from_be_bytes([*hi, *lo]) as usize;
             if n > MAX_KEY || !(n + 9..=n + 72).contains(&body.len()) {
                 return Err(Error::Corrupt);
             }
+            receipt::validate(raw, u16::from_be_bytes([key[1], key[2]]), &body[..n])?;
             let end = u64::from_be_bytes(body[n..n + 8].try_into().unwrap());
             if end == 0 || end > i64::MAX as u64 {
                 return Err(Error::Corrupt);

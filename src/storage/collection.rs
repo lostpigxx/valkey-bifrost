@@ -242,8 +242,9 @@ impl Store {
         let meta: Vec<_> = ids.iter().map(|&id| stripe_key(slot, id)).collect();
         let data: Vec<_> = names.iter().map(|name| data_key(slot, name)).collect();
         let mut heads: Vec<_> = names.iter().map(|name| header_key(slot, name)).collect();
-        if let Operation::Sorted(ZOp::Increment(_, _, Some(id))) | Operation::List(_, Some(id)) =
-            &req.op
+        if let Operation::Sorted(ZOp::Increment(_, _, Some(id)))
+        | Operation::List(_, Some(id))
+        | Operation::Keys(_, Some(id)) = &req.op
         {
             heads.push(receipt::key(slot, &req.key, id));
         }
@@ -277,15 +278,11 @@ impl Store {
                 &req.op,
                 Operation::Keys(crate::protocol::KeyOp::Transfer { .. }, _)
             ) {
-                lock_sources(
-                    client,
-                    &mut tx,
-                    &mut view,
-                    req,
-                    self.owner,
-                    BTreeSet::from([req.key.as_slice()]),
-                )
-                .await?;
+                // A duplicate is resolved solely by its receipt, even if a new
+                // generation has since replaced the source.
+                if !matches!(&req.op,Operation::Keys(_,Some(id)) if view.contains_key(&receipt::key(slot,&req.key,id))) {
+                    lock_sources(client,&mut tx,&mut view,req,self.owner,BTreeSet::from([req.key.as_slice()])).await?;
+                }
             } else if !matches!(req.op, Operation::MSet(_) | Operation::Keys(..)) {
                 lock_sources(client, &mut tx, &mut view, req, self.owner, names).await?;
             }

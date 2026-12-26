@@ -347,6 +347,18 @@ fn multi(slot: u16, args: &[&[u8]], write: bool) -> Result<Operation> {
     }
 }
 
+impl KeyOp {
+    fn set_absent(args: &[&[u8]]) -> Self {
+        Self::SetAbsent(
+            args.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[k, v]| (k.to_vec(), v.to_vec()))
+                .collect(),
+        )
+    }
+}
+
 impl Request {
     // Valkey supplies the slot. The caller must use the same slot for a given key.
     pub fn parse(slot: u16, args: &[&[u8]]) -> Result<Self> {
@@ -356,6 +368,37 @@ impl Request {
         if slot >= 16384 {
             return Err(Error::Arguments);
         }
+        if cmd.eq_ignore_ascii_case(b"BR.DELID") || cmd.eq_ignore_ascii_case(b"BR.MSETNXID") {
+            let [first, ..] = tail else {
+                return Err(Error::Arguments);
+            };
+            let id = RequestId::parse(key)?;
+            let write = cmd.eq_ignore_ascii_case(b"BR.MSETNXID");
+            validate_keys(slot, tail, write)?;
+            let op = if write {
+                KeyOp::set_absent(tail)
+            } else {
+                KeyOp::Delete(tail.iter().map(|k| k.to_vec()).collect())
+            };
+            return Ok(Self {
+                slot,
+                key: first.to_vec(),
+                op: Operation::Keys(op, Some(id)),
+            });
+        }
+        let (tail, transfer_id) = if cmd.eq_ignore_ascii_case(b"BR.COPY")
+            || cmd.eq_ignore_ascii_case(b"BR.RENAME")
+            || cmd.eq_ignore_ascii_case(b"BR.RENAMENX")
+        {
+            match tail {
+                [rest @ .., tag, id] if !rest.is_empty() && tag.eq_ignore_ascii_case(b"ID") => {
+                    (rest, Some(RequestId::parse(id)?))
+                }
+                _ => (tail, None),
+            }
+        } else {
+            (tail, None)
+        };
         if key.len() > MAX_KEY {
             return Err(Error::TooLarge);
         }
@@ -415,14 +458,14 @@ impl Request {
                         dest: dest.to_vec(),
                         mode,
                     },
-                    None,
+                    transfer_id,
                 )
             }
             [dest]
                 if cmd.eq_ignore_ascii_case(b"BR.RENAME")
                     || cmd.eq_ignore_ascii_case(b"BR.RENAMENX") =>
             {
-                validate_keys(slot, &args[1..], false)?;
+                validate_keys(slot, &args[1..3], false)?;
                 Operation::Keys(
                     KeyOp::Transfer {
                         dest: dest.to_vec(),
@@ -432,18 +475,12 @@ impl Request {
                             TransferMode::Rename
                         },
                     },
-                    None,
+                    transfer_id,
                 )
             }
             _ if cmd.eq_ignore_ascii_case(b"BR.MSETNX") => {
                 validate_keys(slot, &args[1..], true)?;
-                let pairs = args[1..]
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|[k, v]| (k.to_vec(), v.to_vec()))
-                    .collect();
-                Operation::Keys(KeyOp::SetAbsent(pairs), None)
+                Operation::Keys(KeyOp::set_absent(&args[1..]), None)
             }
             _ if cmd.eq_ignore_ascii_case(b"BR.MSET") => multi(slot, &args[1..], true)?,
             [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,

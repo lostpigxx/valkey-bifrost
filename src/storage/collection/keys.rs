@@ -124,6 +124,18 @@ impl Plan<'_> {
     }
 
     pub(super) fn whole(mut self, req: &Request) -> Result<(Reply, Updates)> {
+        let save = if let Operation::Keys(op, Some(id)) = &req.op {
+            self.state(&req.key)?;
+            let key = receipt::key(req.slot, &req.key, id);
+            if let Some(reply) =
+                receipt::lookup(&req.op, self.view.get(&key).map(Vec::as_slice), self.now)?
+            {
+                return Ok((reply, self.changes));
+            }
+            Some((key, op))
+        } else {
+            None
+        };
         let reply = match &req.op {
             Operation::Keys(KeyOp::Transfer { dest, mode }, _) => {
                 self.transfer_key(&req.key, dest, *mode)?
@@ -189,6 +201,13 @@ impl Plan<'_> {
             }
             _ => return Err(Error::Arguments),
         };
+        if let Some((key, op)) = save {
+            if !self.changes.contains_key(&data_key(req.slot, &req.key)) {
+                self.advance(&req.key)?;
+            }
+            self.changes
+                .insert(key, Some(receipt::encode_keys(op, &reply)?));
+        }
         // Bound encoded mutations (including repeated physical key prefixes)
         // before staging or changing memory. Never split an atomic operation.
         let bytes: usize = self
