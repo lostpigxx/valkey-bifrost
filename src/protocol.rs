@@ -1,4 +1,6 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
+mod version;
+pub use version::Version;
 mod hash;
 mod list;
 pub use list::ListOp;
