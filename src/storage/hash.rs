@@ -212,6 +212,17 @@ fn change(
             return Err(Error::Corrupt);
         }
         let replacement = match op {
+            HashOp::Increment(_, delta, id) => {
+                let n = current.map(|v| integer(v)).transpose()?.unwrap_or(0);
+                affected = n.checked_add(*delta).ok_or(Error::Overflow)?;
+                if let Some(id) = id {
+                    let mut raw = receipt::encode(*delta, &Ok(Reply::Number(affected)))?;
+                    raw.extend((f.len() as u16).to_be_bytes());
+                    raw.extend(f);
+                    changes.insert(receipt::key(req.slot, &req.key, id), Some(raw));
+                }
+                Some(affected.to_string().into_bytes())
+            }
             HashOp::Set(pairs, nx) => {
                 if *nx && current.is_some() {
                     continue;
@@ -273,6 +284,11 @@ pub(super) fn memory(
     now: u64,
 ) -> Result<Reply> {
     let data = db.get(&data_key(req.slot, &req.key));
+    if let Some((key, _)) = receipt::write_key(req) {
+        if let Some(reply) = receipt::lookup(&req.op, db.get(&key).map(Vec::as_slice), now)? {
+            return Ok(reply);
+        }
+    }
     let h = live(
         data,
         header(data, db.get(&header_key(req.slot, &req.key)), state)?,
@@ -320,6 +336,10 @@ pub(super) async fn write(
             ));
         }
     }
+    let receipt_key = receipt::write_key(req);
+    if let Some((k, _)) = &receipt_key {
+        keys.push(k.clone());
+    }
     keys.sort_unstable();
     let values = by_key(tx.batch_get_for_update(keys).await.map_err(unavailable)?);
     let now = client
@@ -327,6 +347,11 @@ pub(super) async fn write(
         .await
         .map_err(unavailable)?
         .physical as u64;
+    if let Some((k, _)) = &receipt_key {
+        if let Some(reply) = receipt::lookup(&req.op, values.get(k).map(Vec::as_slice), now)? {
+            return Ok((reply, Updates::new()));
+        }
+    }
     let h = live(data.as_ref(), h, now)?;
     change(req, op, state, h, &values)
 }

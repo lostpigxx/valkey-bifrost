@@ -5,6 +5,7 @@ pub const MAX_FIELD: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HashOp {
+    Increment(Vec<u8>, i64, Option<RequestId>),
     Set(BTreeMap<Vec<u8>, Vec<u8>>, bool),
     Delete(BTreeSet<Vec<u8>>),
     Get(Vec<u8>),
@@ -27,6 +28,14 @@ impl HashOp {
             }
         };
         Ok(match tail {
+            [f, n] if cmd.eq_ignore_ascii_case(b"BR.HINCRBY") => {
+                Self::Increment(field(f)?, integer(n)?, None)
+            }
+            [f, n, flag, id]
+                if cmd.eq_ignore_ascii_case(b"BR.HINCRBY") && flag.eq_ignore_ascii_case(b"ID") =>
+            {
+                Self::Increment(field(f)?, integer(n)?, Some(RequestId::parse(id)?))
+            }
             [] if cmd.eq_ignore_ascii_case(b"BR.HLEN") => Self::Len,
             [f] if cmd.eq_ignore_ascii_case(b"BR.HGET") => Self::Get(field(f)?),
             [f] if cmd.eq_ignore_ascii_case(b"BR.HEXISTS") => Self::Exists(field(f)?),
@@ -66,14 +75,14 @@ impl HashOp {
     }
 
     pub(crate) fn is_read(&self) -> bool {
-        !matches!(self, Self::Set(..) | Self::Delete(_))
+        !matches!(self, Self::Set(..) | Self::Delete(_) | Self::Increment(..))
     }
 
     pub(crate) fn fields(&self) -> Vec<&Vec<u8>> {
         match self {
             Self::Set(pairs, _) => pairs.keys().collect(),
             Self::Delete(fields) => fields.iter().collect(),
-            Self::Get(f) | Self::Exists(f) | Self::StrLen(f) => vec![f],
+            Self::Get(f) | Self::Exists(f) | Self::StrLen(f) | Self::Increment(f, ..) => vec![f],
             Self::Many(fields) => fields.iter().collect(),
             Self::Len | Self::All | Self::Keys | Self::Values => vec![],
         }

@@ -19,3 +19,9 @@
 `BR.HSET key field value [field value ...]` 最多 16 对，重复字段最后一项生效，返回新增字段数。`BR.HDEL` 至多 16 个字段，去重计数。`BR.HMGET` 保留顺序、重复项与空缺。`BR.HGETALL`、`BR.HKEYS`、`BR.HVALS` 在一个快照枚举本代字段并校验计数及总字节。HGETALL 在 RESP2 返回交替数组，RESP3 返回 map。每次成功修改整对象版本推进一次。
 
 本机 `python3 tests/p5_hash.py` 双后端通过。验证重复字段、16 对边界、过大参数、整对象超限时无部分写入、两种协议及 80 次写与 80 次并发双字段读，无混合值。
+
+## P5.3 Hash 原子递增、请求去重和结果查询
+
+`BR.HINCRBY key field delta [ID deadline_ms:nonce]` 与 `BR.INCRBY` 共用键级 ID 空间和 `BR.RESULT key id`，保留期沿用 24 小时上限。结果与写入同事务。原 String 结果仍为 16 字节，Hash 追加字段长度和原始字段，即使字段为空也能区分。不同命令、字段或增量复用同一 ID 都返回 IDCONFLICT。同参数重试返回原结果，不受删除和重建影响。空查询不能授权重放。
+
+本机 `python3 tests/p5_hash.py` 和 `python3 tests/receipts.py` 双后端通过。12 路并发同 ID 均得到 5，后续独立递增连续到 17；旧接口 16 路竞争、过期、整数错误、溢出和删除后查询均符合预期。

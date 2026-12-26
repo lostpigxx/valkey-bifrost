@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
 from module import Client, valkey
+from receipts import token
 from regions import split
 from stack import tikv, wait
 
@@ -65,6 +66,31 @@ def multi(c):
     assert c("BR.HDEL", K, "a", "b", "c") == 3
 
 
+def increment(c):
+    rid = token()
+    assert c("BR.HINCRBY", K, F, 2, "ID", rid) == 2
+    assert c("BR.RESULT", K, rid) == 2
+    assert c("BR.HINCRBY", K, F, 4) == 6
+    assert c("BR.HINCRBY", K, F, 2, "ID", rid) == 2
+    assert c("BR.HGET", K, F) == b"6"
+    assert c("BR.HINCRBY", K, "", 2, "ID", rid).startswith("-IDCONFLICT")
+    assert c("BR.HINCRBY", K, F, 3, "ID", rid).startswith("-IDCONFLICT")
+    assert c("BR.INCRBY", K, 2, "ID", rid).startswith("-IDCONFLICT")
+    assert c("BR.HSET", K, "max", 2**63-1, "bad", "01") == 2
+    bad = token() + b"bad"
+    assert c("BR.HINCRBY", K, "max", 1, "ID", bad).startswith("-ERR")
+    assert c("BR.HINCRBY", K, "bad", 1, "ID", bad).startswith("-ERR")
+    assert c("BR.RESULT", K, bad) is None
+    assert c("BR.HMGET", K, "max", "bad") == [str(2**63-1).encode(), b"01"]
+    assert c("BR.HDEL", K, F, "max", "bad") == 3
+    assert c("BR.HINCRBY", K, F, 2, "ID", rid) == 2 and c("BR.TYPE", K) == "none"
+    short = token(500)
+    assert c("BR.HINCRBY", K, "", -1, "ID", short) == -1
+    wait(lambda: str(c("BR.RESULT", K, short)).startswith("-IDEXPIRED"))
+    assert c("BR.HINCRBY", K, "", -1, "ID", short).startswith("-IDEXPIRED")
+    assert c("BR.HDEL", K, "") == 1
+
+
 def check(backend):
     with valkey(backend, "cache_entries=16") as port, Client(port) as c:
         types(c)
@@ -87,6 +113,20 @@ def check(backend):
             list(pool.map(pairs, (True, False)))
         assert c("BR.HMGET", K, "a", "b") == [b"80"]*2
         assert c("BR.HDEL", K, "a", "b") == 2
+        increment(c)
+        rid = token() + b"-race"
+        start = Barrier(12, timeout=15)
+
+        def add(i):
+            with Client(port) as peer:
+                start.wait()
+                assert peer("BR.HINCRBY", K, F, 5, "ID", rid) == 5
+                return peer("BR.HINCRBY", K, F, 1)
+
+        with ThreadPoolExecutor(12) as pool:
+            assert sorted(pool.map(add, range(12))) == list(range(6, 18))
+        assert c("BR.HLEN", K) == 1 and c("BR.HGET", K, F) == b"17"
+        assert c("BR.HDEL", K, F) == 1
         print("Hash checks passed", backend)
 
 
