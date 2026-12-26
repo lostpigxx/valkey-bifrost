@@ -72,6 +72,11 @@ def prepare(queue, changes):
     validate(changes)
     keys = [queue.business_key(v.name) for v in changes]
     rows = queue.client.read("BR.MGETV", *keys)
+    return plan(changes, keys, rows)
+
+
+def plan(changes, keys, rows):
+    """Evaluate already validated conditions against one backend snapshot."""
     plans = []
     for change, key, (value, token) in zip(changes, keys, rows, strict=True):
         if type(change) is Adjust:
@@ -96,6 +101,7 @@ def prepare(queue, changes):
             else:
                 plans.append((key, token, "SET", change.value))
     return plans
+
 
 class OperationConflict(Exception):
     """An operation ID already identifies a different business request."""
