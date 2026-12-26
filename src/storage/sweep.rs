@@ -67,6 +67,8 @@ impl Store {
     }
 
     async fn remove_expired(&self, slot: u16, key: Vec<u8>, candidate: Vec<u8>) -> Result<bool> {
+        #[cfg(feature = "fault-injection")]
+        tikv_client::test_gate::pause("candidate").await;
         let (name, _) = entry(&key, &candidate)?;
         let meta = stripe_key(slot, stripe(name));
         let client = self.client().await?;
