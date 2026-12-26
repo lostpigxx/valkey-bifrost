@@ -206,6 +206,7 @@ async fn locked_plan(
             }
             Operation::Sorted(op) => p.sorted(req, op)?,
             Operation::List(op, _) => p.list(req, op)?,
+            Operation::Compare(op, _) => p.compare(op, client.cluster_id().await)?,
             Operation::MSet(_) | Operation::Keys(..) => p.whole(req)?,
             _ => return Err(Error::Arguments),
         };
@@ -293,6 +294,14 @@ impl Store {
                 if !matches!(&req.op,Operation::Keys(_,Some(id)) if view.contains_key(&receipt::key(slot,&req.key,id))) {
                     lock_sources(client,&mut tx,&mut view,req,self.owner,BTreeSet::from([req.key.as_slice()])).await?;
                 }
+            } else if matches!(&req.op,Operation::Compare(..)){
+                // Only offline restore changes the incarnation. Read it under
+                // lock before deciding conditions or taking the final PD time.
+                if let Some(raw)=tx.get_for_update(vec![8u8]).await.map_err(unavailable)?{
+                    view.insert(vec![8],raw);
+                }
+                #[cfg(feature="fault-injection")]
+                tikv_client::test_gate::pause("compare_locked").await;
             } else if !matches!(req.op, Operation::MSet(_) | Operation::Keys(..)) {
                 lock_sources(client, &mut tx, &mut view, req, self.owner, names).await?;
             }

@@ -2,6 +2,7 @@
 use super::*;
 use crate::protocol::{KeyOp, TransferMode};
 
+mod compare;
 mod scan;
 mod version;
 

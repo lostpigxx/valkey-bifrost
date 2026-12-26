@@ -30,3 +30,7 @@
 
 - VERSION、GETV、MGETV、HGETV 同一快照读取分区、业务内容、期限、恢复代次和键版本，不拼接缓存值。客户端暴露连接时已经校验的 PD 集群编号，内存实例使用独立随机代次。
 - Clippy 提示固定宽度解码使用 as_chunks，修复后全目标通过。`python3 tests/p10_version.py` 在内存和切分 TiKV 上通过。核对 RESP2/3、二进制、同分区无关写入、普通五类型变更、COPY 回执不影响源、TTL 自然过期、错误类型、Hash 字段和内存重启。
+
+## P10.3 单键 CAS、CASDEL 和锁后条件检查
+
+- `tests/p10_cas.py` 的 single 在两后端通过。12 路同令牌竞争只有一笔成功，SET 改回原值、删除重建、先缺失再创建删除、TTL 自然到期均拒绝旧令牌。另测 KEEPTTL、PX、无关键、五类型条件删除、损坏输入与错键令牌。Clippy 全目标通过。

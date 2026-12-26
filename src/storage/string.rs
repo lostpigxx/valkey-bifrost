@@ -9,7 +9,7 @@ pub(super) enum Effect {
     Put(Record),
 }
 
-fn deadline(expiry: Expiry, live: Option<&Record>, now: u64) -> Result<u64> {
+pub(super) fn deadline(expiry: Expiry, live: Option<&Record>, now: u64) -> Result<u64> {
     match expiry {
         Expiry::Permanent => Ok(0),
         Expiry::Keep => Ok(live.map_or(0, |r| r.expires)),

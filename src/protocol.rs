@@ -1,4 +1,6 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
+mod compare;
+pub use compare::{Action, Compare, Term};
 mod version;
 pub use version::Version;
 mod hash;
@@ -118,6 +120,7 @@ pub enum VersionRead {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Compare(Compare, Option<RequestId>),
     Versioned(VersionRead),
     Keys(KeyOp, Option<RequestId>),
     ExistsMany(Vec<Vec<u8>>),
@@ -439,6 +442,9 @@ impl Request {
             });
         }
         let op = match tail {
+            _ if cmd.eq_ignore_ascii_case(b"BR.CAS") || cmd.eq_ignore_ascii_case(b"BR.CASDEL") => {
+                Compare::single(cmd, key, tail)?
+            }
             [] if cmd.eq_ignore_ascii_case(b"BR.VERSION") => {
                 Operation::Versioned(VersionRead::Type)
             }

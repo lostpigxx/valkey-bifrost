@@ -259,6 +259,7 @@ impl Store {
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         match &req.op {
+            Operation::Compare(op, _) => return self.conditional(&req, op).await,
             Operation::Versioned(read) => return self.versioned(&req, read).await,
             Operation::SlotScan(scan) => return self.slot_scan(&req, scan).await,
             Operation::List(op, _) => return self.list(&req, op).await,
