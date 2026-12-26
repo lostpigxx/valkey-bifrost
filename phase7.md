@@ -15,3 +15,7 @@
 ## P7.2 ZADD 条件更新、顺序计数与 INCR
 
 - `tests/p7_zset.py` 的 options 在两后端通过。对照原生 Valkey，CH 按输入顺序累计实际变化，包括重复成员。NX、XX、GT、LT 检查旧值与增量计算后的值。验证选项冲突、未命中空回复、零增量和正负无穷相加失败不落盘。
+
+## P7.3 ZSet 排名、分数区间和二进制字典序查询
+
+- 两后端执行 `tests/p7_zset.py` 的 ranges，与本机 Valkey 9.1 对照正反排名、分数、负下标、开闭端点、LIMIT 和 RESP2/3。初次发现 WITHSCORE 未命中时 RESP2 需要 null array，修复客户端误读及模块返回后增加原始帧断言，重跑通过。BYLEX 按成员字节序，同分集合用于兼容验证。

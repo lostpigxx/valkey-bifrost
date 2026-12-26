@@ -46,7 +46,7 @@ class Client:
             return float(body)
         if tag == b":":
             return int(body)
-        if tag == b"_" or (tag == b"$" and body == b"-1"):
+        if tag == b"_" or (tag in (b"$", b"*") and body == b"-1"):
             return None
         if tag == b"$":
             data = self.file.read(int(body))

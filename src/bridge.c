@@ -104,7 +104,8 @@ int bf_register(void *ctx, int fd) {
                            "br.hget", "br.hexists", "br.hlen", "br.hstrlen", "br.hmget",
                            "br.hgetall", "br.hkeys", "br.hvals", "br.hscan",
                            "br.sismember", "br.scard", "br.smembers", "br.smismember", "br.sscan",
-                           "br.zcard", "br.zscore", "br.zmscore", NULL};
+                           "br.zcard", "br.zscore", "br.zmscore", "br.zrange", "br.zrank",
+                           "br.zrevrank", "br.zcount", NULL};
     const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex",
                             "br.hset", "br.hsetnx", "br.hdel", "br.hincrby",
@@ -141,6 +142,8 @@ int bf_error(void *ctx, const char *s) { return ValkeyModule_ReplyWithError(ctx,
 int bf_ok(void *ctx) { return ValkeyModule_ReplyWithSimpleString(ctx, "OK"); }
 int bf_type(void *ctx, const char *s) { return ValkeyModule_ReplyWithSimpleString(ctx, s); }
 int bf_null(void *ctx) { return ValkeyModule_ReplyWithNull(ctx); }
+int bf_null_array(void *ctx) { return ValkeyModule_ReplyWithNullArray(ctx); }
+int bf_resp3(void *ctx) { return (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) != 0; }
 int bf_score(void *ctx, double n) { return ValkeyModule_ReplyWithDouble(ctx, n); }
 int bf_number(void *ctx, long long n) { return ValkeyModule_ReplyWithLongLong(ctx, n); }
 int bf_bytes(void *ctx, const char *s, size_t len) { return ValkeyModule_ReplyWithStringBuffer(ctx, s, len); }

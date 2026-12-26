@@ -33,6 +33,8 @@ unsafe extern "C" {
     fn bf_set(ctx: Ptr, len: i64) -> c_int;
     fn bf_map(ctx: Ptr, len: i64) -> c_int;
     fn bf_null(ctx: Ptr) -> c_int;
+    fn bf_null_array(ctx: Ptr) -> c_int;
+    fn bf_resp3(ctx: Ptr) -> c_int;
     fn bf_score(ctx: Ptr, n: f64) -> c_int;
     fn bf_number(ctx: Ptr, n: i64) -> c_int;
     fn bf_bytes(ctx: Ptr, bytes: *const u8, len: usize) -> c_int;
@@ -352,6 +354,28 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                         None => bf_null(ctx),
                     };
                 }
+                rc
+            }
+            Ok(Reply::Scored(items, with_scores)) => {
+                let nested = *with_scores && bf_resp3(ctx) != 0;
+                let width = if *with_scores && !nested { 2 } else { 1 };
+                let rc = bf_array(ctx, items.len() as i64 * width);
+                for (m, s) in items {
+                    if nested {
+                        bf_array(ctx, 2);
+                    }
+                    bf_bytes(ctx, m.as_ptr(), m.len());
+                    if *with_scores {
+                        bf_score(ctx, s.value());
+                    }
+                }
+                rc
+            }
+            Ok(Reply::NullArray) => bf_null_array(ctx),
+            Ok(Reply::Rank(n, s)) => {
+                let rc = bf_array(ctx, 2);
+                bf_number(ctx, *n);
+                bf_score(ctx, s.value());
                 rc
             }
             Ok(Reply::Score(None)) => bf_null(ctx),

@@ -5,6 +5,12 @@ use std::collections::BTreeMap;
 
 type Scores = BTreeMap<Vec<u8>, Score>;
 
+fn ordered(scores: Scores) -> Vec<(Vec<u8>, Score)> {
+    let mut items: Vec<_> = scores.into_iter().collect();
+    items.sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    items
+}
+
 impl Plan<'_> {
     fn zheader(&self, name: &[u8]) -> Result<Option<Header>> {
         match self.header(name)? {
@@ -100,6 +106,20 @@ impl Plan<'_> {
         let header = self.zheader(name)?;
         let scores = self.scores(name, header)?;
         let reply = match op {
+            ZOp::Range(range, with) => Reply::Scored(range.select(ordered(scores)), *with),
+            ZOp::Count(range) => Reply::Number(range.select(ordered(scores)).len() as i64),
+            ZOp::Rank(m, rev, with) => {
+                let mut items = ordered(scores);
+                if *rev {
+                    items.reverse();
+                }
+                match items.iter().enumerate().find(|(_, p)| p.0 == *m) {
+                    Some((i, (_, s))) if *with => Reply::Rank(i as i64, *s),
+                    Some((i, _)) => Reply::Number(i as i64),
+                    None if *with => Reply::NullArray,
+                    None => Reply::Value(None),
+                }
+            }
             ZOp::Card => Reply::Number(scores.len() as i64),
             ZOp::Score(m) => Reply::Score(scores.get(m).copied()),
             ZOp::Many(list) => Reply::Scores(list.iter().map(|m| scores.get(m).copied()).collect()),

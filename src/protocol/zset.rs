@@ -4,6 +4,9 @@ use super::{set::member, *};
 pub enum ZOp {
     Add(Options, Vec<(Score, Vec<u8>)>),
     Remove(Vec<Vec<u8>>),
+    Range(Window, bool),
+    Count(Window),
+    Rank(Vec<u8>, bool, bool),
     Card,
     Score(Vec<u8>),
     Many(Vec<Vec<u8>>),
@@ -12,6 +15,22 @@ pub enum ZOp {
 impl ZOp {
     pub(super) fn parse(cmd: &[u8], args: &[&[u8]]) -> Result<Self> {
         Ok(match args {
+            [a, b, flags @ ..] if cmd.eq_ignore_ascii_case(b"BR.ZRANGE") => {
+                let (window, scores) = Window::parse(a, b, flags)?;
+                Self::Range(window, scores)
+            }
+            [a, b] if cmd.eq_ignore_ascii_case(b"BR.ZCOUNT") => Self::Count(Window::score(a, b)?),
+            [m, rest @ ..]
+                if cmd.eq_ignore_ascii_case(b"BR.ZRANK")
+                    || cmd.eq_ignore_ascii_case(b"BR.ZREVRANK") =>
+            {
+                let with = match rest {
+                    [] => false,
+                    [flag] if flag.eq_ignore_ascii_case(b"WITHSCORE") => true,
+                    _ => return Err(Error::Arguments),
+                };
+                Self::Rank(member(m)?, cmd.eq_ignore_ascii_case(b"BR.ZREVRANK"), with)
+            }
             [] if cmd.eq_ignore_ascii_case(b"BR.ZCARD") => Self::Card,
             [m] if cmd.eq_ignore_ascii_case(b"BR.ZSCORE") => Self::Score(member(m)?),
             a if cmd.eq_ignore_ascii_case(b"BR.ZADD") => {
@@ -94,5 +113,118 @@ impl Options {
             return Ok(None);
         }
         Ok(Some(next))
+    }
+}
+
+type ScoreBound = (Score, bool);
+fn boundary(raw: &[u8]) -> Result<ScoreBound> {
+    match raw.strip_prefix(b"(") {
+        Some(inner) => Ok((Score::parse(inner)?, false)),
+        None => Ok((Score::parse(raw)?, true)),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Bounds {
+    Rank(i64, i64),
+    Score(ScoreBound, ScoreBound),
+    Lex(Vec<u8>, Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Window {
+    bounds: Bounds,
+    rev: bool,
+    skip: usize,
+    take: usize,
+}
+
+fn lex(raw: &[u8]) -> Result<Vec<u8>> {
+    match raw {
+        b"+" | b"-" => Ok(raw.to_vec()),
+        [b'[' | b'(', m @ ..] if m.len() <= MAX_FIELD => Ok(raw.to_vec()),
+        _ => Err(Error::Arguments),
+    }
+}
+
+impl Window {
+    fn score(a: &[u8], b: &[u8]) -> Result<Self> {
+        Ok(Self::parse(a, b, &[b"BYSCORE"])?.0)
+    }
+    fn parse(a: &[u8], b: &[u8], mut flags: &[&[u8]]) -> Result<(Self, bool)> {
+        let (mut rev, mut with, mut score, mut bylex) = (false, false, false, false);
+        let mut limit = None;
+        while let [flag, tail @ ..] = flags {
+            flags = tail;
+            if flag.eq_ignore_ascii_case(b"REV") {
+                rev = true;
+            } else if flag.eq_ignore_ascii_case(b"WITHSCORES") {
+                with = true;
+            } else if flag.eq_ignore_ascii_case(b"BYSCORE") {
+                score = true;
+            } else if flag.eq_ignore_ascii_case(b"BYLEX") {
+                bylex = true;
+            } else if flag.eq_ignore_ascii_case(b"LIMIT") {
+                let [off, n, rest @ ..] = tail else {
+                    return Err(Error::Arguments);
+                };
+                limit = Some((
+                    integer(off)? as usize,
+                    usize::try_from(integer(n)?).unwrap_or(usize::MAX),
+                ));
+                flags = rest;
+            } else {
+                return Err(Error::Arguments);
+            }
+        }
+        if bylex && (score || with) || limit.is_some() && !bylex && !score {
+            return Err(Error::Arguments);
+        }
+        let (low, high) = if rev { (b, a) } else { (a, b) };
+        let bounds = if bylex {
+            Bounds::Lex(lex(low)?, lex(high)?)
+        } else if score {
+            Bounds::Score(boundary(low)?, boundary(high)?)
+        } else {
+            Bounds::Rank(integer(a)?, integer(b)?)
+        };
+        let (skip, take) = limit.unwrap_or((0, usize::MAX));
+        Ok((
+            Self {
+                bounds,
+                rev,
+                skip,
+                take,
+            },
+            with,
+        ))
+    }
+    pub(crate) fn select(&self, mut items: Vec<(Vec<u8>, Score)>) -> Vec<(Vec<u8>, Score)> {
+        if matches!(self.bounds, Bounds::Lex(..)) {
+            items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        }
+        if self.rev {
+            items.reverse();
+        }
+        let len = items.len() as i64;
+        let index = |v: i64| if v < 0 { len + v } else { v };
+        items
+            .into_iter()
+            .enumerate()
+            .filter(|(i, (m, s))| match &self.bounds {
+                Bounds::Rank(a, b) => (index(*a)..=index(*b)).contains(&(*i as i64)),
+                Bounds::Score((a, incl_a), (b, incl_b)) => {
+                    (s > a || *incl_a && s == a) && (s < b || *incl_b && s == b)
+                }
+                Bounds::Lex(a, b) => {
+                    let m = m.as_slice();
+                    (a == b"-" || a != b"+" && (m > &a[1..] || a[0] == b'[' && m == &a[1..]))
+                        && (b == b"+" || b != b"-" && (m < &b[1..] || b[0] == b'[' && m == &b[1..]))
+                }
+            })
+            .skip(self.skip)
+            .take(self.take)
+            .map(|(_, item)| item)
+            .collect()
     }
 }

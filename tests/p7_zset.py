@@ -59,5 +59,35 @@ def options(c, port):
     assert c("BR.ZSCORE", K, F) == b"inf"
     assert c("BR.DEL", K) == 1
 
+def ranges(c, port):
+    members = [b"", F, b"a", b"a\0", b"\xff"]
+    for m in members:
+        assert c("BR.ZADD", K, 2, m) == 1
+    assert c("BR.ZRANGE", K, "[", b"(a\0", "BYLEX") == members[:3]
+    assert c("BR.ZRANGE", K, "+", "-", "BYLEX", "REV", "LIMIT", 1, 2) == members[-2:-4:-1]
+    assert c("BR.ZADD", K, "-inf", "-", "+inf", "+", 1, "1") == 3
+    all_members = [b"-", b"1", *members, b"+"]
+    cases = [("0", "-1"), (-3, -2, "REV"), (-100, -50), (0, 2, "WITHSCORES"),
+             ("-inf", "(2", "BYSCORE"), ("+inf", "1", "BYSCORE", "REV", "LIMIT", 1, -1)]
+    for m in all_members:
+        assert c("ZADD", K, c("BR.ZSCORE", K, m), m) == 1
+    from module import encode
+    c.conn.sendall(encode("BR.ZRANK", K, "missing", "WITHSCORE"))
+    assert c.file.readline() == b"*-1\r\n"
+    for version in (2, 3):
+        c("HELLO", version)
+        for args in cases:
+            assert c("BR.ZRANGE", K, *args) == c("ZRANGE", K, *args), args
+        for op in ("ZRANK", "ZREVRANK"):
+            for m in all_members + [b"no"]:
+                actual, expected = c("BR."+op, K, m, "WITHSCORE"), c(op, K, m, "WITHSCORE")
+                assert actual == expected, (version, op, m, actual, expected)
+        assert c("BR.ZCOUNT", K, "(1", "(+inf") == 5
+        assert c("BR.ZCOUNT", K, "-inf", "+inf") == 8
+    c("HELLO", 2)
+    for args in [(0, 1, "LIMIT", 0, 1), ("-", "+", "BYLEX", "WITHSCORES"), ("nan", 1, "BYSCORE")]:
+        assert c("BR.ZRANGE", K, *args).startswith("-ERR")
+    assert c("DEL", K) == c("BR.DEL", K) == 1
+
 if __name__ == "__main__":
-    run(basic, options)
+    run(basic, options, ranges)

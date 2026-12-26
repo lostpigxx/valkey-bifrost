@@ -64,6 +64,9 @@ impl Error {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
+    Scored(Vec<(Vec<u8>, Score)>, bool),
+    NullArray,
+    Rank(i64, Score),
     Score(Option<Score>),
     Scores(Vec<Option<Score>>),
     Type(&'static str),
