@@ -40,3 +40,6 @@
 
 - fault 模块 `python3 tests/p7_restore.py` 通过 v3 升级、混合类型导出、丢失导入确认后只读 verify、全新集群恢复及逐字节再导出。22 份重新计算 CRC 的损坏输入全部被 verify 与 import 拒绝，目标仍为空。检查 05/06 双向对应、数量、字节、槽、授权与回执。旧代记录独立计数。
 - `python3 tests/stack.py cargo test --locked --lib audit_missing_or_orphan_index_is_read_only -- --ignored` 在集成回归中通过。真实 TiKV 上分别移除有效反向记录、添加孤立反向记录，连续检查均拒绝且 revision 不变。检查不修复数据。
+### 浮点回执的版本边界
+
+独立执行 `python3 tests/p7_revision.py`，在隔离 TiKV 中从分区版本上限前两步开始。首次带 ID 的零增量曾保存回执但未推进分区版本。修复后即使分数因零增量或舍入不变，新回执也会推进一次版本。无 ID 的零增量不产生额外变更。上限处旧回执可查询和恢复，冲突拒绝，新写入不留下回执。专项复跑通过。

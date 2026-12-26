@@ -164,7 +164,7 @@ impl Plan<'_> {
     pub(super) fn sorted(mut self, req: &Request, op: &ZOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
         if let ZOp::Increment(_, _, Some(id)) = op {
-            self.state(name)?.check(self.owner)?;
+            self.state(name)?;
             let key = receipt::key(req.slot, name, id);
             if let Some(reply) =
                 receipt::lookup(&req.op, self.view.get(&key).map(Vec::as_slice), self.now)?
@@ -220,6 +220,11 @@ impl Plan<'_> {
                 after.insert(m.clone(), next);
                 self.update_scores(name, header, &scores, &after)?;
                 if let Some(id) = id {
+                    // A new receipt is a durable change even when rounding
+                    // or a zero delta leaves both index rows unchanged.
+                    if self.changes.is_empty() {
+                        self.advance(name)?;
+                    }
                     self.changes.insert(
                         receipt::key(req.slot, name, id),
                         Some(receipt::encode_score(*delta, m, next)),
