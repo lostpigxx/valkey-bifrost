@@ -107,6 +107,7 @@ pub(super) fn visible(op: &Operation, raw: Option<Vec<u8>>, now: u64) -> Result<
     let live = raw.map(Record::decode).transpose()?.filter(|r| r.live(now));
     match op {
         Operation::Get => Ok(Reply::Value(live.map(|r| r.value))),
+        Operation::Type => Ok(Reply::Type(if live.is_some() { "string" } else { "none" })),
         Operation::Exists => Ok(Reply::Number(i64::from(live.is_some()))),
         Operation::Ttl { millis } => {
             let ttl = match live {

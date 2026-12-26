@@ -48,6 +48,7 @@ impl Error {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
+    Type(&'static str),
     Ok,
     Value(Option<Vec<u8>>),
     Number(i64),
@@ -56,6 +57,7 @@ pub enum Reply {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Type,
     Get,
     MGet(Vec<Vec<u8>>),
     MSet(std::collections::BTreeMap<Vec<u8>, Vec<u8>>),
@@ -298,6 +300,7 @@ impl Request {
             _ if cmd.eq_ignore_ascii_case(b"BR.MGET") => multi(slot, &args[1..], false)?,
             _ if cmd.eq_ignore_ascii_case(b"BR.MSET") => multi(slot, &args[1..], true)?,
             [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,
+            [] if cmd.eq_ignore_ascii_case(b"BR.TYPE") => Operation::Type,
             [] if cmd.eq_ignore_ascii_case(b"BR.EXISTS") => Operation::Exists,
             [] if cmd.eq_ignore_ascii_case(b"BR.TTL") => Operation::Ttl { millis: false },
             [] if cmd.eq_ignore_ascii_case(b"BR.PTTL") => Operation::Ttl { millis: true },
@@ -350,6 +353,7 @@ impl Request {
         matches!(
             self.op,
             Operation::Get
+                | Operation::Type
                 | Operation::MGet(_)
                 | Operation::Exists
                 | Operation::Ttl { .. }

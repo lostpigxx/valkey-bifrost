@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod archive;
 pub use archive::{Archive, MAX_ARCHIVE_BYTES};
 mod cross;
+mod hash;
 mod metrics;
 mod multi;
 mod receipt;
@@ -268,6 +269,13 @@ impl Store {
             let now = now_ms()?;
             let raw = db.get(&key).cloned();
             if req.is_read() {
+                if req.op == Operation::Type
+                    && db.get(&key).map(Vec::as_slice) == Some(hash::MARKER)
+                {
+                    let raw = db.get(&hash::header_key(req.slot, &req.key));
+                    let h = hash::Header::decode(raw.map(Vec::as_slice), state)?;
+                    return Ok(Reply::Type(if h.live(now) { "hash" } else { "none" }));
+                }
                 drop(db);
                 if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
                     return cache.read(&key, state, now, async { Ok(raw) }).await;
@@ -325,6 +333,16 @@ impl Store {
                 )?,
             };
             state.check(self.owner)?;
+            if req.op == Operation::Type
+                && view.values.get(&key).map(Vec::as_slice) == Some(hash::MARKER)
+            {
+                let raw = snapshot()
+                    .get(hash::header_key(req.slot, &req.key))
+                    .await
+                    .map_err(unavailable)?;
+                let h = hash::Header::decode(raw.as_deref(), state)?;
+                return Ok(Reply::Type(if h.live(now) { "hash" } else { "none" }));
+            }
             if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
                 return cache
                     .read(&key, state, now, async {

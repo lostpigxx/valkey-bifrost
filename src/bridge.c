@@ -82,7 +82,7 @@ int bf_init(void *ctx) {
 int bf_register(void *ctx, int fd) {
     disconnected = timed_out = 0;
     const char *write = "write blocking deny-script";
-    const char *reads[] = {"br.get", "br.result", "br.exists", "br.ttl", "br.pttl", NULL};
+    const char *reads[] = {"br.get", "br.result", "br.exists", "br.ttl", "br.pttl", "br.type", NULL};
     const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex", NULL};
     for (int i = 0; reads[i]; i++)
@@ -104,6 +104,7 @@ int bf_unregister(int fd) {
 const char *bf_arg(void *s, size_t *len) { return ValkeyModule_StringPtrLen(s, len); }
 int bf_error(void *ctx, const char *s) { return ValkeyModule_ReplyWithError(ctx, s); }
 int bf_ok(void *ctx) { return ValkeyModule_ReplyWithSimpleString(ctx, "OK"); }
+int bf_type(void *ctx, const char *s) { return ValkeyModule_ReplyWithSimpleString(ctx, s); }
 int bf_null(void *ctx) { return ValkeyModule_ReplyWithNull(ctx); }
 int bf_number(void *ctx, long long n) { return ValkeyModule_ReplyWithLongLong(ctx, n); }
 int bf_bytes(void *ctx, const char *s, size_t len) { return ValkeyModule_ReplyWithStringBuffer(ctx, s, len); }
