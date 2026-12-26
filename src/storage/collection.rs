@@ -260,6 +260,7 @@ impl Store {
         let mut heads: Vec<_> = names.iter().map(|name| header_key(slot, name)).collect();
         if let Operation::Sorted(ZOp::Increment(_, _, Some(id)))
         | Operation::List(_, Some(id))
+        | Operation::Compare(_, Some(id))
         | Operation::Keys(_, Some(id)) = &req.op
         {
             heads.push(receipt::key(slot, &req.key, id));
@@ -299,7 +300,8 @@ impl Store {
                 if !matches!(&req.op,Operation::Keys(_,Some(id)) if view.contains_key(&receipt::key(slot,&req.key,id))) {
                     lock_sources(client,&mut tx,&mut view,req,self.owner,BTreeSet::from([req.key.as_slice()])).await?;
                 }
-            } else if let Operation::Compare(op,_) = &req.op {
+            } else if let Operation::Compare(op,id) = &req.op {
+                if !id.as_ref().is_some_and(|id|view.contains_key(&receipt::key(slot,&req.key,id))) {
                 if let crate::protocol::Action::Field(field,_) = &op.terms[0].action {
                     let p=Plan::new(req,self.owner,&view,0);
                     if let Some(h)=p.header(&req.key)?.filter(|h|h.kind==Kind::Hash) {
@@ -308,6 +310,7 @@ impl Store {
                             view.insert(k,raw);
                         }
                     }
+                }
                 }
                 // Only offline restore changes the incarnation. Read it under
                 // lock before deciding conditions or taking the final PD time.

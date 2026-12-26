@@ -2,6 +2,9 @@
 //! as evidence for the outcome of an earlier write.
 use super::*;
 use crate::protocol::ListOp;
+mod compare;
+use crate::protocol::Compare;
+pub(super) use compare::{encode_compare, is_compare};
 mod keys;
 mod list;
 use crate::protocol::{key_slot, HashOp, RequestId, Score, SetOp, ZOp, MAX_FIELD, MAX_KEY};
@@ -43,6 +46,7 @@ pub(super) fn encode(delta: i64, reply: &Result<Reply>) -> Result<Vec<u8>> {
 #[derive(PartialEq, Eq)]
 enum Binding<'a> {
     Keys(KeyOp),
+    Compare(Compare),
     List(ListOp),
     Increment(i64, Option<&'a [u8]>),
     Sorted(Score, &'a [u8]),
@@ -94,6 +98,9 @@ fn take_arg<'a>(bytes: &mut &'a [u8], bound: usize) -> Result<&'a [u8]> {
 
 fn decode(raw: &[u8]) -> Result<(Binding<'_>, Reply)> {
     let (pair, mut suffix) = raw.split_at_checked(16).ok_or(Error::Corrupt)?;
+    if is_compare(raw) {
+        return compare::decode(pair, &suffix[2..]);
+    }
     if is_keys(raw) {
         return keys::decode(pair, &suffix[2..]);
     }
@@ -141,6 +148,9 @@ fn decode(raw: &[u8]) -> Result<(Binding<'_>, Reply)> {
 
 pub(super) fn validate(raw: &[u8], slot: u16, name: &[u8]) -> Result<()> {
     match decode(raw)?.0 {
+        Binding::Compare(op) if op.terms[0].name != name || key_slot(name) != slot => {
+            return Err(Error::Corrupt)
+        }
         Binding::Keys(op) => keys::validate(&op, slot, name)?,
         Binding::Move(dest, _) if key_slot(dest) != slot => return Err(Error::Corrupt),
         Binding::List(ListOp::Move { dest, .. }) if key_slot(&dest) != slot => {
@@ -165,6 +175,7 @@ pub(super) fn lookup(op: &Operation, raw: Option<&[u8]>, now: u64) -> Result<Opt
         Operation::Sorted(ZOp::Increment(delta, m, Some(id))) => {
             (Some(Binding::Sorted(*delta, m)), id)
         }
+        Operation::Compare(op, Some(id)) => (Some(Binding::Compare(op.clone())), id),
         Operation::Keys(op, Some(id)) => (Some(Binding::Keys(op.clone())), id),
         Operation::List(list, Some(id)) => (Some(Binding::List(list.clone())), id),
         Operation::Result(id) | Operation::ResultStatus(id) => (None, id),

@@ -31,15 +31,21 @@ impl Compare {
         let (writes, tail) = args
             .split_at_checked(3 * count as usize)
             .ok_or(Error::Arguments)?;
-        let checks = match tail {
-            [] => &[][..],
+        let (checks, rest) = match tail {
             [flag, n, checks @ ..] if flag.eq_ignore_ascii_case(b"CHECK") => {
                 let n = integer(n).map_err(|_| Error::Arguments)?;
-                if !(1..=12 - count).contains(&n) || checks.len() != n as usize * 2 {
+                if !(1..=12 - count).contains(&n) {
                     return Err(Error::Arguments);
                 }
                 checks
+                    .split_at_checked(n as usize * 2)
+                    .ok_or(Error::Arguments)?
             }
+            _ => (&[][..], tail),
+        };
+        let id = match rest {
+            [] => None,
+            [flag, nonce] if flag.eq_ignore_ascii_case(b"ID") => Some(RequestId::parse(nonce)?),
             _ => return Err(Error::Arguments),
         };
         let mut terms = Vec::new();
@@ -75,11 +81,25 @@ impl Compare {
         Ok(Request {
             key: terms[0].name.clone(),
             slot,
-            op: Operation::Compare(Self { terms, multi: true }, None),
+            op: Operation::Compare(Self { terms, multi: true }, id),
         })
     }
 
     pub(super) fn single(cmd: &[u8], key: &[u8], args: &[&[u8]]) -> Result<Operation> {
+        // Preserve binary fields and values equal to the bytes "ID".
+        let min = if cmd.eq_ignore_ascii_case(b"BR.HCAS") {
+            3
+        } else if cmd.eq_ignore_ascii_case(b"BR.CAS") {
+            2
+        } else {
+            1
+        };
+        let (args, id) = match args {
+            [rest @ .., flag, id] if rest.len() >= min && flag.eq_ignore_ascii_case(b"ID") => {
+                (rest, Some(RequestId::parse(id)?))
+            }
+            _ => (args, None),
+        };
         let [raw, rest @ ..] = args else {
             return Err(Error::Arguments);
         };
@@ -123,7 +143,7 @@ impl Compare {
                 }],
                 multi: false,
             },
-            None,
+            id,
         ))
     }
 }

@@ -9,6 +9,38 @@ impl Plan<'_> {
         op: &Compare,
         cluster: u64,
     ) -> Result<(Reply, Updates)> {
+        let save = if let Operation::Compare(_, Some(id)) = &req.op {
+            self.state(&req.key)?;
+            let key = receipt::key(self.slot, &req.key, id);
+            if let Some(answer) =
+                receipt::lookup(&req.op, self.view.get(&key).map(Vec::as_slice), self.now)?
+            {
+                return Ok((answer, self.changes));
+            }
+            Some(key)
+        } else {
+            None
+        };
+        let answer = Reply::Number(self.evaluate_conditions(req, op, cluster)?);
+        if let Some(key) = save {
+            if self.changes.is_empty() {
+                self.advance_meta(&req.key)?;
+            }
+            self.changes
+                .insert(key, Some(receipt::encode_compare(op, &answer)?));
+        }
+        let bytes: usize = self
+            .changes
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
+            .sum();
+        if bytes > 6 * crate::protocol::MAX_VALUE {
+            return Err(Error::TooLarge);
+        }
+        Ok((answer, self.changes))
+    }
+
+    fn evaluate_conditions(&mut self, req: &Request, op: &Compare, cluster: u64) -> Result<i64> {
         let mut matches = true;
         let mut inputs = Vec::with_capacity(op.terms.len());
         for term in &op.terms {
@@ -17,7 +49,7 @@ impl Plan<'_> {
             inputs.push(live);
         }
         if !matches {
-            return Ok((Reply::Number(0), self.changes));
+            return Ok(0);
         }
         for (term, live) in op.terms.iter().zip(inputs) {
             let name = &term.name;
@@ -54,13 +86,13 @@ impl Plan<'_> {
                 Action::Check => {}
                 Action::Delete => {
                     if live.is_none() {
-                        return Ok((Reply::Number(0), self.changes));
+                        return Ok(0);
                     }
                     self.erase(name)?;
                 }
             }
         }
-        Ok((Reply::Number(1), self.changes))
+        Ok(1)
     }
 }
 
