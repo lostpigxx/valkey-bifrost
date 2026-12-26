@@ -9,7 +9,7 @@ extern void bf_metrics(void *);
 
 static unsigned long long disconnected, timed_out;
 
-static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+static int submit(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int first) {
     if (argc < 2 || argc > 34) return ValkeyModule_WrongArity(ctx);
     if (ValkeyModule_GetSelectedDb(ctx) != 0)
         return ValkeyModule_ReplyWithError(ctx, "ERR only DB 0 is supported");
@@ -18,7 +18,25 @@ static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
                  VALKEYMODULE_CTX_FLAGS_LUA | VALKEYMODULE_CTX_FLAGS_REPLICA |
                  VALKEYMODULE_CTX_FLAGS_REPLICATED))
         return ValkeyModule_ReplyWithError(ctx, "ERR unsupported Bifrost context");
-    return bf_submit(ctx, ValkeyModule_ClusterKeySlot(argv[1]), (void **)argv, argc);
+    return bf_submit(ctx, ValkeyModule_ClusterKeySlot(argv[first]), (void **)argv, argc);
+}
+
+static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    return submit(ctx, argv, argc, 1);
+}
+
+// SINTERCARD starts with numkeys. Do not route on the count or LIMIT.
+static int intercard(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    long long n;
+    int positions = ValkeyModule_IsKeysPositionRequest(ctx);
+    if (argc < 3 || ValkeyModule_StringToLongLong(argv[1], &n) || n < 1 ||
+        n > 16 || argc < n + 2)
+        return positions ? VALKEYMODULE_OK : ValkeyModule_WrongArity(ctx);
+    if (positions) {
+        for (int i = 2; i < n + 2; i++) ValkeyModule_KeyAtPos(ctx, i);
+        return VALKEYMODULE_OK;
+    }
+    return submit(ctx, argv, argc, 2);
 }
 
 static int reply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -96,7 +114,13 @@ int bf_register(void *ctx, int fd) {
     for (int i = 0; writes[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, writes[i], command, write, 1, 1, 1))
             return VALKEYMODULE_ERR;
-    return ValkeyModule_CreateCommand(ctx, "br.mget", command, "readonly blocking deny-script", 1, -1, 1)
+    const char *algebra[] = {"br.sunion", "br.sinter", "br.sdiff", NULL};
+    for (int i = 0; algebra[i]; i++)
+        if (ValkeyModule_CreateCommand(ctx, algebra[i], command, "readonly blocking deny-script", 1, -1, 1))
+            return VALKEYMODULE_ERR;
+    return ValkeyModule_CreateCommand(ctx, "br.sintercard", intercard,
+                                       "readonly blocking deny-script getkeys-api", 0, 0, 0)
+        || ValkeyModule_CreateCommand(ctx, "br.mget", command, "readonly blocking deny-script", 1, -1, 1)
         || ValkeyModule_CreateCommand(ctx, "br.mset", command, write, 1, -1, 2)
         || ValkeyModule_RegisterInfoFunc(ctx, info)
         || ValkeyModule_EventLoopAdd(fd, VALKEYMODULE_EVENTLOOP_READABLE, on_ready, NULL);

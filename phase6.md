@@ -19,3 +19,9 @@
 BR.SMEMBERS 在 RESP2 返回数组，在 RESP3 返回集合。BR.SMISMEMBER 接受 1～16 个成员，按原序返回 0 或 1。BR.SSCAN key cursor [MATCH pattern] [COUNT n] 复用 HSCAN 的二进制匹配和版本校验。游标按原字符串回传，空页仍须检查游标是否为 0。每页独立取快照，遇到 STALECURSOR 从 0 重新扫描。分区内其他键写入也可能使游标失效。
 
 本机 `python3 tests/p6_set.py` 和 `python3 tests/p5_hash.py` 双后端通过，覆盖协议切换、重复查询、空成员、分页、二进制模式、跨连接删除和同名重建。
+
+## P6.3 同槽集合运算与快照读取
+
+BR.SUNION、BR.SINTER、BR.SDIFF 接受 1～16 个同槽键。BR.SINTERCARD numkeys key ... [LIMIT n] 将实际键位置告知 Valkey，0 为不限制。单快照校验授权、整键期限和所有源对象的类型、计数、大小。按参数顺序计算差集，重复键不会在运算前丢失。只读并集最多包含 16 × 1024 个成员。
+
+本机 `python3 tests/p6_set.py` 双后端通过，包括 COMMAND GETKEYS、跨槽拒绝、缺失与错误类型、重复键、自身相减、LIMIT 和 60 次双成员修改期间的并集快照。

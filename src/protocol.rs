@@ -1,7 +1,7 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
 mod hash;
 mod set;
-pub use set::SetOp;
+pub use set::{Algebra, SetOp};
 mod scan;
 pub use hash::{HashOp, MAX_FIELD};
 pub use scan::Scan;
@@ -311,6 +311,18 @@ impl Request {
         }
         if key.len() > MAX_KEY {
             return Err(Error::TooLarge);
+        }
+        if let Some(op) = SetOp::algebra(cmd, slot, &args[1..])? {
+            let first = if cmd.eq_ignore_ascii_case(b"BR.SINTERCARD") {
+                args[2]
+            } else {
+                key
+            };
+            return Ok(Self {
+                key: first.to_vec(),
+                slot,
+                op: Operation::Members(op),
+            });
         }
         let op = match tail {
             _ if cmd

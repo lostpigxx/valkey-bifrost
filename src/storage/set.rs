@@ -2,7 +2,7 @@
 //! and its physical value must be empty, including for the empty member.
 use super::object::{self, header_key, Header, Kind, Updates, MAX_FIELDS};
 use super::*;
-use crate::protocol::SetOp;
+use crate::protocol::{Algebra, SetOp};
 use std::collections::BTreeSet;
 
 fn member_key(slot: u16, name: &[u8], generation: u64, member: &[u8]) -> Vec<u8> {
@@ -177,9 +177,37 @@ impl<'a> Plan<'a> {
         Ok(values)
     }
 
+    fn calculate(&self, op: &Algebra, keys: &[Vec<u8>]) -> Result<BTreeSet<Vec<u8>>> {
+        let mut result = self.all(&keys[0])?;
+        // Preserve input order, including a repeated minuend. Validate
+        // every source even after an intersection becomes empty.
+        for key in &keys[1..] {
+            let rhs = self.all(key)?;
+            match op {
+                Algebra::Union => result.extend(rhs),
+                Algebra::Intersect | Algebra::Count(_) => result.retain(|m| rhs.contains(m)),
+                Algebra::Difference => result.retain(|m| !rhs.contains(m)),
+            }
+        }
+        Ok(result)
+    }
+
     fn evaluate(mut self, req: &Request, op: &SetOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
         let reply = match op {
+            SetOp::Calculate(op, keys) => {
+                let members = self.calculate(op, keys)?;
+                if let Algebra::Count(limit) = op {
+                    let n = if *limit == 0 {
+                        members.len()
+                    } else {
+                        members.len().min(*limit)
+                    };
+                    Reply::Number(n as i64)
+                } else {
+                    Reply::Set(members.into_iter().collect())
+                }
+            }
             SetOp::All => Reply::Set(self.all(name)?.into_iter().collect()),
             SetOp::Scan(scan) => {
                 let members = self.all(name)?;
@@ -263,7 +291,7 @@ impl Store {
             return Ok(reply);
         }
         let client = self.client().await?;
-        let names = BTreeSet::from([req.key.as_slice()]);
+        let names = op.keys(&req.key);
         let ids: BTreeSet<_> = names.iter().map(|name| stripe(name)).collect();
         let meta: Vec<_> = ids.iter().map(|&id| stripe_key(slot, id)).collect();
         let data: Vec<_> = names.iter().map(|name| data_key(slot, name)).collect();
@@ -280,10 +308,12 @@ impl Store {
                 .chain(heads)
                 .chain([slot_key(slot)]);
             let mut view = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
-            let plan = Plan::new(req, self.owner, &view, now);
-            if let Some(h) = plan.live(&req.key)? {
-                if matches!(op, SetOp::All | SetOp::Scan(_)) {
-                    let range = object::field_range(slot, &req.key, h.generation);
+            for name in &names {
+                let Some(h) = Plan::new(req, self.owner, &view, now).live(name)? else {
+                    continue;
+                };
+                if matches!(op, SetOp::All | SetOp::Scan(_) | SetOp::Calculate(..)) {
+                    let range = object::field_range(slot, name, h.generation);
                     view.extend(by_key(
                         snapshot
                             .scan(range, MAX_FIELDS as u32 + 1)
@@ -294,7 +324,7 @@ impl Store {
                 let keys: BTreeSet<_> = op
                     .members()
                     .iter()
-                    .map(|m| member_key(slot, &req.key, h.generation, m))
+                    .map(|m| member_key(slot, name, h.generation, m))
                     .collect();
                 if !keys.is_empty() {
                     view.extend(by_key(snapshot.batch_get(keys).await.map_err(unavailable)?));

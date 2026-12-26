@@ -1,7 +1,16 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Algebra {
+    Union,
+    Intersect,
+    Difference,
+    Count(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetOp {
+    Calculate(Algebra, Vec<Vec<u8>>),
     Add(Vec<Vec<u8>>),
     Remove(Vec<Vec<u8>>),
     Contains(Vec<u8>),
@@ -18,7 +27,59 @@ fn member(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(raw.to_vec())
 }
 
+fn source_keys(slot: u16, keys: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+    if !(1..=16).contains(&keys.len()) {
+        return Err(Error::Arguments);
+    }
+    for key in keys {
+        if key.len() > MAX_KEY {
+            return Err(Error::TooLarge);
+        }
+        if key_slot(key) != slot {
+            return Err(Error::CrossSlot);
+        }
+    }
+    Ok(keys.iter().map(|k| k.to_vec()).collect())
+}
+
 impl SetOp {
+    pub(super) fn algebra(cmd: &[u8], slot: u16, args: &[&[u8]]) -> Result<Option<Self>> {
+        let op = if cmd.eq_ignore_ascii_case(b"BR.SUNION") {
+            Algebra::Union
+        } else if cmd.eq_ignore_ascii_case(b"BR.SINTER") {
+            Algebra::Intersect
+        } else if cmd.eq_ignore_ascii_case(b"BR.SDIFF") {
+            Algebra::Difference
+        } else if cmd.eq_ignore_ascii_case(b"BR.SINTERCARD") {
+            let n = integer(args[0])?;
+            if !(1..=16).contains(&n) || args.len() <= n as usize {
+                return Err(Error::Arguments);
+            }
+            let (keys, options) = args[1..].split_at(n as usize);
+            let limit = match options {
+                [] => 0,
+                [flag, value] if flag.eq_ignore_ascii_case(b"LIMIT") => {
+                    usize::try_from(integer(value)?).map_err(|_| Error::Arguments)?
+                }
+                _ => return Err(Error::Arguments),
+            };
+            return Ok(Some(Self::Calculate(
+                Algebra::Count(limit),
+                source_keys(slot, keys)?,
+            )));
+        } else {
+            return Ok(None);
+        };
+        Ok(Some(Self::Calculate(op, source_keys(slot, args)?)))
+    }
+
+    pub(crate) fn keys<'a>(&'a self, first: &'a [u8]) -> std::collections::BTreeSet<&'a [u8]> {
+        match self {
+            Self::Calculate(_, keys) => keys.iter().map(Vec::as_slice).collect(),
+            _ => [first].into_iter().collect(),
+        }
+    }
+
     pub(super) fn parse(cmd: &[u8], args: &[&[u8]]) -> Result<Self> {
         Ok(match args {
             [] if cmd.eq_ignore_ascii_case(b"BR.SMEMBERS") => Self::All,

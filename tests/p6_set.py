@@ -72,10 +72,49 @@ def enumeration(c, port):
     assert c("BR.DEL", K) == 1
 
 
+def algebra(c, port):
+    assert c("BR.SADD", A, F, "", "a", 1) == 4
+    assert c("BR.SADD", B, F, "", "b") == 3
+    assert c("COMMAND", "GETKEYS", "BR.SINTERCARD", 2, A, B, "LIMIT", 1) == [A, B]
+    for proto in (3, 2):
+        assert c("HELLO", proto)
+        assert set(c("BR.SUNION", A, B, A, K)) == {F, b"", b"a", b"b", b"1"}
+        assert set(c("BR.SINTER", B, A, A)) == {F, b""}
+        assert set(c("BR.SDIFF", A, B, B)) == {b"a", b"1"}
+        assert not c("BR.SDIFF", A, A)
+        assert c("BR.SINTERCARD", 3, A, A, B) == 2
+        assert c("BR.SINTERCARD", 2, B, A, "LIMIT", 0) == 2
+        assert c("BR.SINTERCARD", 2, B, A, "limit", 1) == 1
+        assert c("BR.SINTERCARD", 2, K, B) == 0
+    for args in ((0, A), (2, A), (1, A, "LIMIT", -1), (1, A, B), (17, *[A]*17)):
+        assert c("BR.SINTERCARD", *args).startswith("-ERR")
+    for op in ("BR.SUNION", "BR.SINTER", "BR.SDIFF", "BR.SINTERCARD"):
+        extra = (2,) if op.endswith("CARD") else ()
+        assert c(op, *extra, A, "other").startswith("-CROSSSLOT")
+        assert c("BR.SET", K, 1) == "OK"
+        assert c(op, *extra, A, K).startswith("-WRONGTYPE")
+        assert c("BR.DEL", K) == 1
+    assert c("BR.DEL", A) == c("BR.DEL", B) == 1
+    start = Barrier(2, timeout=15)
+
+    def race(write):
+        with Client(port) as peer:
+            start.wait()
+            for i in range(60):
+                if write:
+                    assert peer("BR.SREM" if i % 2 else "BR.SADD", A, 1, 2) == 2
+                else:
+                    assert peer("BR.SUNION", A, B, A) in ([], [b"1", b"2"])
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(race, [True, False]))
+
+
 def check(backend):
     with valkey(backend, "cache_entries=32") as port, Client(port) as c:
         basic(c, port)
         enumeration(c, port)
+        algebra(c, port)
         print("Set checks passed", backend, flush=True)
 
 
