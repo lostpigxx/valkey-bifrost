@@ -80,3 +80,83 @@ def match(intent, stored):
     if stored is not None and stored != intent:
         raise OperationConflict(intent.key)
     return stored
+
+
+class Retired(Exception):
+    """This particular dispatch can no longer reach the target."""
+
+
+def check_attempt(attempt):
+    if not isinstance(attempt, bytes) or len(attempt) != 16:
+        raise ValueError("expected a 16-byte attempt")
+    return attempt
+
+
+class Inbox:
+    """One target transaction covers the receipt, dispatch fence and business keys."""
+
+    def __init__(self, queue):
+        self.queue = queue
+        self.client = queue.client
+        self.destination = b"bifrost:"+name(queue.name)
+        self.prefix = queue.prefix+b"inbox:"
+
+    def marker(self, key):
+        return self.prefix+key.encode()
+
+    def fence(self, key, attempt):
+        return self.queue.prefix+b"retired:"+key.encode()+b":"+check_attempt(attempt).hex().encode()
+
+    def lookup(self, key):
+        raw, _ = self.client.read("BR.GETV", self.marker(key))
+        return None if raw is None else decode(raw, key)
+
+    def _snapshot(self, intent, attempt):
+        key = intent.key
+        marker, fence = self.marker(key), self.fence(key, attempt)
+        (record, v), (stop, w) = self.client.read("BR.MGETV", marker, fence)
+        found = None if record is None else match(intent, decode(record, key))
+        if stop is not None:
+            match(intent, decode(stop, key))
+        return found, stop is not None, (marker, v), (fence, w)
+
+    def consume(self, intent, attempt):
+        data = intent.encode()
+        found, retired, marker, fence = self._snapshot(intent, attempt)
+        if found is not None:
+            return found
+        if retired:
+            raise Retired(intent.key)
+        try:
+            terms = business.prepare(self.queue, intent.changes)
+        except business.ConditionFailed:
+            # A concurrent winner may itself have invalidated a precondition.
+            saved = match(intent, self.lookup(intent.key))
+            if saved is not None:
+                return saved
+            raise
+        result = self.client.applyv((*marker, "SET", data), (*fence, "CHECK"), *terms,
+                                    label=b"inbox:"+attempt)
+        if result.applied:
+            return intent
+        found, retired, _, _ = self._snapshot(intent, attempt)
+        if found is not None:
+            return found
+        if retired:
+            raise Retired(intent.key)
+        raise business.ConditionFailed(intent.key)
+
+    def retire(self, intent, attempt):
+        """Fence the exact old attempt conditional on no matching receipt."""
+        data = intent.encode()
+        found, retired, marker, fence = self._snapshot(intent, attempt)
+        if found is not None or retired:
+            return found
+        result = self.client.applyv((*fence, "SET", data), (*marker, "CHECK"),
+                                    label=b"retire:"+attempt)
+        if result.applied:
+            return None
+        found, retired, _, _ = self._snapshot(intent, attempt)
+        if found is None and not retired:
+            raise business.ConditionFailed(intent.key)
+        return found
