@@ -26,6 +26,12 @@ pub enum ListOp {
         count: Option<usize>,
         maxlen: usize,
     },
+    Move {
+        dest: Vec<u8>,
+        from_left: bool,
+        to_left: bool,
+        legacy: bool,
+    },
     Len,
     Index(i64),
     Range(i64, i64),
@@ -38,13 +44,38 @@ fn element(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(bytes.to_vec())
 }
 
+fn left(s: &[u8]) -> Result<bool> {
+    if s.eq_ignore_ascii_case(b"LEFT") {
+        Ok(true)
+    } else if s.eq_ignore_ascii_case(b"RIGHT") {
+        Ok(false)
+    } else {
+        Err(Error::Arguments)
+    }
+}
+
 impl ListOp {
-    pub(super) fn parse(cmd: &[u8], args: &[&[u8]]) -> Result<Self> {
+    pub(super) fn parse(slot: u16, cmd: &[u8], key: &[u8], args: &[&[u8]]) -> Result<Self> {
         if cmd.len() > 16 {
             return Err(Error::Arguments);
         }
         let name = cmd.to_ascii_uppercase();
         Ok(match (name.as_slice(), args) {
+            (b"BR.LMOVE" | b"BR.RPOPLPUSH", [dest, options @ ..]) => {
+                let legacy = name == b"BR.RPOPLPUSH";
+                set::source_keys(slot, &[key, dest])?;
+                let (from_left, to_left) = match options {
+                    [] if legacy => (false, true),
+                    [from, to] if !legacy => (left(from)?, left(to)?),
+                    _ => return Err(Error::Arguments),
+                };
+                Self::Move {
+                    dest: dest.to_vec(),
+                    from_left,
+                    to_left,
+                    legacy,
+                }
+            }
             (b"BR.LPOP" | b"BR.RPOP", args) => {
                 let count = match args {
                     [] => None,

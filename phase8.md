@@ -20,3 +20,7 @@
 ## P8.3 List 定位、修改、插入、裁剪与定向删除
 
 - `tests/p8_list.py` 的 edit 两后端通过。逐次对照原生 Valkey 回复和完整序列。检查 LSET 缺失与越界、首个重复 pivot、LPOS 的 RANK/COUNT/MAXLEN、双向 LREM 和 LTRIM 删空。
+
+## P8.4 LMOVE 和 RPOPLPUSH 同槽原子转移
+
+- `tests/p8_list.py` 的 move 与 basic 在两后端通过。逐次对照四种方向、同键旋转、空源短路、错误类型和原生序列。每步检查两端元素的多重集合。核对命令键位置、跨槽拒绝、目标满载不丢源元素，已有列表保留 TTL，新目标无 TTL。

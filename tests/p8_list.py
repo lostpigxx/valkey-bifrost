@@ -26,6 +26,9 @@ def basic(c, port):
     for i in range(0, 1024, 16):
         assert c("BR.RPUSH", K, *range(i, i+16)) == i+16
     assert c("BR.LPUSH", K, "no").startswith("-ERR")
+    assert c("BR.RPUSH", A, F) == 1
+    assert c("BR.LMOVE", A, K, "LEFT", "RIGHT").startswith("-ERR")
+    assert contents(c, A) == [F] and c("BR.DEL", A) == 1
     assert contents(c) == [str(i).encode() for i in range(1024)]
     assert c("BR.DEL", K) == 1
 
@@ -94,5 +97,34 @@ def edit(c, port):
     both("LTRIM", 2, 1)
     assert c("BR.TYPE", K) == "none"
 
+def move(c, port):
+    from collections import Counter
+    assert c("COMMAND", "GETKEYS", "BR.LMOVE", A, B, "LEFT", "RIGHT") == [A, B]
+    assert c("BR.LMOVE", A, "other", "LEFT", "LEFT").startswith("-CROSSSLOT")
+    assert c("BR.RPOPLPUSH", A, "other").startswith("-CROSSSLOT")
+    assert c("BR.SET", B, "not-list") == "OK"
+    assert c("BR.RPOPLPUSH", A, B) is None
+    assert c("BR.LPUSH", A, F) == 1
+    assert c("BR.RPOPLPUSH", A, B).startswith("-WRONGTYPE")
+    assert contents(c, A) == [F] and c("BR.GET", B) == b"not-list"
+    assert c("BR.DEL", A) == c("BR.DEL", B) == 1
+    items = [F, b"", b"1", F, b"1", b"2", b"3"]
+    for p in ("", "BR."):
+        assert c(p+"RPUSH", A, *items) == len(items)
+        assert c(p+"PEXPIRE", A, 60000) == 1
+    for src, dst in [(A, A), (A, B), (B, A)]:
+        for x in ["LEFT", "RIGHT"]:
+            for y in ["LEFT", "RIGHT"]:
+                assert c("BR.LMOVE", src, dst, x, y) == c("LMOVE", src, dst, x, y)
+                for k in (A, B):
+                    assert contents(c, k) == c("LRANGE", k, 0, -1)
+                assert Counter(contents(c, A) + contents(c, B)) == Counter(items)
+    assert c("BR.PTTL", A) > 0 and c("BR.TYPE", B) == "none"
+    assert c("BR.RPOPLPUSH", A, B) == c("RPOPLPUSH", A, B)
+    assert c("BR.PTTL", B) == -1
+    for k in (A, B):
+        assert contents(c, k) == c("LRANGE", k, 0, -1)
+        assert c("BR.DEL", k) == c("DEL", k) == 1
+
 if __name__ == "__main__":
-    run(basic, pop, edit)
+    run(basic, pop, edit, move)

@@ -418,7 +418,7 @@ impl Request {
             {
                 Operation::Members(SetOp::parse(cmd, tail)?)
             }
-            _ => Operation::List(ListOp::parse(cmd, tail)?),
+            _ => Operation::List(ListOp::parse(slot, cmd, key, tail)?),
         };
         Ok(Self {
             slot,

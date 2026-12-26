@@ -153,6 +153,8 @@ int bf_register(void *ctx, int fd) {
                                       "write blocking deny-script getkeys-api", 0, 0, 0))
             return VALKEYMODULE_ERR;
     return ValkeyModule_CreateCommand(ctx, "br.smove", command, write, 1, 2, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.lmove", command, write, 1, 2, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.rpoplpush", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.sintercard", intercard,
                                        "readonly blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.mget", command, "readonly blocking deny-script", 1, -1, 1)

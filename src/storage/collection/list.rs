@@ -99,6 +99,35 @@ impl Plan<'_> {
         )
     }
 
+    fn move_item(
+        &mut self,
+        name: &[u8],
+        items: &mut Items,
+        dest: &[u8],
+        from_left: bool,
+        to_left: bool,
+    ) -> Result<Reply> {
+        self.state(dest)?;
+        if items.is_empty() {
+            return Ok(Reply::Value(None));
+        }
+        let from = if from_left { 0 } else { items.len() - 1 };
+        let value = items.remove(from);
+        let insert = |target: &mut Items| {
+            target.insert(if to_left { 0 } else { target.len() }, value.clone())
+        };
+        if name == dest {
+            insert(items);
+        } else {
+            let header = self.list_header(dest)?;
+            let before = self.sequence(dest, header)?;
+            let mut after = before.clone();
+            insert(&mut after);
+            self.save_list(dest, header, &before, &after)?;
+        }
+        Ok(Reply::Value(Some(value)))
+    }
+
     pub(super) fn list(mut self, req: &Request, op: &ListOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
         let header = self.list_header(name)?;
@@ -106,6 +135,12 @@ impl Plan<'_> {
         let len = old.len();
         let mut items = old.clone();
         let reply = match op {
+            ListOp::Move {
+                dest,
+                from_left,
+                to_left,
+                ..
+            } => self.move_item(name, &mut items, dest, *from_left, *to_left)?,
             ListOp::Set(i, v) => {
                 if items.is_empty() {
                     return Err(Error::NoKey);
@@ -222,9 +257,11 @@ impl Store {
             return Ok(reply);
         }
         if !op.is_read() {
-            return self
-                .write_collection(req, BTreeSet::from([name.as_slice()]))
-                .await;
+            let mut names = BTreeSet::from([name.as_slice()]);
+            if let ListOp::Move { dest, .. } = op {
+                names.insert(dest.as_slice());
+            }
+            return self.write_collection(req, names).await;
         }
         let client = self.client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
