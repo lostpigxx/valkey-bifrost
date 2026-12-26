@@ -120,13 +120,14 @@ int bf_register(void *ctx, int fd) {
                            "br.sismember", "br.scard", "br.smembers", "br.smismember", "br.sscan",
                            "br.zcard", "br.zscore", "br.zmscore", "br.zrange", "br.zrank",
                            "br.zrevrank", "br.zcount", "br.zscan",
-                           "br.llen", "br.lindex", "br.lrange", NULL};
+                           "br.llen", "br.lindex", "br.lrange", "br.lpos", NULL};
     const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex",
                             "br.hset", "br.hsetnx", "br.hdel", "br.hincrby",
                             "br.sadd", "br.srem", "br.zadd", "br.zrem", "br.zincrby",
                             "br.zremrangebyrank", "br.zremrangebyscore",
-                            "br.lpush", "br.rpush", "br.lpushx", "br.rpushx", "br.lpop", "br.rpop", NULL};
+                            "br.lpush", "br.rpush", "br.lpushx", "br.rpushx", "br.lpop", "br.rpop",
+                            "br.lset", "br.ltrim", "br.lrem", "br.linsert", NULL};
     for (int i = 0; reads[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, reads[i], command, "readonly blocking deny-script", 1, 1, 1))
             return VALKEYMODULE_ERR;

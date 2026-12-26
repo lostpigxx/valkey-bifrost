@@ -16,3 +16,7 @@
 ## P8.2 两端单项与批量弹出、条件入队
 
 - `tests/p8_list.py` 的 pop 在两后端和 RESP2/3 均通过，原生对照批量顺序、负数拒绝、超大 count、删空和 PUSHX 未命中。原始 RESP2 帧区分缺失键单项 `$-1`、缺失键带 count 的 `*-1` 与已有列表 count=0 的空数组。
+
+## P8.3 List 定位、修改、插入、裁剪与定向删除
+
+- `tests/p8_list.py` 的 edit 两后端通过。逐次对照原生 Valkey 回复和完整序列。检查 LSET 缺失与越界、首个重复 pivot、LPOS 的 RANK/COUNT/MAXLEN、双向 LREM 和 LTRIM 删空。

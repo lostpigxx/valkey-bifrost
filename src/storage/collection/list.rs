@@ -106,6 +106,71 @@ impl Plan<'_> {
         let len = old.len();
         let mut items = old.clone();
         let reply = match op {
+            ListOp::Set(i, v) => {
+                if items.is_empty() {
+                    return Err(Error::NoKey);
+                }
+                let target = items
+                    .get_mut(relative(*i, len) as usize)
+                    .ok_or(Error::BadIndex)?;
+                target.clone_from(v);
+                Reply::Ok
+            }
+            ListOp::Trim(a, b) => {
+                items = items[interval(*a, *b, len)].to_vec();
+                Reply::Ok
+            }
+            ListOp::Remove(count, v) => {
+                let mut remaining = if *count == 0 {
+                    len as u64
+                } else {
+                    count.unsigned_abs()
+                };
+                if *count < 0 {
+                    items.reverse();
+                }
+                items.retain(|e| {
+                    if remaining > 0 && e == v {
+                        remaining -= 1;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if *count < 0 {
+                    items.reverse();
+                }
+                Reply::Number((len - items.len()) as i64)
+            }
+            ListOp::Insert {
+                after,
+                pivot,
+                value,
+            } => {
+                if let Some(i) = items.iter().position(|v| v == pivot) {
+                    items.insert(i + usize::from(*after), value.clone());
+                    Reply::Number(items.len() as i64)
+                } else {
+                    Reply::Number(if len == 0 { 0 } else { -1 })
+                }
+            }
+            ListOp::Position {
+                value,
+                rank,
+                count,
+                maxlen,
+            } => {
+                let limit = if *maxlen == 0 { len } else { len.min(*maxlen) };
+                let mut found = (0..limit)
+                    .map(|i| if *rank < 0 { len - 1 - i } else { i })
+                    .filter(|&i| items[i] == *value)
+                    .skip((rank.unsigned_abs() - 1) as usize)
+                    .map(|i| i as i64);
+                match count {
+                    Some(n) => Reply::Numbers(found.take(if *n == 0 { len } else { *n }).collect()),
+                    None => found.next().map_or(Reply::Value(None), Reply::Number),
+                }
+            }
             ListOp::Len => Reply::Number(len as i64),
             ListOp::Index(i) => Reply::Value(items.get(relative(*i, len) as usize).cloned()),
             ListOp::Range(a, b) => values(items[interval(*a, *b, len)].to_vec()),

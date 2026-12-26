@@ -19,6 +19,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 pub enum Error {
     StaleCursor,
     WrongType,
+    NoKey,
+    BadIndex,
     Arguments,
     CrossSlot,
     TooLarge,
@@ -42,6 +44,8 @@ impl Error {
     pub fn message(self) -> &'static str {
         match self {
             Self::StaleCursor => "STALECURSOR collection changed, restart from 0",
+            Self::NoKey => "ERR no such key",
+            Self::BadIndex => "ERR index out of range",
             Self::WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
             Self::CrossSlot => "CROSSSLOT keys must belong to one slot",
             Self::Arguments => "ERR wrong number of arguments or syntax error",

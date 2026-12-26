@@ -66,5 +66,33 @@ def pop(c, port):
             assert c("BR.TYPE", K) == "none"
     c("HELLO", 2)
 
+def edit(c, port):
+    def both(op, *args):
+        expected = c(op, K, *args)
+        actual = c("BR."+op, K, *args)
+        assert actual == expected, (op, args, actual, expected)
+        assert contents(c) == c("LRANGE", K, 0, -1)
+    both("LSET", 0, F)
+    both("LTRIM", 1, -1)
+    both("LINSERT", "BEFORE", "", F)
+    both("RPUSH", F, "a", F, F, "", F)
+    both("LSET", -99, F)
+    both("LSET", -2, "v")
+    both("LINSERT", "AFTER", F, "")
+    both("LINSERT", "BEFORE", F, "a")
+    both("LINSERT", "BEFORE", "absent", F)
+    for rank in (-4, -1, 1, 3, 12):
+        both("LPOS", F, "RANK", rank)
+        for n in (0, 2):
+            both("LPOS", F, "RANK", rank, "COUNT", n, "MAXLEN", 4)
+    for flag, n in [("RANK", 0), ("MAXLEN", -1), ("COUNT", -1)]:
+        assert c("BR.LPOS", K, F, flag, n).startswith("-ERR")
+    both("LREM", -2, F)
+    both("LREM", 1, F)
+    both("LREM", 0, F)
+    both("LTRIM", -3, -1)
+    both("LTRIM", 2, 1)
+    assert c("BR.TYPE", K) == "none"
+
 if __name__ == "__main__":
-    run(basic, pop)
+    run(basic, pop, edit)
