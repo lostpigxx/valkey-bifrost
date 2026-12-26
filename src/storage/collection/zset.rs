@@ -103,6 +103,15 @@ impl Plan<'_> {
 
     pub(super) fn sorted(mut self, req: &Request, op: &ZOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
+        if let ZOp::Increment(_, _, Some(id)) = op {
+            self.state(name)?.check(self.owner)?;
+            let key = receipt::key(req.slot, name, id);
+            if let Some(reply) =
+                receipt::lookup(&req.op, self.view.get(&key).map(Vec::as_slice), self.now)?
+            {
+                return Ok((reply, self.changes));
+            }
+        }
         let header = self.zheader(name)?;
         let scores = self.scores(name, header)?;
         let reply = match op {
@@ -123,6 +132,19 @@ impl Plan<'_> {
             ZOp::Card => Reply::Number(scores.len() as i64),
             ZOp::Score(m) => Reply::Score(scores.get(m).copied()),
             ZOp::Many(list) => Reply::Scores(list.iter().map(|m| scores.get(m).copied()).collect()),
+            ZOp::Increment(delta, m, id) => {
+                let next = Score::new(scores.get(m).map_or(0., |s| s.value()) + delta.value())?;
+                let mut after = scores.clone();
+                after.insert(m.clone(), next);
+                self.update_scores(name, header, &scores, &after)?;
+                if let Some(id) = id {
+                    self.changes.insert(
+                        receipt::key(req.slot, name, id),
+                        Some(receipt::encode_score(*delta, m, next)),
+                    );
+                }
+                Reply::Score(Some(next))
+            }
             ZOp::Add(options, pairs) => {
                 let mut after = scores.clone();
                 let mut changed = 0;

@@ -233,7 +233,10 @@ impl Store {
         let ids: BTreeSet<_> = names.iter().map(|name| stripe(name)).collect();
         let meta: Vec<_> = ids.iter().map(|&id| stripe_key(slot, id)).collect();
         let data: Vec<_> = names.iter().map(|name| data_key(slot, name)).collect();
-        let heads: Vec<_> = names.iter().map(|name| header_key(slot, name)).collect();
+        let mut heads: Vec<_> = names.iter().map(|name| header_key(slot, name)).collect();
+        if let Operation::Sorted(ZOp::Increment(_, _, Some(id))) = &req.op {
+            heads.push(receipt::key(slot, &req.key, id));
+        }
         let lanes = ids.iter().map(|&id| lane_index(slot, id)).collect();
         let _tickets = Lane::enter_all(&self.lanes, &lanes, req).await?;
         let (mut tx, mut view) =

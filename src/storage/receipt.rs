@@ -1,7 +1,7 @@
 //! A receipt is immutable until its deadline. Never use a cached data value
 //! as evidence for the outcome of an earlier write.
 use super::*;
-use crate::protocol::{key_slot, HashOp, RequestId, SetOp, MAX_FIELD, MAX_KEY};
+use crate::protocol::{key_slot, HashOp, RequestId, Score, SetOp, ZOp, MAX_FIELD, MAX_KEY};
 
 pub(super) fn key(slot: u16, name: &[u8], id: &RequestId) -> Vec<u8> {
     [
@@ -37,6 +37,7 @@ pub(super) fn encode(delta: i64, reply: &Result<Reply>) -> Result<Vec<u8>> {
 #[derive(PartialEq, Eq)]
 enum Binding<'a> {
     Increment(i64, Option<&'a [u8]>),
+    Sorted(Score, &'a [u8]),
     Move(&'a [u8], &'a [u8]),
 }
 
@@ -49,6 +50,21 @@ pub(super) fn encode_move(dest: &[u8], member: &[u8], result: i64) -> Vec<u8> {
         raw.extend(bytes);
     }
     raw
+}
+
+pub(super) fn encode_score(delta: Score, member: &[u8], result: Score) -> Vec<u8> {
+    [
+        delta.bytes().as_slice(),
+        &result.bytes(),
+        &[255, 254],
+        &(member.len() as u16).to_be_bytes(),
+        member,
+    ]
+    .concat()
+}
+
+pub(super) fn is_score(raw: &[u8]) -> bool {
+    raw.get(16..18) == Some(&[255, 254])
 }
 
 pub(super) fn is_move(raw: &[u8]) -> bool {
@@ -68,8 +84,21 @@ fn take_arg<'a>(bytes: &mut &'a [u8], bound: usize) -> Result<&'a [u8]> {
     Ok(arg)
 }
 
-fn decode(raw: &[u8]) -> Result<(Binding<'_>, i64)> {
+fn decode(raw: &[u8]) -> Result<(Binding<'_>, Reply)> {
     let (pair, mut suffix) = raw.split_at_checked(16).ok_or(Error::Corrupt)?;
+    if is_score(raw) {
+        suffix = &suffix[2..];
+        let member = take_arg(&mut suffix, MAX_FIELD)?;
+        if !suffix.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        let delta = Score::decode(&pair[..8])?;
+        let result = Score::decode(&pair[8..])?;
+        if delta.value().is_infinite() && delta != result {
+            return Err(Error::Corrupt);
+        }
+        return Ok((Binding::Sorted(delta, member), Reply::Score(Some(result))));
+    }
     let delta = i64::from_be_bytes(pair[..8].try_into().unwrap());
     let result = i64::from_be_bytes(pair[8..].try_into().unwrap());
     let binding = if is_move(raw) {
@@ -93,7 +122,7 @@ fn decode(raw: &[u8]) -> Result<(Binding<'_>, i64)> {
     if !suffix.is_empty() {
         return Err(Error::Corrupt);
     }
-    Ok((binding, result))
+    Ok((binding, Reply::Number(result)))
 }
 
 pub(super) fn validate(raw: &[u8], slot: u16) -> Result<()> {
@@ -116,6 +145,9 @@ pub(super) fn lookup(op: &Operation, raw: Option<&[u8]>, now: u64) -> Result<Opt
             member,
             id: Some(id),
         }) => (Some(Binding::Move(dest, member)), id),
+        Operation::Sorted(ZOp::Increment(delta, m, Some(id))) => {
+            (Some(Binding::Sorted(*delta, m)), id)
+        }
         Operation::Result(id) => (None, id),
         _ => return Ok(None),
     };
@@ -125,7 +157,7 @@ pub(super) fn lookup(op: &Operation, raw: Option<&[u8]>, now: u64) -> Result<Opt
     if expected.is_some_and(|e| e != saved) {
         return Err(Error::IdConflict);
     }
-    Ok(Some(Reply::Number(result)))
+    Ok(Some(result))
 }
 
 #[cfg(test)]

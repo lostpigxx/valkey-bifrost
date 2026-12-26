@@ -89,5 +89,41 @@ def ranges(c, port):
         assert c("BR.ZRANGE", K, *args).startswith("-ERR")
     assert c("DEL", K) == c("BR.DEL", K) == 1
 
+def increments(c, port):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from receipts import token
+    from stack import wait
+
+    rid = token()
+    command = ("BR.ZINCRBY", K, "0.25", F, "ID", rid)
+    start = Barrier(12, timeout=12)
+
+    def worker(i):
+        with Client(port) as peer:
+            start.wait()
+            return peer(*command)
+
+    assert c("BR.RESULT", K, rid) is None
+    with ThreadPoolExecutor(12) as pool:
+        assert list(pool.map(worker, range(12))) == [b"0.25"] * 12
+    assert c("BR.ZSCORE", K, F) == c("BR.RESULT", K, rid) == b"0.25"
+    assert c("BR.ZINCRBY", K, "25e-2", F, "ID", rid) == b"0.25"
+    for op in [("ZINCRBY", 1, F), ("ZINCRBY", ".25", ""), ("HINCRBY", F, 1),
+               ("SMOVE", A, F), ("INCRBY", 0)]:
+        assert c("BR."+op[0], K, *op[1:], "ID", rid).startswith("-IDCONFLICT")
+    assert c("BR.ZINCRBY", K, "+inf", F) == b"inf"
+    bad = token(59000)
+    assert c("BR.ZINCRBY", K, "-inf", F, "ID", bad).startswith("-ERR")
+    assert c("BR.RESULT", K, bad) is None
+    assert c("BR.SET", K, "replacement") == "OK"
+    assert c(*command) == b"0.25" and c("BR.GET", K) == b"replacement"
+    assert c("BR.DEL", K) == 1
+    short = token(650)
+    assert c("BR.ZINCRBY", K, "-0", "", "ID", short) == b"0"
+    wait(lambda: str(c("BR.RESULT", K, short)).startswith("-IDEXPIRED"))
+    assert c("BR.ZINCRBY", K, 0, "", "ID", short).startswith("-IDEXPIRED")
+    assert c("BR.DEL", K) == 1
+
 if __name__ == "__main__":
-    run(basic, options, ranges)
+    run(basic, options, ranges, increments)

@@ -19,3 +19,7 @@
 ## P7.3 ZSet 排名、分数区间和二进制字典序查询
 
 - 两后端执行 `tests/p7_zset.py` 的 ranges，与本机 Valkey 9.1 对照正反排名、分数、负下标、开闭端点、LIMIT 和 RESP2/3。初次发现 WITHSCORE 未命中时 RESP2 需要 null array，修复客户端误读及模块返回后增加原始帧断言，重跑通过。BYLEX 按成员字节序，同分集合用于兼容验证。
+
+## P7.4 ZINCRBY 原子浮点回执与 BR.RESULT
+
+- `tests/p7_zset.py` 的 increments 与 `python3 tests/receipts.py` 均在两后端通过。12 路相同 ID 只计一次，等价分数文本命中，换命令、成员、增量冲突，过期拒绝，覆盖成 String 仍可查询，NaN 不留回执。旧整数回执并发和断连回归通过。ZINCRBY 的断点及选主在 P7.9 执行。

@@ -109,7 +109,7 @@ int bf_register(void *ctx, int fd) {
     const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex",
                             "br.hset", "br.hsetnx", "br.hdel", "br.hincrby",
-                            "br.sadd", "br.srem", "br.zadd", "br.zrem", NULL};
+                            "br.sadd", "br.srem", "br.zadd", "br.zrem", "br.zincrby", NULL};
     for (int i = 0; reads[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, reads[i], command, "readonly blocking deny-script", 1, 1, 1))
             return VALKEYMODULE_ERR;
