@@ -66,7 +66,7 @@ class Client:
 
 
 @contextmanager
-def valkey(*options, port=None, cluster=False):
+def valkey(*options, port=None, cluster=False, with_process=False):
     port = port or ports(1)[0]
     cmd = ["valkey-server", "--bind", HOST, "--port", str(port), "--save", "",
            "--appendonly", "no", "--io-threads", "4", "--enable-module-command", "local"]
@@ -78,7 +78,7 @@ def valkey(*options, port=None, cluster=False):
             with Client(port) as c:
                 return c("PING") == "PONG" and f"process_id:{proc.pid}\r\n".encode() in c("INFO", "server")
         wait(ready, proc)
-        yield port
+        yield (port, proc) if with_process else port
 
 
 def commands(port):
