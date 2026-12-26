@@ -79,7 +79,7 @@ pub(super) fn prefix(slot: u16, name: &[u8], generation: u64) -> Vec<u8> {
     .concat()
 }
 
-fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8> {
+pub(super) fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8> {
     let mut k = prefix(req.slot, &req.key, generation);
     k.extend_from_slice(field);
     k
@@ -220,6 +220,25 @@ impl Store {
             .await
             .map_err(unavailable)?;
         let h = live(data, header(data, raw.as_ref(), state)?, now)?;
+        if let (Some(cache), HashOp::Get(f), Some(h)) = (&self.cache, op, h) {
+            // Only an authorized, live header may name a cache entry. Its
+            // generation and the complete binary field are part of the key.
+            let key = field_key(req, h.generation, f);
+            return cache
+                .read(&key, state, now, async {
+                    #[cfg(feature = "fault-injection")]
+                    tikv_client::test_gate::pause("hash_fill").await;
+                    let value = snapshot.get(key.clone()).await.map_err(unavailable)?;
+                    Ok(value.map(|value| {
+                        Record {
+                            expires: h.expires,
+                            value,
+                        }
+                        .encode()
+                    }))
+                })
+                .await;
+        }
         let mut values = Map::new();
         if let Some(h) = h {
             let keys: std::collections::BTreeSet<_> = op

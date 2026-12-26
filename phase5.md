@@ -37,3 +37,9 @@
 `BR.HSCAN key cursor [MATCH pattern] [COUNT n] [NOVALUES]` 从 0 开始，按字段字节顺序扫描。COUNT 默认 10，最大取 1024，按匹配前字段数计；空页不表示结束，以返回的游标 0 为准。MATCH 支持二进制 *、?、转义和字符类，模式最多 1024 字节。游标是含键校验码、分区 revision 和偏移的十进制不透明字符串，原样传回，不能按 64 位整数截断。每页独立校验授权并从同一快照读取整对象。分区改变可返回 STALECURSOR，须从 0 重新扫描。相邻键在同一分区也可能使游标失效。
 
 `bifrost-ctl PD SLOT sweep OWNER EPOCH` 锁后复核头部、代次和期限，逻辑删除推进版本，物理删除历史字段不推进版本。删除字段时追加 fields_deleted 计数。内存后端在替换时同步清除旧代。本机 `tests/p5_hash.py`、故障构建的 `tests/p5_sweep.py` 和原 `tests/sweep.py` 均通过，包括过期后同名字段重建、清理与续期交错、重复回收、类型覆盖与结果到期。
+
+## P5.6 Hash 字段缓存及槽交接隔离
+
+HGET 复用现有有界缓存与在途读取合并。每次读取先在新快照核对 owner、epoch、分区 revision 和对象期限，按含对象代次与完整二进制字段的物理键缓存值或缺失。HMGET 和枚举直接使用一致快照。
+
+本机故障构建 `python3 tests/p5_cache.py` 和 `python3 tests/p5_hash.py` 通过。覆盖命中、缺失后新增、迟到回填、过期重建、两实例 12 路同 ID 竞争与不同字段更新、交接时旧写者、旧缓存与旧授权进程重启。未提供在线迁槽。

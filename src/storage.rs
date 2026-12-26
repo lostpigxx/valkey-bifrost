@@ -269,6 +269,29 @@ impl Store {
             let now = now_ms()?;
             let raw = db.get(&key).cloned();
             if let Operation::Hash(op) = &req.op {
+                if let (Some(cache), crate::protocol::HashOp::Get(f), Some(hash::MARKER)) =
+                    (&self.cache, op, raw.as_deref())
+                {
+                    let bytes = db.get(&hash::header_key(req.slot, &req.key));
+                    let h = hash::Header::decode(bytes.map(Vec::as_slice), state)?;
+                    if !h.live(now) {
+                        return Ok(Reply::Value(None));
+                    }
+                    let key = hash::field_key(&req, h.generation, f);
+                    let value = db.get(&key).cloned();
+                    drop(db);
+                    return cache
+                        .read(&key, state, now, async {
+                            Ok(value.map(|value| {
+                                Record {
+                                    expires: h.expires,
+                                    value,
+                                }
+                                .encode()
+                            }))
+                        })
+                        .await;
+                }
                 return hash::memory(&mut db, &req, op, state, now);
             }
             if req.is_read() {
