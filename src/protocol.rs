@@ -1,10 +1,13 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
+mod hash;
+pub use hash::{HashOp, MAX_FIELD};
 pub const MAX_KEY: usize = 4096;
 pub const MAX_VALUE: usize = 1024 * 1024;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    WrongType,
     Arguments,
     CrossSlot,
     TooLarge,
@@ -26,6 +29,7 @@ pub enum Error {
 impl Error {
     pub fn message(self) -> &'static str {
         match self {
+            Self::WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
             Self::CrossSlot => "CROSSSLOT keys must belong to one slot",
             Self::Arguments => "ERR wrong number of arguments or syntax error",
             Self::TooLarge => "ERR key or value too large",
@@ -57,6 +61,7 @@ pub enum Reply {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Hash(HashOp),
     Type,
     Get,
     MGet(Vec<Vec<u8>>),
@@ -297,6 +302,12 @@ impl Request {
             return Err(Error::TooLarge);
         }
         let op = match tail {
+            _ if cmd
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"BR.H")) =>
+            {
+                Operation::Hash(HashOp::parse(cmd, tail)?)
+            }
             _ if cmd.eq_ignore_ascii_case(b"BR.MGET") => multi(slot, &args[1..], false)?,
             _ if cmd.eq_ignore_ascii_case(b"BR.MSET") => multi(slot, &args[1..], true)?,
             [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,
@@ -350,6 +361,9 @@ impl Request {
     }
 
     pub fn is_read(&self) -> bool {
+        if let Operation::Hash(op) = &self.op {
+            return op.is_read();
+        }
         matches!(
             self.op,
             Operation::Get

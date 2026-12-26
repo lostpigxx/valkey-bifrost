@@ -268,6 +268,9 @@ impl Store {
             state.check(self.owner)?;
             let now = now_ms()?;
             let raw = db.get(&key).cloned();
+            if let Operation::Hash(op) = &req.op {
+                return hash::memory(&mut db, &req, op, state, now);
+            }
             if req.is_read() {
                 if req.op == Operation::Type
                     && db.get(&key).map(Vec::as_slice) == Some(hash::MARKER)
@@ -333,6 +336,11 @@ impl Store {
                 )?,
             };
             state.check(self.owner)?;
+            if let Operation::Hash(op) = &req.op {
+                return self
+                    .read_hash(&req, op, state, view.values.get(&key), now, snapshot())
+                    .await;
+            }
             if req.op == Operation::Type
                 && view.values.get(&key).map(Vec::as_slice) == Some(hash::MARKER)
             {
@@ -392,6 +400,18 @@ impl Store {
             let mut state = locked_state(req.slot, &meta, &mut values, &mut changes)?;
             state.check(self.owner)?;
             let raw = values.remove(&key);
+            if let Operation::Hash(op) = &req.op {
+                let (reply, updates) = hash::write(client, &mut tx, &req, op, state, raw).await?;
+                if updates.is_empty() {
+                    return Ok((vec![Ok(reply)], false));
+                }
+                changes.extend(updates.into_iter().map(|(key, value)| match value {
+                    Some(v) => Mutation::Put(key.into(), v),
+                    None => Mutation::Delete(key.into()),
+                }));
+                self.metrics.stage(&mut tx, changes)?;
+                return Ok((vec![Ok(reply)], true));
+            }
             let receipt = receipt::write_key(&req);
             let previous = match &receipt {
                 Some((k, _)) => tx.get_for_update(k.clone()).await.map_err(unavailable)?,

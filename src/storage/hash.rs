@@ -45,6 +45,247 @@ impl Header {
     }
 }
 
+use crate::protocol::{HashOp, MAX_VALUE};
+use std::collections::BTreeMap;
+
+pub(super) type Updates = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
+
+impl Header {
+    pub fn encode(self) -> Vec<u8> {
+        [
+            &self.generation.to_be_bytes()[..],
+            &self.expires.to_be_bytes(),
+            &self.count.to_be_bytes(),
+            &self.bytes.to_be_bytes(),
+        ]
+        .concat()
+    }
+}
+
+pub(super) fn prefix(slot: u16, name: &[u8], generation: u64) -> Vec<u8> {
+    [
+        &[5][..],
+        &slot.to_be_bytes(),
+        &(name.len() as u16).to_be_bytes(),
+        name,
+        &generation.to_be_bytes(),
+    ]
+    .concat()
+}
+
+fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8> {
+    let mut k = prefix(req.slot, &req.key, generation);
+    k.extend_from_slice(field);
+    k
+}
+
+fn header(data: Option<&Vec<u8>>, raw: Option<&Vec<u8>>, state: State) -> Result<Option<Header>> {
+    if data.map(Vec::as_slice) == Some(MARKER) {
+        Ok(Some(Header::decode(raw.map(Vec::as_slice), state)?))
+    } else if raw.is_some() {
+        Err(Error::Corrupt)
+    } else {
+        Ok(None)
+    }
+}
+
+fn live(data: Option<&Vec<u8>>, h: Option<Header>, now: u64) -> Result<Option<Header>> {
+    if h.is_none() {
+        if let Some(raw) = data {
+            if Record::decode(raw.clone())?.live(now) {
+                return Err(Error::WrongType);
+            }
+        }
+    }
+    Ok(h.filter(|h| h.live(now)))
+}
+
+fn read(req: &Request, op: &HashOp, h: Option<Header>, values: &Map) -> Result<Reply> {
+    let get = |f: &[u8]| h.and_then(|v| values.get(&field_key(req, v.generation, f)));
+    match op {
+        HashOp::Get(f) => Ok(Reply::Value(get(f).cloned())),
+        HashOp::Exists(f) => Ok(Reply::Number(i64::from(get(f).is_some()))),
+        HashOp::StrLen(f) => Ok(Reply::Number(get(f).map_or(0, Vec::len) as i64)),
+        HashOp::Len => Ok(Reply::Number(h.map_or(0, |h| h.count as i64))),
+        _ => Err(Error::Arguments),
+    }
+}
+
+impl Store {
+    pub(super) async fn read_hash(
+        &self,
+        req: &Request,
+        op: &HashOp,
+        state: State,
+        data: Option<&Vec<u8>>,
+        now: u64,
+        mut snapshot: tikv_client::Snapshot,
+    ) -> Result<Reply> {
+        let raw = snapshot
+            .get(header_key(req.slot, &req.key))
+            .await
+            .map_err(unavailable)?;
+        let h = live(data, header(data, raw.as_ref(), state)?, now)?;
+        let mut values = Map::new();
+        if let Some(h) = h {
+            let keys: Vec<_> = op
+                .fields()
+                .into_iter()
+                .map(|f| field_key(req, h.generation, f))
+                .collect();
+            if !keys.is_empty() {
+                values = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
+            }
+        }
+        read(req, op, h, &values)
+    }
+}
+
+// Compute the complete mutation set before modifying either backend.
+fn change(
+    req: &Request,
+    op: &HashOp,
+    mut state: State,
+    old: Option<Header>,
+    values: &Map,
+) -> Result<(Reply, Updates)> {
+    let mut changes = Updates::new();
+    let next = state.revision.checked_add(1).ok_or(Error::Overflow)?;
+    let mut h = old.unwrap_or(Header {
+        generation: next,
+        expires: 0,
+        count: 0,
+        bytes: 0,
+    });
+    let mut affected = 0;
+    let mut count = h.count as i64;
+    let mut bytes = h.bytes as i64;
+    for f in op.fields() {
+        let key = field_key(req, h.generation, f);
+        let current = values.get(&key);
+        if old.is_none() && current.is_some() {
+            return Err(Error::Corrupt);
+        }
+        let replacement = match op {
+            HashOp::Set(pairs, nx) => {
+                if *nx && current.is_some() {
+                    continue;
+                }
+                affected += i64::from(current.is_none());
+                Some(pairs[f].clone())
+            }
+            HashOp::Delete(_) => {
+                if current.is_none() {
+                    continue;
+                }
+                affected += 1;
+                None
+            }
+            _ => return Err(Error::Arguments),
+        };
+        if let Some(v) = current {
+            if v.len() > MAX_VALUE {
+                return Err(Error::Corrupt);
+            }
+            count -= 1;
+            bytes -= (f.len() + v.len()) as i64;
+        }
+        if let Some(v) = &replacement {
+            count += 1;
+            bytes += (f.len() + v.len()) as i64;
+        }
+        changes.insert(key, replacement);
+    }
+    if changes.is_empty() {
+        return Ok((Reply::Number(0), changes));
+    }
+    if count < 0 || bytes < 0 || (count == 0 && bytes != 0) {
+        return Err(Error::Corrupt);
+    }
+    if count > MAX_FIELDS as i64 || bytes > MAX_BYTES as i64 {
+        return Err(Error::TooLarge);
+    }
+    h.count = count as u32;
+    h.bytes = bytes as u32;
+    state.revision = next;
+    changes.insert(stripe_key(req.slot, stripe(&req.key)), Some(state.encode()));
+    changes.insert(
+        data_key(req.slot, &req.key),
+        (count > 0).then(|| MARKER.to_vec()),
+    );
+    changes.insert(
+        header_key(req.slot, &req.key),
+        (count > 0).then(|| h.encode()),
+    );
+    Ok((Reply::Number(affected), changes))
+}
+
+pub(super) fn memory(
+    db: &mut Map,
+    req: &Request,
+    op: &HashOp,
+    state: State,
+    now: u64,
+) -> Result<Reply> {
+    let data = db.get(&data_key(req.slot, &req.key));
+    let h = live(
+        data,
+        header(data, db.get(&header_key(req.slot, &req.key)), state)?,
+        now,
+    )?;
+    if op.is_read() {
+        return read(req, op, h, db);
+    }
+    let (reply, changes) = change(req, op, state, h, db)?;
+    for (k, value) in changes {
+        if let Some(v) = value {
+            db.insert(k, v);
+        } else {
+            db.remove(&k);
+        }
+    }
+    Ok(reply)
+}
+
+pub(super) async fn write(
+    client: &TransactionClient,
+    tx: &mut Transaction,
+    req: &Request,
+    op: &HashOp,
+    state: State,
+    data: Option<Vec<u8>>,
+) -> Result<(Reply, Updates)> {
+    let raw = tx
+        .get_for_update(header_key(req.slot, &req.key))
+        .await
+        .map_err(unavailable)?;
+    let h = header(data.as_ref(), raw.as_ref(), state)?;
+    // Lock both possible generations for a TTL-bearing object. Its TTL may
+    // elapse during the wait. Decide which one is current only after locking.
+    let mut keys = Vec::new();
+    for f in op.fields() {
+        if let Some(h) = h {
+            keys.push(field_key(req, h.generation, f));
+        }
+        if h.is_none_or(|v| v.expires != 0) {
+            keys.push(field_key(
+                req,
+                state.revision.checked_add(1).ok_or(Error::Overflow)?,
+                f,
+            ));
+        }
+    }
+    keys.sort_unstable();
+    let values = by_key(tx.batch_get_for_update(keys).await.map_err(unavailable)?);
+    let now = client
+        .current_timestamp()
+        .await
+        .map_err(unavailable)?
+        .physical as u64;
+    let h = live(data.as_ref(), h, now)?;
+    change(req, op, state, h, &values)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
