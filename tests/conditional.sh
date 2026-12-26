@@ -20,3 +20,4 @@ python3 tests/p12_lease.py
 python3 tests/p13_apply.py
 python3 tests/stack.py --split python3 tests/p13_cluster.py
 python3 tests/p14_client.py
+python3 tests/p15_queue.py

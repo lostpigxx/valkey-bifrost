@@ -1,0 +1,208 @@
+"""Small same-slot work queue. All state changes use Bifrost conditional writes."""
+from dataclasses import dataclass
+import secrets
+
+from bifrost import Client, Ticket
+
+
+class LostLease(Exception):
+    """The caller must stop using this handle."""
+
+
+class InvalidState(Exception):
+    """Inconsistent records in the queue's reserved namespace."""
+
+
+@dataclass(frozen=True)
+class Lease:
+    queue: bytes
+    job: bytes
+    payload: bytes
+    attempt: int
+    owner: bytes
+    version: bytes
+
+
+@dataclass(frozen=True)
+class State:
+    payload: bytes | None
+    lease: bytes | None
+    attempt: int
+    limit: int
+    result: bytes | None
+    dead: bytes | None
+    versions: tuple[bytes, ...]
+
+
+def _id(value):
+    if not isinstance(value, bytes) or not 1 <= len(value) <= 128:
+        raise ValueError("queue and job IDs must be 1..128 bytes")
+    return value.hex().encode()
+
+
+def _counter(attempt, limit):
+    if type(limit) is not int or not 1 <= limit <= 1000000 or not 0 <= attempt <= limit:
+        raise ValueError("invalid attempt limit")
+    return f"{attempt}/{limit}".encode()
+
+
+def _duration(ms):
+    if type(ms) is not int or ms <= 0:
+        raise ValueError("expected positive lease duration in milliseconds")
+    return ms
+
+
+class Queue:
+    """No FIFO ordering. A worker must tolerate redelivery after lease expiry."""
+
+    def __init__(self, client: Client, name: bytes):
+        self.client = client
+        self.name = name
+        self.prefix = b"{bfq:" + _id(name) + b"}:"
+
+    def _keys(self, job):
+        suffix = b":" + _id(job)
+        return tuple(self.prefix+part+suffix for part in
+                     (b"job", b"lease", b"count", b"done", b"dead"))
+
+    def state(self, job: bytes) -> State:
+        data = self.client.read("BR.MGETV", *self._keys(job))
+        payload, owner, count, done, dead = [row[0] for row in data]
+        if (sum(v is not None for v in (payload, done, dead)) > 1
+                or (payload is None) != (count is None)
+                or owner is not None and (len(owner) != 16 or payload is None)):
+            raise InvalidState(job)
+        attempt = limit = 0
+        if count is not None:
+            try:
+                attempt, limit = map(int, count.split(b"/"))
+                if _counter(attempt, limit) != count or (owner is not None and attempt == 0):
+                    raise ValueError()
+            except ValueError as exc:
+                raise InvalidState(job) from exc
+        return State(payload, owner, attempt, limit, done, dead, tuple(row[1] for row in data))
+
+    def _transition(self, job, state, actions, label):
+        # Cover the whole observation, including absent terminal records.
+        keys = self._keys(job)
+        indices = list(actions) + [i for i in range(len(keys)) if i not in actions]
+        terms = [(keys[i], state.versions[i], *actions.get(i, ("CHECK",))) for i in indices]
+        return self.client.apply(*terms, label=label)
+
+    def enqueue(self, job: bytes, payload: bytes, *, limit=3) -> bool:
+        if not isinstance(payload, bytes):
+            raise TypeError("expected a binary payload")
+        count = _counter(0, limit)
+        state = self.state(job)
+        if any(v is not None for v in (state.payload, state.result, state.dead)):
+            return False
+        return self._transition(job, state, {0: ("SET", payload), 2: ("SET", count)}, b"enqueue").applied
+
+    def ids(self, *, dead=False, page_size=32):
+        """Candidates only. Each acquisition revalidates the complete record."""
+        prefix = self.prefix + (b"dead:" if dead else b"job:")
+        cursor = b"0"
+        while True:
+            cursor, names = self.client.read("BR.SLOTSCAN", prefix, cursor, "MATCH", prefix+b"*",
+                                             "COUNT", page_size, "TYPE", "string")
+            for name in names:
+                suffix = name[len(prefix):]
+                try:
+                    job = bytes.fromhex(suffix.decode("ascii"))
+                    if not name.startswith(prefix) or _id(job) != suffix:
+                        raise ValueError()
+                except ValueError as exc:
+                    raise InvalidState(name) from exc
+                yield job
+            if cursor == b"0":
+                return
+
+    def take(self, ms: int) -> Lease | None:
+        _duration(ms)
+        for job in self.ids():
+            lease = self.claim(job, ms)
+            if lease is not None:
+                return lease
+        return None
+
+    def claim(self, job: bytes, ms: int) -> Lease | None:
+        _duration(ms)
+        state = self.state(job)
+        if state.payload is None or state.lease is not None:
+            return None
+        if state.attempt == state.limit:
+            self._dead_letter(job, state)
+            return None
+        owner = secrets.token_bytes(16)
+        actions = {1: ("PX", ms, owner), 2: ("SET", _counter(state.attempt+1, state.limit))}
+        if not self._transition(job, state, actions, b"claim:"+owner).applied:
+            return None
+        return self._handle(job, owner)
+
+    def _handle(self, job, owner):
+        state = self.state(job)
+        if state.lease != owner or state.payload is None:
+            raise LostLease(job)
+        return Lease(self.name, job, state.payload, state.attempt, owner, state.versions[1])
+
+    def recover_claim(self, job: bytes, ticket: Ticket) -> Lease | None:
+        """Only the matching journal entry and a still-live claim can resume."""
+        result = self.client.resolve(ticket.id)
+        if (result.ticket != ticket or ticket.key != self._keys(job)[1]
+                or ticket.command != b"BR.APPLY" or not ticket.label.startswith(b"claim:")
+                or len(ticket.label) != 22):
+            raise ValueError("ticket does not identify this claim")
+        if not result.applied:
+            return None
+        return self._handle(job, ticket.label[6:])
+
+    def _owned(self, lease):
+        if lease.queue != self.name:
+            raise LostLease(lease.job)
+        state = self.state(lease.job)
+        if (state.lease != lease.owner or state.versions[1] != lease.version
+                or state.attempt != lease.attempt or state.payload != lease.payload):
+            raise LostLease(lease.job)
+        return state
+
+    def renew(self, lease: Lease, ms: int) -> Lease:
+        _duration(ms)
+        self._owned(lease)
+        key = self._keys(lease.job)[1]
+        if not self.client.write("BR.CASTTL", key, lease.version, "PX", ms, label=b"renew").applied:
+            raise LostLease(lease.job)
+        return self._handle(lease.job, lease.owner)
+
+    def ack(self, lease: Lease, result: bytes = b""):
+        if not isinstance(result, bytes):
+            raise TypeError("expected a binary result")
+        state = self._owned(lease)
+        actions = {1: ("DEL",), 0: ("DEL",), 2: ("DEL",), 3: ("SET", result)}
+        answer = self._transition(lease.job, state, actions, b"ack")
+        if not answer.applied:
+            raise LostLease(lease.job)
+        return answer
+
+    def _dead_letter(self, job, state):
+        actions = {0: ("DEL",), 2: ("DEL",), 4: ("SET", state.payload)}
+        if state.lease is not None:
+            actions[1] = ("DEL",)
+        return self._transition(job, state, actions, b"dead")
+
+    def nack(self, lease: Lease):
+        state = self._owned(lease)
+        if state.attempt == state.limit:
+            answer = self._dead_letter(lease.job, state)
+        else:
+            answer = self._transition(lease.job, state, {1: ("DEL",)}, b"nack")
+        if not answer.applied:
+            raise LostLease(lease.job)
+        return answer
+
+    def redrive(self, job: bytes, *, limit=3) -> bool:
+        count = _counter(0, limit)
+        state = self.state(job)
+        if state.dead is None:
+            return False
+        actions = {4: ("DEL",), 0: ("SET", state.dead), 2: ("SET", count)}
+        return self._transition(job, state, actions, b"redrive").applied
