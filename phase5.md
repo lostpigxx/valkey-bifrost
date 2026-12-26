@@ -25,3 +25,9 @@
 `BR.HINCRBY key field delta [ID deadline_ms:nonce]` 与 `BR.INCRBY` 共用键级 ID 空间和 `BR.RESULT key id`，保留期沿用 24 小时上限。结果与写入同事务。原 String 结果仍为 16 字节，Hash 追加字段长度和原始字段，即使字段为空也能区分。不同命令、字段或增量复用同一 ID 都返回 IDCONFLICT。同参数重试返回原结果，不受删除和重建影响。空查询不能授权重放。
 
 本机 `python3 tests/p5_hash.py` 和 `python3 tests/receipts.py` 双后端通过。12 路并发同 ID 均得到 5，后续独立递增连续到 17；旧接口 16 路竞争、过期、整数错误、溢出和删除后查询均符合预期。
+
+## P5.4 跨类型覆盖、整键期限与旧代次隔离
+
+`BR.EXISTS/DEL/EXPIRE/PEXPIRE/TTL/PTTL/PERSIST` 作用到整个对象。字段修改保留对象期限。SET 遵守 NX/XX 和 KEEPTTL，MSET 会覆盖 Hash 并删除期限，MGET 对 Hash 返回空。读取活跃 Hash 的 String 值、对 String 使用字段命令均返回 WRONGTYPE。遇到 Hash 标记的跨键合批在暂存前回滚，走会锁定头部的单键路径。已提交的结果记录独立于对象存活期。
+
+本机 `python3 tests/p5_hash.py`、`python3 tests/strings.py` 和 `python3 tests/multi.py` 双后端通过。覆盖条件替换、过期再创建、删除再创建、立即到期、跨类型覆盖后读取、错误路径不修改值。

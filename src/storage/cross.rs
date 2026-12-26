@@ -368,7 +368,11 @@ impl Store {
         };
         // Only the single-key path can safely initialize an absent stripe
         // while holding the fallback root. Split before buffering writes.
-        if group.iter().any(|m| !current.contains_key(&m.meta)) {
+        // Replacing a Hash also requires its header lock. Split before staging.
+        if group.iter().any(|m| {
+            !current.contains_key(&m.meta)
+                || current.get(&m.key).map(Vec::as_slice) == Some(hash::MARKER)
+        }) {
             metrics.rollback(&mut tx).await?;
             metrics.cross_cold_splits.fetch_add(1, Relaxed);
             return Ok(Decision::Split);

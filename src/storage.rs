@@ -272,12 +272,10 @@ impl Store {
                 return hash::memory(&mut db, &req, op, state, now);
             }
             if req.is_read() {
-                if req.op == Operation::Type
-                    && db.get(&key).map(Vec::as_slice) == Some(hash::MARKER)
-                {
+                if !matches!(req.op, Operation::Result(_)) && raw.as_deref() == Some(hash::MARKER) {
                     let raw = db.get(&hash::header_key(req.slot, &req.key));
                     let h = hash::Header::decode(raw.map(Vec::as_slice), state)?;
-                    return Ok(Reply::Type(if h.live(now) { "hash" } else { "none" }));
+                    return hash::generic_read(&req.op, h, now);
                 }
                 drop(db);
                 if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
@@ -291,12 +289,29 @@ impl Store {
                     return Ok(reply);
                 }
             }
-            let mut changes = apply(req.op, std::iter::empty(), &mut state, raw, now)?;
+            let header_key = hash::header_key(req.slot, &req.key);
+            let h = if raw.as_deref() == Some(hash::MARKER) {
+                Some(hash::Header::decode(
+                    db.get(&header_key).map(Vec::as_slice),
+                    state,
+                )?)
+            } else {
+                None
+            };
+            let (mut changes, updated) =
+                hash::apply_any(req.op, std::iter::empty(), &mut state, raw, h, now)?;
             if !changes.changed {
                 return changes.replies.pop().unwrap();
             }
             if let Some((k, delta)) = receipt {
                 db.insert(k, receipt::encode(delta, &changes.replies[0])?);
+            }
+            if h.is_some() {
+                if let Some(updated) = updated {
+                    db.insert(header_key, updated.encode());
+                } else {
+                    db.remove(&header_key);
+                }
             }
             db.insert(meta, state.encode());
             match changes.value {
@@ -341,22 +356,31 @@ impl Store {
                     .read_hash(&req, op, state, view.values.get(&key), now, snapshot())
                     .await;
             }
-            if req.op == Operation::Type
-                && view.values.get(&key).map(Vec::as_slice) == Some(hash::MARKER)
-            {
+            let is_hash = if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
+                let reply = cache
+                    .read(&key, state, now, async {
+                        let raw = snapshot().get(key.clone()).await.map_err(unavailable)?;
+                        if raw.as_deref() == Some(hash::MARKER) {
+                            return Err(Error::WrongType);
+                        }
+                        Ok(raw)
+                    })
+                    .await;
+                if reply != Err(Error::WrongType) {
+                    return reply;
+                }
+                true
+            } else {
+                !matches!(req.op, Operation::Result(_))
+                    && view.values.get(&key).map(Vec::as_slice) == Some(hash::MARKER)
+            };
+            if is_hash {
                 let raw = snapshot()
                     .get(hash::header_key(req.slot, &req.key))
                     .await
                     .map_err(unavailable)?;
                 let h = hash::Header::decode(raw.as_deref(), state)?;
-                return Ok(Reply::Type(if h.live(now) { "hash" } else { "none" }));
-            }
-            if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
-                return cache
-                    .read(&key, state, now, async {
-                        snapshot().get(key.clone()).await.map_err(unavailable)
-                    })
-                    .await;
+                return hash::generic_read(&req.op, h, now);
             }
             return visible(&req.op, view.values.get(&key).cloned(), now);
         }
@@ -417,6 +441,16 @@ impl Store {
                 Some((k, _)) => tx.get_for_update(k.clone()).await.map_err(unavailable)?,
                 None => None,
             };
+            let header_key = hash::header_key(req.slot, &req.key);
+            let h = if raw.as_deref() == Some(hash::MARKER) {
+                let bytes = tx
+                    .get_for_update(header_key.clone())
+                    .await
+                    .map_err(unavailable)?;
+                Some(hash::Header::decode(bytes.as_deref(), state)?)
+            } else {
+                None
+            };
             let now = self
                 .metrics
                 .txn_clock
@@ -427,9 +461,16 @@ impl Store {
             if let Some(reply) = receipt::lookup(&req.op, previous.as_deref(), now)? {
                 return Ok((vec![Ok(reply)], false));
             }
-            let result = apply(req.op, batch.deltas(), &mut state, raw, now)?;
+            let (result, updated) =
+                hash::apply_any(req.op, batch.deltas(), &mut state, raw, h, now)?;
             if !result.changed {
                 return Ok((result.replies, false));
+            }
+            if h.is_some() {
+                changes.push(match updated {
+                    Some(h) => Mutation::Put(header_key.into(), h.encode()),
+                    None => Mutation::Delete(header_key.into()),
+                });
             }
             if let Some((k, delta)) = receipt {
                 changes.push(Mutation::Put(

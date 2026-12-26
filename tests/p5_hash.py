@@ -91,6 +91,41 @@ def increment(c):
     assert c("BR.HDEL", K, "") == 1
 
 
+def lifetime(c):
+    assert c("BR.HSET", K, "old", 7) == 1
+    assert c("BR.EXISTS", K) == 1 and c("BR.TTL", K) == -1
+    for op, tail in (("GET", []), ("GETDEL", []), ("GETEX", ["PX", 1]),
+                     ("INCR", []), ("DECR", []), ("INCRBY", [7])):
+        assert c("BR."+op, K, *tail).startswith("-WRONGTYPE")
+    assert c("BR.HGET", K, "old") == b"7" and c("BR.PTTL", K) == -1
+    assert c("BR.SET", K, 22, "NX") is None
+    assert c("BR.EXPIRE", K, 100) == 1
+    assert c("BR.HINCRBY", K, "old", 3) == 10
+    assert 0 < c("BR.PTTL", K) <= 100000
+    assert c("BR.PERSIST", K) == 1 and c("BR.PERSIST", K) == 0
+    assert c("BR.PEXPIRE", K, 500) == 1 and c("BR.HSET", K, "", 1) == 1
+    wait(lambda: c("BR.TYPE", K) == "none")
+    assert c("BR.HGET", K, "old") is None and c("BR.GET", K) is None
+    assert c("BR.EXISTS", K) == 0 and c("BR.PTTL", K) == -2
+    assert c("BR.HSETNX", K, "fresh", 1) == 1
+    assert c("BR.HGETALL", K) == [b"fresh", b"1"]
+    assert c("BR.EXPIRE", K, 60) == 1
+    assert c("BR.SET", K, 42, "XX", "KEEPTTL") == "OK"
+    assert c("BR.GET", K) == b"42" and c("BR.PTTL", K) > 0
+    assert c("BR.DEL", K) == 1
+    assert c("BR.HSET", K, "a", 1) == 1
+    assert c("BR.MGET", K, K) == [None, None]
+    assert c("BR.MSET", K, 1, "{demo}y", 3) == "OK"
+    assert c("BR.TYPE", K) == "string" and c("BR.DEL", K) == 1
+    for op in (("BR.DEL", K), ("BR.PEXPIRE", K, 0)):
+        assert c("BR.HSET", K, "x", 0) == 1
+        assert c("BR.HLEN", K) == 1 and c(*op) == 1
+        assert c("BR.TYPE", K) == "none"
+    assert c("BR.HSET", K, "old", 9) == 1 and c("BR.EXPIRE", K, 1) == 1
+    wait(lambda: c("BR.GET", K) is None if c("BR.PTTL", K) == -2 else False)
+    assert c("BR.INCR", K) == 1 and c("BR.DEL", K) == 1
+
+
 def check(backend):
     with valkey(backend, "cache_entries=16") as port, Client(port) as c:
         types(c)
@@ -127,6 +162,7 @@ def check(backend):
             assert sorted(pool.map(add, range(12))) == list(range(6, 18))
         assert c("BR.HLEN", K) == 1 and c("BR.HGET", K, F) == b"17"
         assert c("BR.HDEL", K, F) == 1
+        lifetime(c)
         print("Hash checks passed", backend)
 
 

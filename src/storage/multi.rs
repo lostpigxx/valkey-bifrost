@@ -23,6 +23,7 @@ impl Store {
             authorized(root, view.get(&stripe_key(slot, stripe(name))), self.owner)?;
             let record = view
                 .get(&data_key(slot, name))
+                .filter(|v| v.as_slice() != hash::MARKER)
                 .cloned()
                 .map(Record::decode)
                 .transpose()?;
@@ -51,11 +52,12 @@ impl Store {
         self.read_many(slot, names, &values, now)
     }
 
-    fn replacements(&self, slot: u16, pairs: &Pairs, current: &Map) -> Result<Map> {
+    fn replacements(&self, slot: u16, pairs: &Pairs, current: &Map) -> Result<(Map, Vec<Vec<u8>>)> {
         let root_key = slot_key(slot);
         let root = State::root(current.get(&root_key).cloned())?;
         root.check(self.owner)?;
         let mut updates = Map::new();
+        let mut removed = Vec::new();
         let mut states = BTreeMap::new();
         for (name, value) in pairs {
             let meta = stripe_key(slot, stripe(name));
@@ -64,7 +66,13 @@ impl Store {
             state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
             let key = data_key(slot, name);
             if let Some(old) = current.get(&key) {
-                Record::decode(old.clone())?;
+                if old == hash::MARKER {
+                    let k = hash::header_key(slot, name);
+                    hash::Header::decode(current.get(&k).map(Vec::as_slice), initial)?;
+                    removed.push(k);
+                } else {
+                    Record::decode(old.clone())?;
+                }
             }
             // MSET unconditionally replaces the old value and removes its TTL.
             updates.insert(
@@ -78,14 +86,17 @@ impl Store {
         }
         updates.insert(root_key, root.encode_root());
         updates.extend(states.into_iter().map(|(k, v)| (k, v.encode())));
-        Ok(updates)
+        Ok((updates, removed))
     }
 
     pub(super) async fn mset(&self, req: &Request, pairs: &Pairs) -> Result<Reply> {
         let slot = req.slot;
         if let Backend::Memory(db) = &self.backend {
             let mut db = db.lock().await;
-            let updates = self.replacements(slot, pairs, &db)?;
+            let (updates, removed) = self.replacements(slot, pairs, &db)?;
+            for k in removed {
+                db.remove(&k);
+            }
             db.extend(updates);
             return Ok(Reply::Ok);
         }
@@ -95,18 +106,33 @@ impl Store {
         let _tickets = Lane::enter_all(&self.lanes, &lanes, req).await?;
         let metadata = ids.into_iter().map(|id| stripe_key(slot, id)).collect();
         let data = pairs.keys().map(|k| data_key(slot, k)).collect();
-        let (mut tx, current) =
+        let (mut tx, mut current) =
             lock_set(&self.metrics, client, slot, Targets::Many(metadata, data)).await?;
-        let staged = self
-            .replacements(slot, pairs, &current)
-            .and_then(|updates| {
-                let changes = updates
-                    .into_iter()
-                    .map(|(k, v)| Mutation::Put(k.into(), v))
-                    .collect();
-                self.metrics.stage(&mut tx, changes)?;
-                Ok(Reply::Ok)
-            });
+        let staged = async {
+            let headers: Vec<_> = pairs
+                .keys()
+                .filter(|k| {
+                    current.get(&data_key(slot, k)).map(Vec::as_slice) == Some(hash::MARKER)
+                })
+                .map(|k| hash::header_key(slot, k))
+                .collect();
+            if !headers.is_empty() {
+                current.extend(by_key(
+                    tx.batch_get_for_update(headers)
+                        .await
+                        .map_err(unavailable)?,
+                ));
+            }
+            let (updates, removed) = self.replacements(slot, pairs, &current)?;
+            let changes = updates
+                .into_iter()
+                .map(|(k, v)| Mutation::Put(k.into(), v))
+                .chain(removed.into_iter().map(|k| Mutation::Delete(k.into())))
+                .collect();
+            self.metrics.stage(&mut tx, changes)?;
+            Ok(Reply::Ok)
+        }
+        .await;
         finish(&self.metrics, tx, staged).await
     }
 }

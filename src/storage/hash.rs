@@ -356,6 +356,52 @@ pub(super) async fn write(
     change(req, op, state, h, &values)
 }
 
+pub(super) fn generic_read(op: &Operation, h: Header, now: u64) -> Result<Reply> {
+    if !h.live(now) {
+        return visible(op, None, now);
+    }
+    match op {
+        Operation::Type => Ok(Reply::Type("hash")),
+        Operation::Exists => Ok(Reply::Number(1)),
+        Operation::Ttl { .. } => visible(op, Some(h.expires.to_be_bytes().to_vec()), now),
+        _ => Err(Error::WrongType),
+    }
+}
+
+// Only generic operations may inspect a live Hash via the String evaluator.
+// Supply its deadline without ever interpreting a field as the String value.
+pub(super) fn apply_any(
+    op: Operation,
+    followers: impl Iterator<Item = i64>,
+    state: &mut State,
+    raw: Option<Vec<u8>>,
+    h: Option<Header>,
+    now: u64,
+) -> Result<(Changes, Option<Header>)> {
+    let Some(mut header) = h else {
+        return Ok((apply(op, followers, state, raw, now)?, None));
+    };
+    let ttl_only = matches!(op, Operation::Expire(_) | Operation::Persist);
+    if header.live(now) && !ttl_only && !matches!(op, Operation::Set(..) | Operation::Del) {
+        return Err(Error::WrongType);
+    }
+    let mut result = apply(
+        op,
+        followers,
+        state,
+        Some(header.expires.to_be_bytes().to_vec()),
+        now,
+    )?;
+    if ttl_only && result.changed {
+        if let Some(v) = result.value.replace(MARKER.to_vec()) {
+            header.expires = Record::decode(v)?.expires;
+            return Ok((result, Some(header)));
+        }
+        result.value = None;
+    }
+    Ok((result, None))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
