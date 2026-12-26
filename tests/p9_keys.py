@@ -54,5 +54,23 @@ def overwrite(c, port):
         assert c("BR.DEL", name) == 1
 
 
+def bulk(c, port):
+    for name, kind in zip(KEYS, SEED):
+        put(c, name, kind)
+    for cmd in ("BR.EXISTS", "BR.DEL"):
+        assert c("COMMAND", "GETKEYS", cmd, A, B, A) == [A, B, A]
+        assert c(cmd, A, *KEYS, "other").startswith("-CROSSSLOT")
+        assert c(cmd, *([A]*17)).startswith("-ERR")
+    assert c("BR.EXISTS", *KEYS, *KEYS, A) == 10
+    assert c("BR.PEXPIRE", KEYS[1], 5) == 1
+    wait(lambda: c("BR.EXISTS", *KEYS, *KEYS) == 8)
+    assert c("BR.DEL", A, *KEYS, *KEYS) == 4
+    assert c("BR.DEL", *KEYS) == c("BR.EXISTS", *KEYS) == 0
+    assert all(read(c, k) == ("none", None) for k in KEYS)
+    assert c("BR.SET", b"", b"") == "OK"
+    assert c("BR.EXISTS", b"", b"") == 2
+    assert c("BR.DEL", b"", b"") == 1
+
+
 if __name__ == "__main__":
-    run(overwrite)
+    run(overwrite, bulk)

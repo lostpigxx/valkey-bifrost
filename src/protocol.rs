@@ -89,7 +89,14 @@ pub enum Reply {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum KeyOp {
+    Delete(Vec<Vec<u8>>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Keys(KeyOp, Option<RequestId>),
+    ExistsMany(Vec<Vec<u8>>),
     Hash(HashOp),
     Members(SetOp),
     Sorted(ZOp),
@@ -291,7 +298,7 @@ pub(crate) fn key_slot(key: &[u8]) -> u16 {
     crc & 0x3fff
 }
 
-fn multi(slot: u16, args: &[&[u8]], write: bool) -> Result<Operation> {
+fn validate_keys(slot: u16, args: &[&[u8]], write: bool) -> Result<()> {
     let step = if write { 2 } else { 1 };
     if args.len() > 16 * step || !args.len().is_multiple_of(step) {
         return Err(Error::Arguments);
@@ -311,6 +318,11 @@ fn multi(slot: u16, args: &[&[u8]], write: bool) -> Result<Operation> {
             }
         }
     }
+    Ok(())
+}
+
+fn multi(slot: u16, args: &[&[u8]], write: bool) -> Result<Operation> {
+    validate_keys(slot, args, write)?;
     if write {
         let mut pairs = std::collections::BTreeMap::new();
         for pair in args.as_chunks::<2>().0 {
@@ -376,6 +388,16 @@ impl Request {
             [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,
             [] if cmd.eq_ignore_ascii_case(b"BR.TYPE") => Operation::Type,
             [] if cmd.eq_ignore_ascii_case(b"BR.EXISTS") => Operation::Exists,
+            [] if cmd.eq_ignore_ascii_case(b"BR.DEL") => Operation::Del,
+            _ if cmd.eq_ignore_ascii_case(b"BR.EXISTS") || cmd.eq_ignore_ascii_case(b"BR.DEL") => {
+                validate_keys(slot, &args[1..], false)?;
+                let keys = args[1..].iter().map(|k| k.to_vec()).collect();
+                if cmd.eq_ignore_ascii_case(b"BR.EXISTS") {
+                    Operation::ExistsMany(keys)
+                } else {
+                    Operation::Keys(KeyOp::Delete(keys), None)
+                }
+            }
             [] if cmd.eq_ignore_ascii_case(b"BR.TTL") => Operation::Ttl { millis: false },
             [] if cmd.eq_ignore_ascii_case(b"BR.PTTL") => Operation::Ttl { millis: true },
             [] if cmd.eq_ignore_ascii_case(b"BR.PERSIST") => Operation::Persist,
@@ -398,7 +420,6 @@ impl Request {
             [unit, n] if cmd.eq_ignore_ascii_case(b"BR.GETEX") => {
                 Operation::GetEx(expiry(unit, n, true)?)
             }
-            [] if cmd.eq_ignore_ascii_case(b"BR.DEL") => Operation::Del,
             [id, status]
                 if cmd.eq_ignore_ascii_case(b"BR.RESULT")
                     && status.eq_ignore_ascii_case(b"WITHSTATUS") =>
@@ -453,6 +474,7 @@ impl Request {
             Operation::Get
                 | Operation::Type
                 | Operation::MGet(_)
+                | Operation::ExistsMany(_)
                 | Operation::Exists
                 | Operation::Ttl { .. }
                 | Operation::Result(_)
@@ -469,7 +491,7 @@ mod tests {
         for args in [
             &[b"BR.SCAN".as_slice(), b"k"][..],
             &[b"GET", b"k"],
-            &[b"BR.DEL", b"k", b"other"],
+            &[b"BR.DEL"],
             &[b"BR.SET", b"k", b"v", b"EX"],
             &[b"BR.GET"],
         ] {

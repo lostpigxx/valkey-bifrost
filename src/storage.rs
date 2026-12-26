@@ -256,7 +256,10 @@ impl Store {
             Operation::List(op, _) => return self.list(&req, op).await,
             Operation::Sorted(op) => return self.sorted(&req, op).await,
             Operation::Members(op) => return self.members(&req, op).await,
-            Operation::MGet(_) | Operation::MSet(_) => return self.whole(&req).await,
+            Operation::MGet(_)
+            | Operation::MSet(_)
+            | Operation::ExistsMany(_)
+            | Operation::Keys(..) => return self.whole(&req).await,
             _ => {}
         }
         let id = stripe(&req.key);

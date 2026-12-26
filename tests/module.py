@@ -101,7 +101,7 @@ def commands(port):
         assert c("BR.SET", "n", 2**63-1) == "OK"
         assert c("BR.INCRBY", "n", 1).startswith("-ERR")
         assert c("BR.GET", "n") == b"9223372036854775807"
-        assert c("BR.DEL", "n", "extra").startswith("-ERR")
+        assert c("BR.DEL", "n", "extra").startswith("-CROSSSLOT")
         assert c("BR.SET", "n", "x", "EX", 0).startswith("-ERR")
         assert c("BR.SET", "n", 4, "EX", 1) == "OK"
         assert c("BR.INCRBY", "n", -1) == 3

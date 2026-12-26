@@ -196,7 +196,7 @@ async fn locked_plan(
             }
             Operation::Sorted(op) => p.sorted(req, op)?,
             Operation::List(op, _) => p.list(req, op)?,
-            Operation::MSet(_) => p.whole(req)?,
+            Operation::MSet(_) | Operation::Keys(..) => p.whole(req)?,
             _ => return Err(Error::Arguments),
         };
         let keys: Vec<_> = plan
@@ -273,7 +273,7 @@ impl Store {
                     )
                     .await?;
                 }
-            } else if !matches!(req.op, Operation::MSet(_)) {
+            } else if !matches!(req.op, Operation::MSet(_) | Operation::Keys(..)) {
                 lock_sources(client, &mut tx, &mut view, req, self.owner, names).await?;
             }
             let (reply, changes) = locked_plan(client, &mut tx, &view, self.owner, req).await?;

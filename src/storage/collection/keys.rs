@@ -1,5 +1,6 @@
 //! Whole-key operations share authority, TTL and generation rules across types.
 use super::*;
+use crate::protocol::KeyOp;
 
 enum Live {
     String(Record),
@@ -32,8 +33,33 @@ impl Plan<'_> {
         Ok(())
     }
 
+    fn erase(&mut self, name: &[u8]) -> Result<()> {
+        self.advance(name)?;
+        self.changes.insert(data_key(self.slot, name), None);
+        let k = header_key(self.slot, name);
+        if self.view.contains_key(&k) {
+            self.changes.insert(k, None);
+        }
+        Ok(())
+    }
+
     pub(super) fn whole(mut self, req: &Request) -> Result<(Reply, Updates)> {
         let reply = match &req.op {
+            Operation::ExistsMany(names) => {
+                let mut count = 0;
+                for name in names {
+                    count += i64::from(self.live_key(name)?.is_some());
+                }
+                Reply::Number(count)
+            }
+            Operation::Keys(KeyOp::Delete(names), _) => {
+                let mut count = 0;
+                for name in names.iter().collect::<BTreeSet<_>>() {
+                    count += i64::from(self.live_key(name)?.is_some());
+                    self.erase(name)?;
+                }
+                Reply::Number(count)
+            }
             Operation::MGet(names) => {
                 let mut items = Vec::with_capacity(names.len());
                 for name in names {
@@ -70,7 +96,9 @@ impl Plan<'_> {
 impl Store {
     pub(in crate::storage) async fn whole(&self, req: &Request) -> Result<Reply> {
         let names: BTreeSet<_> = match &req.op {
-            Operation::MGet(keys) => keys.iter().map(Vec::as_slice).collect(),
+            Operation::MGet(keys)
+            | Operation::ExistsMany(keys)
+            | Operation::Keys(KeyOp::Delete(keys), _) => keys.iter().map(Vec::as_slice).collect(),
             Operation::MSet(pairs) => pairs.keys().map(Vec::as_slice).collect(),
             _ => return Err(Error::Arguments),
         };
