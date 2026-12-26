@@ -1,0 +1,305 @@
+//! Set records use the shared generation prefix. The member is the suffix,
+//! and its physical value must be empty, including for the empty member.
+use super::object::{self, header_key, Header, Kind, Updates, MAX_FIELDS};
+use super::*;
+use crate::protocol::SetOp;
+use std::collections::BTreeSet;
+
+fn member_key(slot: u16, name: &[u8], generation: u64, member: &[u8]) -> Vec<u8> {
+    let mut key = object::prefix(slot, name, generation);
+    key.extend_from_slice(member);
+    key
+}
+
+fn present(view: &Map, key: &[u8]) -> Result<bool> {
+    match view.get(key).map(Vec::as_slice) {
+        Some([]) => Ok(true),
+        None => Ok(false),
+        _ => Err(Error::Corrupt),
+    }
+}
+
+// Read from either one consistent snapshot, or the current values returned
+// by the pessimistic locks. Accumulate every mutation before staging any.
+struct Plan<'a> {
+    slot: u16,
+    owner: Owner,
+    view: &'a Map,
+    now: u64,
+    changes: Updates,
+}
+
+impl<'a> Plan<'a> {
+    fn new(req: &Request, owner: Owner, view: &'a Map, now: u64) -> Self {
+        Self {
+            slot: req.slot,
+            owner,
+            view,
+            now,
+            changes: Updates::new(),
+        }
+    }
+
+    fn state(&self, name: &[u8]) -> Result<State> {
+        let root = State::root(self.view.get(&slot_key(self.slot)).cloned())?;
+        root.check(self.owner)?;
+        let state = match self.view.get(&stripe_key(self.slot, stripe(name))) {
+            Some(raw) => State::decode(Some(raw.clone()))?,
+            None => root,
+        };
+        state.check(self.owner)?;
+        Ok(state)
+    }
+
+    fn header(&self, name: &[u8]) -> Result<Option<Header>> {
+        object::header(
+            self.view.get(&data_key(self.slot, name)),
+            self.view.get(&header_key(self.slot, name)),
+            self.state(name)?,
+        )
+    }
+
+    fn live(&self, name: &[u8]) -> Result<Option<Header>> {
+        match self.header(name)? {
+            Some(h) if !h.live(self.now) => Ok(None),
+            Some(h) if h.kind == Kind::Set => Ok(Some(h)),
+            Some(_) => Err(Error::WrongType),
+            None => {
+                if let Some(raw) = self.view.get(&data_key(self.slot, name)) {
+                    if Record::decode(raw.clone())?.live(self.now) {
+                        return Err(Error::WrongType);
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    // Two distinct keys can share a stripe. Never overwrite a previous
+    // advance in this plan with the revision from the original view.
+    fn advance(&mut self, name: &[u8]) -> Result<u64> {
+        let meta = stripe_key(self.slot, stripe(name));
+        let mut state = match self.changes.get(&meta) {
+            Some(bytes) => State::decode(bytes.clone())?,
+            None => self.state(name)?,
+        };
+        state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
+        self.changes.insert(meta, Some(state.encode()));
+        let root = slot_key(self.slot);
+        self.changes.insert(
+            root.clone(),
+            Some(State::root(self.view.get(&root).cloned())?.encode_root()),
+        );
+        Ok(state.revision)
+    }
+
+    fn publish(&mut self, name: &[u8], h: Header) -> Result<()> {
+        if h.count as usize > MAX_FIELDS {
+            return Err(Error::TooLarge);
+        }
+        if h.count == 0 && h.bytes != 0 {
+            return Err(Error::Corrupt);
+        }
+        self.changes.insert(
+            data_key(self.slot, name),
+            (h.count > 0).then(|| object::SET.to_vec()),
+        );
+        self.changes.insert(
+            header_key(self.slot, name),
+            (h.count > 0).then(|| h.encode()),
+        );
+        Ok(())
+    }
+
+    fn edit(&mut self, name: &[u8], members: &[Vec<u8>], add: bool) -> Result<i64> {
+        let old = self.live(name)?;
+        if !add && old.is_none() {
+            return Ok(0);
+        }
+        let mut changed = Vec::new();
+        for m in members {
+            let exists = match old {
+                Some(h) => present(self.view, &member_key(self.slot, name, h.generation, m))?,
+                None => false,
+            };
+            if exists != add {
+                changed.push(m);
+            }
+        }
+        if changed.is_empty() {
+            return Ok(0);
+        }
+        let next = self.advance(name)?;
+        let mut h = old.unwrap_or(Header {
+            kind: Kind::Set,
+            generation: next,
+            expires: 0,
+            count: 0,
+            bytes: 0,
+        });
+        for m in &changed {
+            let k = member_key(self.slot, name, h.generation, m);
+            if add {
+                if self.view.contains_key(&k) {
+                    return Err(Error::Corrupt);
+                }
+                h.count += 1;
+                h.bytes += m.len() as u32;
+            } else {
+                h.count = h.count.checked_sub(1).ok_or(Error::Corrupt)?;
+                h.bytes = h.bytes.checked_sub(m.len() as u32).ok_or(Error::Corrupt)?;
+            }
+            self.changes.insert(k, add.then(Vec::new));
+        }
+        self.publish(name, h)?;
+        Ok(changed.len() as i64)
+    }
+
+    fn evaluate(mut self, req: &Request, op: &SetOp) -> Result<(Reply, Updates)> {
+        let name = &req.key;
+        let reply = match op {
+            SetOp::Card => Reply::Number(self.live(name)?.map_or(0, |h| h.count as i64)),
+            SetOp::Contains(m) => Reply::Number(match self.live(name)? {
+                None => 0,
+                Some(h) => {
+                    present(self.view, &member_key(self.slot, name, h.generation, m))? as i64
+                }
+            }),
+            SetOp::Add(list) => Reply::Number(self.edit(name, list, true)?),
+            SetOp::Remove(list) => Reply::Number(self.edit(name, list, false)?),
+        };
+        Ok((reply, self.changes))
+    }
+}
+
+fn apply_memory(db: &mut Map, slot: u16, changes: Updates) -> Result<()> {
+    // A retired generation is never needed again under the memory mutex.
+    let mut retired = Vec::new();
+    for (k, v) in &changes {
+        if k.first() != Some(&4) {
+            continue;
+        }
+        if let Some(old) = db.get(k) {
+            let previous = Header::parse(Some(old))?;
+            let current = v
+                .as_deref()
+                .map(|raw| Header::parse(Some(raw)))
+                .transpose()?;
+            if current.is_none_or(|h| h.generation != previous.generation) {
+                retired.push(&k[3..]);
+            }
+        }
+    }
+    for name in retired {
+        object::discard_fields(db, slot, name);
+    }
+    for (k, v) in changes {
+        if let Some(raw) = v {
+            db.insert(k, raw);
+        } else {
+            db.remove(&k);
+        }
+    }
+    Ok(())
+}
+
+impl Store {
+    pub(super) async fn members(&self, req: &Request, op: &SetOp) -> Result<Reply> {
+        let slot = req.slot;
+        if let Backend::Memory(db) = &self.backend {
+            let mut db = db.lock().await;
+            let (reply, changes) = Plan::new(req, self.owner, &db, now_ms()?).evaluate(req, op)?;
+            apply_memory(&mut db, slot, changes)?;
+            return Ok(reply);
+        }
+        let client = self.client().await?;
+        let names = BTreeSet::from([req.key.as_slice()]);
+        let ids: BTreeSet<_> = names.iter().map(|name| stripe(name)).collect();
+        let meta: Vec<_> = ids.iter().map(|&id| stripe_key(slot, id)).collect();
+        let data: Vec<_> = names.iter().map(|name| data_key(slot, name)).collect();
+        let heads: Vec<_> = names.iter().map(|name| header_key(slot, name)).collect();
+        if op.is_read() {
+            let ts = client.current_timestamp().await.map_err(unavailable)?;
+            let now = ts.physical as u64;
+            let mut snapshot = client
+                .snapshot(ts, TransactionOptions::new_optimistic().read_only())
+                .with_read_locks(self.reads.locks.clone());
+            let keys = meta
+                .into_iter()
+                .chain(data)
+                .chain(heads)
+                .chain([slot_key(slot)]);
+            let mut view = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
+            let plan = Plan::new(req, self.owner, &view, now);
+            if let Some(h) = plan.live(&req.key)? {
+                let keys: BTreeSet<_> = op
+                    .members()
+                    .iter()
+                    .map(|m| member_key(slot, &req.key, h.generation, m))
+                    .collect();
+                if !keys.is_empty() {
+                    view.extend(by_key(snapshot.batch_get(keys).await.map_err(unavailable)?));
+                }
+            }
+            return Ok(Plan::new(req, self.owner, &view, now).evaluate(req, op)?.0);
+        }
+        let lanes = ids.iter().map(|&id| lane_index(slot, id)).collect();
+        let _tickets = Lane::enter_all(&self.lanes, &lanes, req).await?;
+        let (mut tx, mut view) =
+            lock_set(&self.metrics, client, slot, Targets::Many(meta, data)).await?;
+        let staged = async {
+            view.extend(by_key(
+                tx.batch_get_for_update(heads).await.map_err(unavailable)?,
+            ));
+            let mut keys = BTreeSet::new();
+            let plan = Plan::new(req, self.owner, &view, 0);
+            for name in names {
+                let h = plan.header(name)?;
+                for m in op.members() {
+                    if let Some(h) = h {
+                        keys.insert(member_key(slot, name, h.generation, m));
+                    }
+                    if h.is_none_or(|h| h.expires != 0) {
+                        let next = plan
+                            .state(name)?
+                            .revision
+                            .checked_add(1)
+                            .ok_or(Error::Overflow)?;
+                        keys.insert(member_key(slot, name, next, m));
+                    }
+                }
+            }
+            if !keys.is_empty() {
+                view.extend(by_key(
+                    tx.batch_get_for_update(keys).await.map_err(unavailable)?,
+                ));
+            }
+            let now = client
+                .current_timestamp()
+                .await
+                .map_err(unavailable)?
+                .physical as u64;
+            let (reply, changes) = Plan::new(req, self.owner, &view, now).evaluate(req, op)?;
+            if changes.is_empty() {
+                return Ok((reply, false));
+            }
+            self.metrics.stage(
+                &mut tx,
+                changes
+                    .into_iter()
+                    .map(|(k, v)| match v {
+                        Some(raw) => Mutation::Put(k.into(), raw),
+                        None => Mutation::Delete(k.into()),
+                    })
+                    .collect(),
+            )?;
+            Ok((reply, true))
+        }
+        .await;
+        if let Ok((reply, false)) = staged {
+            self.metrics.rollback(&mut tx).await?;
+            return Ok(reply);
+        }
+        finish(&self.metrics, tx, staged.map(|(reply, _)| reply)).await
+    }
+}

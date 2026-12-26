@@ -15,6 +15,7 @@ mod metrics;
 mod multi;
 mod object;
 mod receipt;
+mod set;
 mod string;
 mod sweep;
 pub use cross::MAX_BATCH;
@@ -253,6 +254,7 @@ impl Store {
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         match &req.op {
+            Operation::Members(op) => return self.members(&req, op).await,
             Operation::MGet(keys) => return self.mget(req.slot, keys).await,
             Operation::MSet(pairs) => return self.mset(&req, pairs).await,
             _ => {}
@@ -274,7 +276,8 @@ impl Store {
                     (&self.cache, op, raw.as_deref())
                 {
                     let bytes = db.get(&object::header_key(req.slot, &req.key));
-                    let h = object::Header::decode(bytes.map(Vec::as_slice), state)?;
+                    let h =
+                        object::Header::checked(bytes.map(Vec::as_slice), state, raw.as_deref())?;
                     if !h.live(now) {
                         return Ok(Reply::Value(None));
                     }

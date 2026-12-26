@@ -7,3 +7,9 @@
 [object.rs](src/storage/object.rs) 统一处理类型与头部的关联校验、对象代次、字段键、类型查询和整键期限。保留旧版 String 和 Hash 的编码。缺少头部、标记不符或代次超过分区版本时拒绝读取。
 
 本机 `cargo test --locked` 28 项通过，`python3 tests/p5_hash.py` 双后端和 `python3 tests/p5_restore.py` 跨临时集群通过，包括旧槽根、二进制数据、16 行旧代回收和 12 份损坏输入。
+
+## P6.1 Set 成员读写、计数与容量校验
+
+新增 BR.SADD、BR.SREM、BR.SCARD 和 BR.SISMEMBER。标记为 `42 46 53 01`，04 头部在原 24 字节布局前加 S，05 键尾保存成员，物理值为空。标记与头部必须一致。每个成员最多 1024 字节，可为空。每集合最多 1024 个成员，每次增删最多 16 个参数。写入先锁分区、键、根、头部、旧代及可能新建的成员键，再取 PD 时间。空操作不推进版本，删除最后一个成员删除整键。
+
+本机 Clippy、`python3 tests/p6_set.py` 和 `python3 tests/p5_hash.py` 通过。内存和切分 TiKV 均覆盖二进制、重复成员、12 路竞争、1024 个成员上限及超限后无部分变更。

@@ -1,5 +1,7 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
 mod hash;
+mod set;
+pub use set::SetOp;
 mod scan;
 pub use hash::{HashOp, MAX_FIELD};
 pub use scan::Scan;
@@ -68,6 +70,7 @@ pub enum Reply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Hash(HashOp),
+    Members(SetOp),
     Type,
     Get,
     MGet(Vec<Vec<u8>>),
@@ -357,6 +360,12 @@ impl Request {
                 }
                 Operation::Set(value.to_vec(), SetOptions::parse(options)?)
             }
+            _ if cmd
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"BR.S")) =>
+            {
+                Operation::Members(SetOp::parse(cmd, tail)?)
+            }
             _ => return Err(Error::Arguments),
         };
         Ok(Self {
@@ -367,6 +376,9 @@ impl Request {
     }
 
     pub fn is_read(&self) -> bool {
+        if let Operation::Members(op) = &self.op {
+            return op.is_read();
+        }
         if let Operation::Hash(op) = &self.op {
             return op.is_read();
         }

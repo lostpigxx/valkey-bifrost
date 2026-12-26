@@ -12,7 +12,11 @@ fn live(data: Option<&Vec<u8>>, h: Option<Header>, now: u64) -> Result<Option<He
             }
         }
     }
-    Ok(h.filter(|h| h.live(now)))
+    let h = h.filter(|h| h.live(now));
+    if h.is_some_and(|h| h.kind != Kind::Hash) {
+        return Err(Error::WrongType);
+    }
+    Ok(h)
 }
 
 fn enumerate(req: &Request, h: Option<Header>, values: &Map) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
@@ -267,7 +271,7 @@ pub(super) fn memory(
         return read(req, op, h, db, state);
     }
     let (reply, changes) = change(req, op, state, h, db)?;
-    if h.is_none() && !changes.is_empty() && data.map(Vec::as_slice) == Some(HASH) {
+    if h.is_none() && !changes.is_empty() && is_collection(data.map(Vec::as_slice)) {
         discard_fields(db, req.slot, &req.key);
     }
     for (k, value) in changes {

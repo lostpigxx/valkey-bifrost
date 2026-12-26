@@ -6,6 +6,7 @@ use crate::protocol::key_slot;
 use std::collections::BTreeMap;
 
 const LEGACY: &[u8; 8] = b"BFRST001";
+const SETS: &[u8; 8] = b"BFRST003";
 const TYPED: &[u8; 8] = b"BFRST002";
 const MAX_RECORDS: usize = 65_536;
 pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
@@ -28,6 +29,13 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 
 impl Archive {
     fn magic(&self) -> &'static [u8; 8] {
+        if self
+            .rows
+            .iter()
+            .any(|(k, v)| k.first() == Some(&2) && v == object::SET)
+        {
+            return SETS;
+        }
         if self.rows.iter().any(|(k, v)| match k.first() {
             Some(2) => object::is_collection(Some(v)),
             Some(3) => v.len() != 16,
@@ -109,12 +117,15 @@ impl Archive {
             .ok_or(Error::Corrupt)?;
         let state = State::decode(Some(meta.clone()))?;
         let header = self.rows.get(&object::header_key(slot, name));
-        if let Some(raw) = header {
+        if let Some(bytes) = header {
             let h = object::Header::checked(
-                Some(raw),
+                Some(bytes),
                 state,
                 self.rows.get(&data_key(slot, name)).map(Vec::as_slice),
             )?;
+            if generation == h.generation && h.kind == object::Kind::Set && !raw.is_empty() {
+                return Err(Error::Corrupt);
+            }
             if generation > h.generation {
                 return Err(Error::Corrupt);
             }

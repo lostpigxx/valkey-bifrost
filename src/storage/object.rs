@@ -2,26 +2,30 @@
 //! starts with an eight-byte deadline, even when the payload is empty.
 use super::*;
 
+pub(super) const SET: &[u8] = b"BFS\x01";
 pub(super) const HASH: &[u8] = b"BFH\x01";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Hash,
+    Set,
 }
 impl Kind {
     pub fn marker(self) -> &'static [u8] {
         match self {
             Self::Hash => HASH,
+            Self::Set => SET,
         }
     }
     fn name(self) -> &'static str {
         match self {
             Self::Hash => "hash",
+            Self::Set => "set",
         }
     }
 }
 
 pub(super) fn is_collection(data: Option<&[u8]>) -> bool {
-    matches!(data, Some(HASH))
+    matches!(data, Some(HASH | SET))
 }
 
 pub(super) const MAX_FIELDS: usize = 1024;
@@ -56,12 +60,13 @@ impl Header {
         Ok(h)
     }
     pub fn parse(raw: Option<&[u8]>) -> Result<Self> {
-        let v: &[u8; 24] = raw
-            .ok_or(Error::Corrupt)?
-            .try_into()
-            .map_err(|_| Error::Corrupt)?;
+        let (kind, bytes) = match raw.ok_or(Error::Corrupt)? {
+            [b'S', bytes @ ..] if bytes.len() == 24 => (Kind::Set, bytes),
+            bytes => (Kind::Hash, bytes),
+        };
+        let v: &[u8; 24] = bytes.try_into().map_err(|_| Error::Corrupt)?;
         let h = Self {
-            kind: Kind::Hash,
+            kind,
             generation: u64::from_be_bytes(v[..8].try_into().unwrap()),
             expires: u64::from_be_bytes(v[8..16].try_into().unwrap()),
             count: u32::from_be_bytes(v[16..20].try_into().unwrap()),
@@ -69,6 +74,8 @@ impl Header {
         };
         if h.generation == 0
             || !(1..=MAX_FIELDS).contains(&(h.count as usize))
+            || (h.kind == Kind::Set
+                && h.bytes as usize > h.count as usize * crate::protocol::MAX_FIELD)
             || h.bytes as usize > MAX_BYTES
         {
             return Err(Error::Corrupt);
@@ -88,6 +95,11 @@ pub(super) type Updates = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 impl Header {
     pub fn encode(self) -> Vec<u8> {
         [
+            if self.kind == Kind::Set {
+                &b"S"[..]
+            } else {
+                &[]
+            },
             &self.generation.to_be_bytes()[..],
             &self.expires.to_be_bytes(),
             &self.count.to_be_bytes(),
