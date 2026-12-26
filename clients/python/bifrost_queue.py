@@ -167,11 +167,12 @@ class Queue:
 
     def renew(self, lease: Lease, ms: int) -> Lease:
         _duration(ms)
-        self._owned(lease)
-        key = self._keys(lease.job)[1]
-        if not self.client.write("BR.CASTTL", key, lease.version, "PX", ms, label=b"renew").applied:
+        state = self._owned(lease)
+        # A receipt for the previous grant must never follow a renewal.
+        owner = secrets.token_bytes(16)
+        if not self._transition(lease.job, state, {1: ("PX", ms, owner)}, b"renew:"+owner).applied:
             raise LostLease(lease.job)
-        return self._handle(lease.job, lease.owner)
+        return self._handle(lease.job, owner)
 
     def ack(self, lease: Lease, result: bytes = b""):
         if not isinstance(result, bytes):
