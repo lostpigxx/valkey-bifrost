@@ -172,7 +172,14 @@ impl Pool {
         let _waiting = Waiting(self, id);
         let hard = self.hard.acquire().await.unwrap();
         let acquire = self.slots.acquire_many(units);
-        let weight = if self.adaptive && !self.budget.is_zero() {
+        // A backlog of more than two full groups benefits from coalescing.
+        // The 8-way plan already has the smallest weight. Avoid setting
+        // timers for either case, especially during sustained write pressure.
+        let can_relax = self.adaptive
+            && !self.budget.is_zero()
+            && units > UNITS / MAX_PARALLEL as u32
+            && self.active.load(Relaxed) <= 2 * self.limit;
+        let weight = if can_relax {
             match tokio::time::timeout_at((start + self.budget).into(), acquire).await {
                 Ok(permit) => Some(permit.unwrap()),
                 Err(_) => {
@@ -500,7 +507,7 @@ mod tests {
             }
             let held = pool.slots.acquire_many(UNITS).await.unwrap();
             assert!(
-                tokio::time::timeout(Duration::from_millis(5), pool.admit(3, Instant::now()))
+                tokio::time::timeout(Duration::from_millis(5), pool.admit(6, Instant::now()))
                     .await
                     .is_err()
             );
@@ -509,6 +516,31 @@ mod tests {
             drop(held);
             assert!(pool.try_admit(3).is_some());
         }
+    }
+
+    #[tokio::test]
+    async fn saturated_pool_keeps_weights_and_reports_wait_until_cancelled() {
+        let pool = Pool::new(MAX_BATCH);
+        let held = pool.slots.acquire_many(UNITS).await.unwrap();
+        let heads: Vec<_> = (0..=2 * MAX_BATCH).map(|_| pool.enter()).collect();
+        let expired = Instant::now() - Duration::from_millis(10);
+        let mut pending = Box::pin(pool.admit(6, expired));
+        assert!(tokio::time::timeout(Duration::from_millis(5), &mut pending)
+            .await
+            .is_err());
+        let (waiting, age, relaxed) = pool.queue_stats();
+        assert_eq!((waiting, relaxed), (1, 0));
+        assert!(age >= 10000);
+        drop(pending);
+        drop(heads);
+        assert_eq!(pool.queue_stats(), (0, 0, 0));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), pool.admit(3, expired))
+                .await
+                .is_err()
+        );
+        drop(held);
+        assert_eq!(pool.hard.available_permits(), MAX_PARALLEL);
     }
 
     #[test]
