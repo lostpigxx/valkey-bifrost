@@ -1,6 +1,6 @@
 # Valkey Bifrost
 
-一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。只提供四条单键命令。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
+一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持单键 String 操作与递增结果查询。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
 **[项目架构与设计思想](architecture.md)** · [四命令设计与验收](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 
@@ -60,7 +60,7 @@ valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
 | `write_adaptive` | 1 | 根据积压和排队耗时调整并发及每批上限。设为 0 固定 8 路并发。两种模式每批编码键和输入值合计最多 64 KiB |
 | `cache_entries` | 0 | 0 关闭缓存，最多 4096 项。按条目限制，单个值最大 1 MiB |
 
-`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。`bifrost_read_snapshots` 统计 TiKV 读取申请快照的次数。`bifrost_cross_batches` 和 `bifrost_cross_keys` 分别统计确认提交的跨键批次及其中的成功命令，`bifrost_cross_splits` 统计退回单键处理的批次数，`bifrost_cross_isolated` 统计在跨键批内被单独拒绝的命令数。缓存命中仍要访问 TiKV 校验分区版本。过期记录在读取时过滤，直到删除或覆盖才回收。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY`。
+`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。`bifrost_read_snapshots` 统计 TiKV 读取申请快照的次数。`bifrost_cross_batches` 和 `bifrost_cross_keys` 分别统计确认提交的跨键批次及其中的成功命令，`bifrost_cross_splits` 统计退回单键处理的批次数，`bifrost_cross_isolated` 统计在跨键批内被单独拒绝的命令数。缓存命中仍要访问 TiKV 校验分区版本。过期记录在读取时过滤，直到删除或覆盖才回收。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY`。计数场景可用 [BR.INCRBY … ID 与 BR.RESULT](phase3.md#p31-递增请求-id-与结果查询)。
 
 ## 手动交接一个槽
 

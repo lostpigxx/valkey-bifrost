@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 mod cross;
 mod metrics;
+mod receipt;
 pub use cross::MAX_BATCH;
 use metrics::Metrics;
 use std::sync::atomic::Ordering::Relaxed;
@@ -27,6 +28,8 @@ enum Backend {
 }
 
 pub struct Store {
+    #[cfg(test)]
+    lose_ack: std::sync::atomic::AtomicBool,
     backend: Backend,
     cache: Option<Cache>,
     reads: Reads,
@@ -61,7 +64,7 @@ fn change(op: Operation, old: Option<&Record>, now: u64) -> Result<(Reply, Optio
             Ok((Reply::Ok, Some(Record { expires, value })))
         }
         Operation::Del => Ok((Reply::Number(i64::from(live.is_some())), None)),
-        Operation::IncrBy(delta) => {
+        Operation::IncrBy(delta) | Operation::IncrOnce(delta, _) => {
             let (value, expires) = match live {
                 Some(r) => (integer(&r.value)?, r.expires),
                 None => (0, 0),
@@ -75,7 +78,7 @@ fn change(op: Operation, old: Option<&Record>, now: u64) -> Result<(Reply, Optio
                 }),
             ))
         }
-        Operation::Get => Err(Error::Arguments),
+        Operation::Get | Operation::Result(_) => Err(Error::Arguments),
     }
 }
 
@@ -173,6 +176,8 @@ impl Store {
 
     fn new(backend: Backend, owner: Owner) -> Self {
         Self {
+            #[cfg(test)]
+            lose_ack: false.into(),
             backend,
             cache: None,
             reads: Reads::new(),
@@ -271,7 +276,10 @@ impl Store {
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         let id = stripe(&req.key);
         let meta = stripe_key(req.slot, id);
-        let key = data_key(req.slot, &req.key);
+        let key = match &req.op {
+            Operation::Result(id) => receipt::key(req.slot, &req.key, id),
+            _ => data_key(req.slot, &req.key),
+        };
         if let Backend::Memory(store) = &self.backend {
             let mut db = store.lock().await;
             let mut state = State::decode(db.get(&meta).cloned())?;
@@ -280,12 +288,25 @@ impl Store {
             let raw = db.get(&key).cloned();
             if req.is_read() {
                 drop(db);
+                if matches!(req.op, Operation::Result(_)) {
+                    return Ok(receipt::lookup(&req.op, raw.as_deref(), now)?
+                        .unwrap_or(Reply::Value(None)));
+                }
                 if let Some(cache) = &self.cache {
                     return cache.read(&key, state, now, async { Ok(raw) }).await;
                 }
                 return visible(raw, now);
             }
+            let receipt = receipt::write_key(&req);
+            if let Some((k, _)) = &receipt {
+                if let Some(reply) = receipt::lookup(&req.op, db.get(k).map(Vec::as_slice), now)? {
+                    return Ok(reply);
+                }
+            }
             let mut changes = apply(req.op, std::iter::empty(), &mut state, raw, now)?;
+            if let Some((k, delta)) = receipt {
+                db.insert(k, receipt::encode(delta, &changes.replies[0])?);
+            }
             db.insert(meta, state.encode());
             match changes.value {
                 Some(v) => {
@@ -300,9 +321,10 @@ impl Store {
 
         let client = self.client().await?;
         if req.is_read() {
-            let batch = self
-                .reads
-                .register(&meta, self.cache.is_none().then_some(&key));
+            let batch = self.reads.register(
+                &meta,
+                (self.cache.is_none() || matches!(req.op, Operation::Result(_))).then_some(&key),
+            );
             let view = self.reads.view(&batch, client).await?;
             let now = view.ts.physical as u64;
             let snapshot = || {
@@ -323,6 +345,14 @@ impl Store {
                 )?,
             };
             state.check(self.owner)?;
+            if matches!(req.op, Operation::Result(_)) {
+                return Ok(receipt::lookup(
+                    &req.op,
+                    view.values.get(&key).map(Vec::as_slice),
+                    now,
+                )?
+                .unwrap_or(Reply::Value(None)));
+            }
             if let Some(cache) = &self.cache {
                 return cache
                     .read(&key, state, now, async {
@@ -380,6 +410,11 @@ impl Store {
             };
             state.check(self.owner)?;
             let raw = values.remove(&key);
+            let receipt = receipt::write_key(&req);
+            let previous = match &receipt {
+                Some((k, _)) => tx.get_for_update(k.clone()).await.map_err(unavailable)?,
+                None => None,
+            };
             let now = self
                 .metrics
                 .txn_clock
@@ -387,7 +422,16 @@ impl Store {
                 .await
                 .map_err(unavailable)?
                 .physical as u64;
+            if let Some(reply) = receipt::lookup(&req.op, previous.as_deref(), now)? {
+                return Ok((vec![Ok(reply)], false));
+            }
             let result = apply(req.op, batch.deltas(), &mut state, raw, now)?;
+            if let Some((k, delta)) = receipt {
+                changes.push(Mutation::Put(
+                    k.into(),
+                    receipt::encode(delta, &result.replies[0])?,
+                ));
+            }
             let data = match result.value {
                 Some(v) => Mutation::Put(key.into(), v),
                 None => Mutation::Delete(key.into()),
@@ -395,10 +439,19 @@ impl Store {
             changes.push(Mutation::Put(meta.into(), state.encode()));
             changes.push(data);
             self.metrics.stage(&mut tx, changes)?;
-            Ok(result.replies)
+            Ok((result.replies, true))
         }
         .await;
-        finish(&self.metrics, tx, staged).await
+        if let Ok((replies, false)) = staged {
+            self.metrics.rollback(&mut tx).await?;
+            return Ok(replies);
+        }
+        let result = finish(&self.metrics, tx, staged.map(|(replies, _)| replies)).await;
+        #[cfg(test)]
+        if result.is_ok() && self.lose_ack.swap(false, Relaxed) {
+            return Err(Error::Unknown);
+        }
+        result
     }
 }
 

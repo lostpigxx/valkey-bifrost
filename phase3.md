@@ -14,3 +14,19 @@
 | faults.py、recovery.py | 逐键递增序列有洞、读倒退、崩溃后确认值丢失、未确认写被重复应用，或 TiKV 不可用时读出缓存 |
 
 本机 macOS ARM64（PD x86_64）通过格式、Clippy、22 项常规测试及两轮各 16 项 TiKV 测试。所有 Python 场景通过，含 18,240 次读与 5,760 次递增、96 条在途崩溃用例和 TiKV 重启。首次构建受本机 Cargo 镜像配置影响，改用预缓存依赖后通过。测试结束后本地日志包装器使用了 zsh 保留变量，已修正包装器，仓库入口使用 bash。已检查 CI YAML 和安装包地址，尚未在托管 runner 上运行。单机进程故障不涵盖机房隔离、磁盘损坏或多副本同时失效。
+
+## P3.1 递增请求 ID 与结果查询
+
+`BR.INCRBY key delta [ID deadline_ms:nonce]` 兼容旧格式。ID 只在同一 DB 0 二进制键内有效，跨连接、Valkey 重启和槽交接保留。截止时间使用正整数 Unix 毫秒，冒号后的随机串为 1～64 字节。两者共同组成 ID。锁齐后按 PD 时间要求 `now < deadline <= now + 86400000`，内存后端使用本机时间。客户端应预留时钟误差和处理时间。例如在 shell 中执行
+
+```sh
+id=$(python3 -c 'import time,uuid; print(str(time.time_ns()//1000000+3600000)+":"+uuid.uuid4().hex)')
+valkey-cli -p 16379 BR.INCRBY '{demo}counter' 2 ID "$id"
+valkey-cli -p 16379 BR.RESULT '{demo}counter' "$id"
+```
+
+首次成功绑定 delta 和结果。重复调用只返回第一次的整数，值已删除或变化也不重新计算。不同 delta 返回 IDCONFLICT。语法、整数和溢出错误不占用 ID。BR.RESULT 在授权快照中返回原整数或空回复。空回复仅代表此快照未见结果，仍可能在途。UNKNOWN 或断连后先查询，有效期内只能用完全相同的键、ID、delta 恢复请求。到期后写入和查询都返回 IDEXPIRED，须业务对账，换 ID 或修改截止时间会成为新请求。锁后判定通过的写入可能在截止时间之后才提交。无 ID 写入继续禁止盲目重放。
+
+记录键为 `03 | slot:u16 | key_len:u16 | key | deadline_ms:u64 | nonce`，值为大端 `delta:i64 | result:i64`。带 ID 的递增独占本地队首，按分区、数据、必要的根、结果记录加悲观锁。新结果和数据、版本同事务写入，预写检查与提交确认沿用原路径。重复命中回滚只释放锁，不推进版本。查询绕过业务缓存。内存后端在进程退出时丢失结果。
+
+验收通过。执行 `python3 tests/receipts.py`（内存与切分 TiKV）验证 16 路同 ID 竞争、参数冲突、空查询、时限、断连和 Valkey 重启。执行 `python3 tests/stack.py --split cargo test --locked receipt_recovers -- --ignored`，真实提交后测试钩子丢弃确认，得到 UNKNOWN；查询和交接后重复请求均返回 3，版本仍为 1。未模拟真实 RPC 丢包和超过一天的时钟漂移。

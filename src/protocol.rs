@@ -12,6 +12,8 @@ pub enum Error {
     Expiration,
     Corrupt,
     Fenced,
+    IdConflict,
+    IdExpired,
     Unavailable,
     Unknown,
     Timeout,
@@ -26,6 +28,8 @@ impl Error {
             Self::Overflow => "ERR increment or decrement would overflow",
             Self::Expiration => "ERR invalid expire time",
             Self::Corrupt => "ERR invalid Bifrost record",
+            Self::IdConflict => "IDCONFLICT different increment for this key and ID",
+            Self::IdExpired => "IDEXPIRED result unavailable, do not replay",
             Self::Fenced => "FENCED slot owner or epoch mismatch",
             Self::Unavailable => "ERR storage unavailable",
             Self::Unknown => "UNKNOWN write outcome uncertain, do not replay blindly",
@@ -47,6 +51,42 @@ pub enum Operation {
     Set(Vec<u8>, Option<u64>),
     Del,
     IncrBy(i64),
+    IncrOnce(i64, RequestId),
+    Result(RequestId),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestId {
+    pub(crate) deadline: u64,
+    pub(crate) nonce: Vec<u8>,
+}
+
+impl RequestId {
+    fn parse(raw: &[u8]) -> Result<Self> {
+        let colon = raw
+            .iter()
+            .position(|&c| c == b':')
+            .ok_or(Error::Arguments)?;
+        let deadline = integer(&raw[..colon]).map_err(|_| Error::Arguments)?;
+        let nonce = &raw[colon + 1..];
+        if deadline <= 0 || !(1..=64).contains(&nonce.len()) {
+            return Err(Error::Arguments);
+        }
+        Ok(Self {
+            deadline: deadline as u64,
+            nonce: nonce.to_vec(),
+        })
+    }
+
+    pub(crate) fn check(&self, now: u64) -> Result<()> {
+        if self.deadline <= now {
+            Err(Error::IdExpired)
+        } else if self.deadline - now > 86_400_000 {
+            Err(Error::Expiration)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -85,6 +125,14 @@ impl Request {
         let op = match tail {
             [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,
             [] if cmd.eq_ignore_ascii_case(b"BR.DEL") => Operation::Del,
+            [id] if cmd.eq_ignore_ascii_case(b"BR.RESULT") => {
+                Operation::Result(RequestId::parse(id)?)
+            }
+            [delta, tag, id]
+                if cmd.eq_ignore_ascii_case(b"BR.INCRBY") && tag.eq_ignore_ascii_case(b"ID") =>
+            {
+                Operation::IncrOnce(integer(delta)?, RequestId::parse(id)?)
+            }
             [delta] if cmd.eq_ignore_ascii_case(b"BR.INCRBY") => Operation::IncrBy(integer(delta)?),
             [value, options @ ..] if cmd.eq_ignore_ascii_case(b"BR.SET") => {
                 if value.len() > MAX_VALUE {
@@ -113,7 +161,7 @@ impl Request {
     }
 
     pub fn is_read(&self) -> bool {
-        matches!(self.op, Operation::Get)
+        matches!(self.op, Operation::Get | Operation::Result(_))
     }
 }
 
@@ -121,7 +169,7 @@ impl Request {
 mod tests {
     use super::*;
     #[test]
-    fn strictly_four_commands() {
+    fn reject_invalid_commands() {
         for args in [
             &[b"BR.SCAN".as_slice(), b"k"][..],
             &[b"GET", b"k"],

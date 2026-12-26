@@ -26,3 +26,4 @@ python3 tests/consistency.py
 python3 tests/regions.py
 python3 tests/faults.py
 python3 tests/recovery.py
+python3 tests/receipts.py

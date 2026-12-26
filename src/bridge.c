@@ -83,6 +83,7 @@ int bf_register(void *ctx, int fd) {
     disconnected = timed_out = 0;
     const char *write = "write blocking deny-script";
     return ValkeyModule_CreateCommand(ctx, "br.get", command, "readonly blocking deny-script", 1, 1, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.result", command, "readonly blocking deny-script", 1, 1, 1)
         || ValkeyModule_CreateCommand(ctx, "br.set", command, write, 1, 1, 1)
         || ValkeyModule_CreateCommand(ctx, "br.del", command, write, 1, 1, 1)
         || ValkeyModule_CreateCommand(ctx, "br.incrby", command, write, 1, 1, 1)
