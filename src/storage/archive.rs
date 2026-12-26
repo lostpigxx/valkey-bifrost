@@ -6,6 +6,7 @@ use crate::protocol::key_slot;
 use std::collections::BTreeMap;
 
 const LEGACY: &[u8; 8] = b"BFRST001";
+const VERSIONED: &[u8; 8] = b"BFRST008";
 const CONDITIONS: &[u8; 8] = b"BFRST007";
 const KEYS: &[u8; 8] = b"BFRST006";
 const LISTS: &[u8; 8] = b"BFRST005";
@@ -33,6 +34,13 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 
 impl Archive {
     fn magic(&self) -> &'static [u8; 8] {
+        if self
+            .rows
+            .iter()
+            .any(|(k, v)| k.first() == Some(&3) && receipt::is_versioned(v))
+        {
+            return VERSIONED;
+        }
         if self
             .rows
             .iter()

@@ -22,6 +22,7 @@ pub enum CompareForm {
     Single,
     Multi,
     Apply,
+    ApplyVersioned,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,7 +36,12 @@ impl Compare {
     // positions and widths so discovery never copies values or parses tokens.
     pub(crate) fn layout(args: &[&[u8]]) -> Result<Vec<(usize, usize)>> {
         let count = integer(args.get(1).ok_or(Error::Arguments)?).map_err(|_| Error::Arguments)?;
-        if !(1..=8).contains(&count) {
+        let limit = if args[0].eq_ignore_ascii_case(b"BR.APPLYV") {
+            12
+        } else {
+            8
+        };
+        if !(1..=limit).contains(&count) {
             return Err(Error::Arguments);
         }
         let mut index = 2;
@@ -125,7 +131,11 @@ impl Compare {
             op: Operation::Compare(
                 Self {
                     terms,
-                    form: CompareForm::Apply,
+                    form: if args[0].eq_ignore_ascii_case(b"BR.APPLYV") {
+                        CompareForm::ApplyVersioned
+                    } else {
+                        CompareForm::Apply
+                    },
                 },
                 id,
             ),

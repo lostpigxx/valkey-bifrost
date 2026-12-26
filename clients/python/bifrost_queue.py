@@ -82,12 +82,13 @@ class Queue:
                 raise InvalidState(job) from exc
         return State(payload, owner, attempt, limit, done, dead, tuple(row[1] for row in data))
 
-    def _transition(self, job, state, actions, label):
+    def _transition(self, job, state, actions, label, *, grant=False):
         # Cover the whole observation, including absent terminal records.
         keys = self._keys(job)
         indices = list(actions) + [i for i in range(len(keys)) if i not in actions]
         terms = [(keys[i], state.versions[i], *actions.get(i, ("CHECK",))) for i in indices]
-        return self.client.apply(*terms, label=label)
+        send = self.client.applyv if grant else self.client.apply
+        return send(*terms, label=label)
 
     def enqueue(self, job: bytes, payload: bytes, *, limit=3) -> bool:
         if not isinstance(payload, bytes):
@@ -135,13 +136,14 @@ class Queue:
             return None
         owner = secrets.token_bytes(16)
         actions = {1: ("PX", ms, owner), 2: ("SET", _counter(state.attempt+1, state.limit))}
-        if not self._transition(job, state, actions, b"claim:"+owner).applied:
+        answer = self._transition(job, state, actions, b"claim:"+owner, grant=True)
+        if not answer.applied:
             return None
-        return self._handle(job, owner)
+        return self._handle(job, owner, answer.versions[0])
 
-    def _handle(self, job, owner):
+    def _handle(self, job, owner, version):
         state = self.state(job)
-        if state.lease != owner or state.payload is None:
+        if state.lease != owner or state.payload is None or state.versions[1] != version:
             raise LostLease(job)
         return Lease(self.name, job, state.payload, state.attempt, owner, state.versions[1])
 
@@ -149,12 +151,14 @@ class Queue:
         """Only the matching journal entry and a still-live claim can resume."""
         result = self.client.resolve(ticket.id)
         if (result.ticket != ticket or ticket.key != self._keys(job)[1]
-                or ticket.command != b"BR.APPLY" or not ticket.label.startswith(b"claim:")
+                or ticket.command not in (b"BR.APPLY", b"BR.APPLYV") or not ticket.label.startswith(b"claim:")
                 or len(ticket.label) != 22):
             raise ValueError("ticket does not identify this claim")
         if not result.applied:
             return None
-        return self._handle(job, ticket.label[6:])
+        if not result.versions:
+            raise LostLease(job)
+        return self._handle(job, ticket.label[6:], result.versions[0])
 
     def _owned(self, lease):
         if lease.queue != self.name:
@@ -170,9 +174,10 @@ class Queue:
         state = self._owned(lease)
         # A receipt for the previous grant must never follow a renewal.
         owner = secrets.token_bytes(16)
-        if not self._transition(lease.job, state, {1: ("PX", ms, owner)}, b"renew:"+owner).applied:
+        answer = self._transition(lease.job, state, {1: ("PX", ms, owner)}, b"renew:"+owner, grant=True)
+        if not answer.applied:
             raise LostLease(lease.job)
-        return self._handle(lease.job, owner)
+        return self._handle(lease.job, owner, answer.versions[0])
 
     def ack(self, lease: Lease, result: bytes = b""):
         if not isinstance(result, bytes):

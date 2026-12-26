@@ -11,8 +11,8 @@ extern void bf_metrics(void *);
 
 static unsigned long long disconnected, timed_out;
 
-static int submit(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int first) {
-    if (argc < 2 || argc > 48) return ValkeyModule_WrongArity(ctx);
+static int submit_limit(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int first, int limit) {
+    if (argc < 2 || argc > limit) return ValkeyModule_WrongArity(ctx);
     if (ValkeyModule_GetSelectedDb(ctx) != 0)
         return ValkeyModule_ReplyWithError(ctx, "ERR only DB 0 is supported");
     int flags = ValkeyModule_GetContextFlags(ctx);
@@ -21,6 +21,10 @@ static int submit(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int
                  VALKEYMODULE_CTX_FLAGS_REPLICATED))
         return ValkeyModule_ReplyWithError(ctx, "ERR unsupported Bifrost context");
     return bf_submit(ctx, ValkeyModule_ClusterKeySlot(argv[first]), (void **)argv, argc);
+}
+
+static int submit(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int first) {
+    return submit_limit(ctx, argv, argc, first, 48);
 }
 
 static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -48,14 +52,14 @@ static int slot_scan(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) 
 // Keep ACL key discovery and variable-width APPLY parsing in one grammar.
 static int apply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     if (ValkeyModule_IsKeysPositionRequest(ctx)) {
-        if (argc > 48) return VALKEYMODULE_OK;
+        if (argc > 64) return VALKEYMODULE_OK;
         unsigned long long keys = bf_apply_positions((void **)argv, argc);
         for (int i = 2; i < argc; ++i)
             if (keys & (1ULL << i)) ValkeyModule_KeyAtPos(ctx, i);
         return VALKEYMODULE_OK;
     }
     if (argc < 5) return ValkeyModule_WrongArity(ctx);
-    return submit(ctx, argv, argc, 2);
+    return submit_limit(ctx, argv, argc, 2, 64);
 }
 
 // n (key token value)* [CHECK m (key token)*] [ID request-id]
@@ -218,6 +222,7 @@ int bf_register(void *ctx, int fd) {
         || ValkeyModule_CreateCommand(ctx, "br.renamenx", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.lmove", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.rpoplpush", command, write, 1, 2, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.applyv", apply, "write blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.apply", apply, "write blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.mcas", mcas, "write blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.sintercard", intercard,

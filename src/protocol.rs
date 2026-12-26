@@ -384,7 +384,7 @@ impl Request {
         if slot >= 16384 {
             return Err(Error::Arguments);
         }
-        if cmd.eq_ignore_ascii_case(b"BR.APPLY") {
+        if cmd.eq_ignore_ascii_case(b"BR.APPLY") || cmd.eq_ignore_ascii_case(b"BR.APPLYV") {
             return Compare::apply(slot, args);
         }
         if cmd.eq_ignore_ascii_case(b"BR.MCAS") {

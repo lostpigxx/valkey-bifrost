@@ -323,7 +323,7 @@ extern "C" fn ValkeyModule_OnUnload(_: Ptr) -> c_int {
 
 #[no_mangle]
 unsafe extern "C" fn bf_apply_positions(argv: *const Ptr, argc: c_int) -> u64 {
-    if !(5..=48).contains(&argc) {
+    if !(5..=64).contains(&argc) {
         return 0;
     }
     let args = unsafe { arguments(argv, argc) };

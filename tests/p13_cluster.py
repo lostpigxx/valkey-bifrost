@@ -9,7 +9,7 @@ from receipts import token
 from stack import HOST, wait
 
 
-def check():
+def check(command="BR.APPLY"):
     assert PD, "run with tests/stack.py"
     with ExitStack() as stack:
         nodes = cluster_ports()
@@ -28,16 +28,17 @@ def check():
         assert a("BR.SET", A, 100) == "OK"
         old = a("BR.VERSION", A)[1]
         missing = a("BR.VERSION", B)[1]
-        args = ("BR.APPLY", 2, A, old, "PX", 600000, F, B, missing, "CHECK", "ID", rid)
+        args = (command, 2, A, old, "PX", 600000, F, B, missing, "CHECK", "ID", rid)
         assert a("COMMAND", "GETKEYS", *args) == [A, B]
         assert b(*args).startswith(f"-MOVED {SLOT} ")
         for opt in [("SET", F), ("KEEP", b""), ("PX", 1, F), ("DEL",), ("PEXPIRE", 10), ("PERSIST",)]:
-            group = ("BR.APPLY", 2, A, old, *opt)
+            group = (command, 2, A, old, *opt)
             assert a("COMMAND", "GETKEYS", *group, B, missing, "CHECK", "ID", rid) == [A, B]
             assert a(*group, "other", missing, "CHECK").startswith("-CROSSSLOT")
         assert a("BR.GET", A) == b"100"
-        assert a(*args) == 1
+        answer = a(*args)
         saved = a("BR.VERSION", A)[1]
+        assert answer == (1 if command == "BR.APPLY" else [1, [saved, missing]])
         source, target = a("CLUSTER", "MYID"), b("CLUSTER", "MYID")
         assert b("CLUSTER", "SETSLOT", SLOT, "IMPORTING", source) == "OK"
         assert "owner=2 epoch=2" in ctl(1, 1, 2)
@@ -48,7 +49,7 @@ def check():
         for node in (b, a, c):
             assert node("CLUSTER", "SETSLOT", SLOT, "NODE", target) == "OK"
         wait(lambda: a("BR.VERSION", A).startswith(f"-MOVED {SLOT} "))
-        assert b("BR.CAS", B, missing, F) == 0 and b(*args) == 1
+        assert b("BR.CAS", B, missing, F) == 0 and b(*args) == answer
         assert b("BR.MGET", A, B) == [F, None]
         print("Mixed action cluster key positions, ASK, MOVED, stale token and receipt recovery passed")
 

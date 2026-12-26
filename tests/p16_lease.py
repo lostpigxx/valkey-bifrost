@@ -10,7 +10,7 @@ from stack import tikv
 
 class Interrupted(Client):
     def _finish(self, ticket, value=None, error=None, **kwargs):
-        assert ticket.label.startswith(b"claim:") and value == 1 and error is None
+        assert ticket.label.startswith(b"claim:") and value[0] == 1 and error is None
         raise Unresolved(ticket, "stopped before journal update")
 
 
@@ -24,7 +24,8 @@ def check(path, port):
     fails(LostLease, lambda: q.ack(old))
     fails(LostLease, lambda: q.recover_claim(JOB, ticket))
     assert current.owner != old.owner
-    assert q.client.resolve(ticket.id).applied
+    assert q.client.resolve(ticket.id).versions[0] == old.version
+    assert Client(path, port=1).resolve(ticket.id).versions[0] == old.version
     assert q.ack(current, b"saved").applied and q.state(JOB).result == b"saved"
     print("Historical claim cannot recover a later lease")
 

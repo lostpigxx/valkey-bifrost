@@ -4,7 +4,7 @@ use super::*;
 use crate::protocol::ListOp;
 mod compare;
 use crate::protocol::Compare;
-pub(super) use compare::{encode_compare, is_compare};
+pub(super) use compare::{encode_compare, is_compare, is_versioned};
 mod keys;
 mod list;
 use crate::protocol::{key_slot, HashOp, RequestId, Score, SetOp, ZOp, MAX_FIELD, MAX_KEY};
@@ -98,6 +98,9 @@ fn take_arg<'a>(bytes: &mut &'a [u8], bound: usize) -> Result<&'a [u8]> {
 
 fn decode(raw: &[u8]) -> Result<(Binding<'_>, Reply)> {
     let (pair, mut suffix) = raw.split_at_checked(16).ok_or(Error::Corrupt)?;
+    if is_versioned(raw) {
+        return compare::decode_versioned(raw);
+    }
     if is_compare(raw) {
         return compare::decode(pair, &suffix[2..]);
     }

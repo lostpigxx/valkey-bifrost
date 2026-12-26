@@ -28,6 +28,7 @@ class Ticket:
 class Result:
     ticket: Ticket
     applied: bool
+    versions: tuple[bytes, ...] = ()
 
 
 class Unresolved(Exception):
@@ -84,7 +85,7 @@ class Client:
 
     _reads = {b"BR.GETV", b"BR.MGETV", b"BR.VERSION", b"BR.MVERSION",
               b"BR.HGETV", b"BR.HMGETV", b"BR.SLOTSCAN"}
-    _writes = {b"BR.CAS", b"BR.CASDEL", b"BR.HCAS", b"BR.MCAS", b"BR.CASTTL", b"BR.APPLY"}
+    _writes = {b"BR.CAS", b"BR.CASDEL", b"BR.HCAS", b"BR.MCAS", b"BR.CASTTL", b"BR.APPLY", b"BR.APPLYV"}
 
     def __init__(self, journal, *, host="127.0.0.1", port=6379, timeout=10):
         if not str(journal) or str(journal) == ":memory:":
@@ -97,6 +98,8 @@ class Client:
                 id BLOB PRIMARY KEY, key BLOB NOT NULL, command BLOB NOT NULL,
                 label BLOB NOT NULL, result INTEGER CHECK(result IN (0,1)), error TEXT,
                 CHECK(result IS NULL OR error IS NULL))""")
+            db.execute("""CREATE TABLE IF NOT EXISTS grants(
+                id BLOB PRIMARY KEY, width INTEGER NOT NULL, tokens BLOB)""")
 
     def _db(self):
         db = sqlite3.connect(self.path, timeout=10)
@@ -123,26 +126,53 @@ class Client:
                 "SELECT id,key,command,label FROM writes "
                 "WHERE result IS NULL AND error IS NULL ORDER BY rowid")]
 
+    @staticmethod
+    def _versions(ticket, value, tokens, width):
+        if (type(value) is not int or value not in (0, 1)
+                or not isinstance(tokens, list) or type(width) is not int
+                or not 1 <= width <= 12 or len(tokens) != value*width):
+            raise Unresolved(ticket, "invalid grant count")
+        for token in tokens:
+            if (not isinstance(token, bytes) or not 110 <= len(token) <= 8302
+                    or len(token) % 2 or token.strip(b"0123456789abcdef")):
+                raise Unresolved(ticket, "invalid version")
+        return tuple(tokens)
+
     def _finish(self, ticket, value=None, error=None):
+        versions = ()
+        versioned = error is None and ticket.command == b"BR.APPLYV"
+        if versioned:
+            if not isinstance(value, list) or len(value) != 2:
+                raise Unresolved(ticket, "invalid versioned result")
+            value, tokens = value
         if error is None and (type(value) is not int or value not in (0, 1)):
             raise Unresolved(ticket, "unexpected write result")
         try:
             with closing(self._db()) as db, db:
                 db.execute("UPDATE writes SET result=?,error=? WHERE id=? "
                            "AND result IS NULL AND error IS NULL", (value, error, ticket.id))
+                if versioned:
+                    grant = db.execute("SELECT width,tokens FROM grants WHERE id=?", (ticket.id,)).fetchone()
+                    if grant is None:
+                        raise Unresolved(ticket, "missing grant metadata")
+                    versions = self._versions(ticket, value, tokens, grant[0])
+                    data = b" ".join(versions)
+                    if grant[1] is not None and grant[1] != data:
+                        raise Unresolved(ticket, "inconsistent grant")
+                    db.execute("UPDATE grants SET tokens=? WHERE id=?", (data, ticket.id))
                 row = db.execute("SELECT result,error FROM writes WHERE id=?", (ticket.id,)).fetchone()
                 if row != (value, error):
                     raise Unresolved(ticket, "inconsistent journal outcome")
         except sqlite3.Error as exc:
             raise Unresolved(ticket, exc) from exc
-        return Result(ticket, bool(value))
+        return Result(ticket, bool(value), versions)
 
     def write(self, command, *args, label=b"", retention_ms=3600000):
         name = _bytes(command).upper()
         if name not in self._writes:
             raise ValueError("unsupported write")
         parts = tuple(map(_bytes, args))
-        index = int(name in (b"BR.MCAS", b"BR.APPLY"))
+        index = int(name in (b"BR.MCAS", b"BR.APPLY", b"BR.APPLYV"))
         if len(parts) <= index or type(retention_ms) is not int or not 0 < retention_ms <= 86400000:
             raise ValueError("missing key or invalid retention")
         deadline = time.time_ns()//1000000 + retention_ms
@@ -153,6 +183,11 @@ class Client:
         with closing(self._db()) as db, db:
             db.execute("INSERT INTO writes(id,key,command,label) VALUES (?,?,?,?)",
                        (rid, ticket.key, name, ticket.label))
+            if name == b"BR.APPLYV":
+                width = int(parts[0])
+                if not 1 <= width <= 12:
+                    raise ValueError("expected 1..12 actions")
+                db.execute("INSERT INTO grants(id,width) VALUES (?,?)", (rid, width))
         try:
             value = self._request((name, *parts, b"ID", rid))
         except ServerError as exc:
@@ -169,10 +204,16 @@ class Client:
             raise ValueError("expected 1..8 actions")
         return self.write("BR.APPLY", len(groups), *(x for group in groups for x in group), **options)
 
+    def applyv(self, *groups, **options):
+        if not 1 <= len(groups) <= 12:
+            raise ValueError("expected 1..12 actions")
+        return self.write("BR.APPLYV", len(groups), *(x for group in groups for x in group), **options)
+
     def resolve(self, request_id):
         """Consult a terminal local result or send exactly one read-only query."""
         with closing(self._db()) as db:
-            row = db.execute("SELECT id,key,command,label,result,error FROM writes WHERE id=?",
+            row = db.execute("SELECT w.id,key,command,label,result,error,width,tokens FROM writes w "
+                             "LEFT JOIN grants g ON w.id=g.id WHERE w.id=?",
                              (_bytes(request_id),)).fetchone()
         if row is None:
             raise KeyError(request_id)
@@ -180,7 +221,12 @@ class Client:
         if row[5] is not None:
             raise ServerError(row[5])
         if row[4] is not None:
-            return Result(ticket, bool(row[4]))
+            versions = ()
+            if ticket.command == b"BR.APPLYV":
+                if not isinstance(row[7], bytes):
+                    raise Unresolved(ticket, "missing saved versions")
+                versions = self._versions(ticket, row[4], row[7].split(), row[6])
+            return Result(ticket, bool(row[4]), versions)
         try:
             result = self._request((b"BR.RESULT", ticket.key, ticket.id, b"WITHSTATUS"))
         except (OSError, ProtocolError, ServerError) as exc:

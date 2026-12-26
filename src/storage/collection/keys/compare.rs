@@ -1,6 +1,6 @@
 //! Validate every read dependency before preparing any write.
 use super::*;
-use crate::protocol::{Action, Compare};
+use crate::protocol::{Action, Compare, CompareForm};
 
 impl Plan<'_> {
     pub(in crate::storage::collection) fn compare(
@@ -21,7 +21,17 @@ impl Plan<'_> {
         } else {
             None
         };
-        let answer = Reply::Number(self.evaluate_conditions(req, op, cluster)?);
+        let applied = self.evaluate_conditions(req, op, cluster)?;
+        let answer = if op.form == CompareForm::ApplyVersioned {
+            let versions = if applied == 1 {
+                self.post_versions(req, op, cluster)?
+            } else {
+                vec![]
+            };
+            Reply::Array(vec![Reply::Number(applied), Reply::Array(versions)])
+        } else {
+            Reply::Number(applied)
+        };
         if let Some(key) = save {
             if self.changes.is_empty() {
                 self.advance_meta(&req.key)?;
@@ -38,6 +48,32 @@ impl Plan<'_> {
             return Err(Error::TooLarge);
         }
         Ok((answer, self.changes))
+    }
+
+    // Derive the response from the exact buffered mutations. A second
+    // snapshot could observe a later writer, an expiry or a handoff.
+    fn post_versions(&self, req: &Request, op: &Compare, cluster: u64) -> Result<Vec<Reply>> {
+        let mut rows: Map = self
+            .changes
+            .iter()
+            .filter_map(|(k, v)| v.as_ref().map(|v| (k.clone(), v.clone())))
+            .collect();
+        if let Some(incarnation) = self.view.get([8u8].as_slice()) {
+            rows.insert(vec![8], incarnation.clone());
+        }
+        let post = Plan::new(req, self.owner, &rows, self.now);
+        op.terms
+            .iter()
+            .map(|term| {
+                let name = &term.name;
+                let version = if term.action == Action::Check {
+                    term.version
+                } else {
+                    post.version(name, &post.live_key(name)?, cluster)?
+                };
+                Ok(Reply::Value(Some(version.encode(name))))
+            })
+            .collect()
     }
 
     fn evaluate_conditions(&mut self, req: &Request, op: &Compare, cluster: u64) -> Result<i64> {
