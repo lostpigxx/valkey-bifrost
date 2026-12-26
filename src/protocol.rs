@@ -445,7 +445,10 @@ impl Request {
             });
         }
         let op = match tail {
-            _ if cmd.eq_ignore_ascii_case(b"BR.CAS") || cmd.eq_ignore_ascii_case(b"BR.CASDEL") => {
+            _ if cmd.eq_ignore_ascii_case(b"BR.CAS")
+                || cmd.eq_ignore_ascii_case(b"BR.CASDEL")
+                || cmd.eq_ignore_ascii_case(b"BR.HCAS") =>
+            {
                 Compare::single(cmd, key, tail)?
             }
             [] if cmd.eq_ignore_ascii_case(b"BR.VERSION") => {

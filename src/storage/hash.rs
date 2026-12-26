@@ -142,7 +142,7 @@ impl Store {
 }
 
 // Compute the complete mutation set before modifying either backend.
-fn change(
+pub(super) fn change(
     req: &Request,
     op: &HashOp,
     mut state: State,

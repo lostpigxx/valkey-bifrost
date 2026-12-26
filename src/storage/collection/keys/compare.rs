@@ -5,6 +5,7 @@ use crate::protocol::{Action, Compare};
 impl Plan<'_> {
     pub(in crate::storage::collection) fn compare(
         mut self,
+        req: &Request,
         op: &Compare,
         cluster: u64,
     ) -> Result<(Reply, Updates)> {
@@ -36,6 +37,20 @@ impl Plan<'_> {
                         },
                     )?;
                 }
+                Action::Field(field, value) => {
+                    let h = match live {
+                        Some(Live::Collection(h)) if h.kind == Kind::Hash => Some(h),
+                        None => None,
+                        _ => return Err(Error::WrongType),
+                    };
+                    let write = crate::protocol::HashOp::Set(
+                        [(field.clone(), value.clone())].into(),
+                        false,
+                    );
+                    let (_, updates) = hash::change(req, &write, self.state(name)?, h, self.view)?;
+                    self.changes.extend(updates);
+                    self.seal_root()?;
+                }
                 Action::Check => {}
                 Action::Delete => {
                     if live.is_none() {
@@ -57,7 +72,8 @@ impl Store {
     ) -> Result<Reply> {
         if let Backend::Memory(db) = &self.backend {
             let mut db = db.lock().await;
-            let (reply, changes) = Plan::new(req, self.owner, &db, now_ms()?).compare(op, 0)?;
+            let (reply, changes) =
+                Plan::new(req, self.owner, &db, now_ms()?).compare(req, op, 0)?;
             apply_memory(&mut db, req.slot, changes)?;
             return Ok(reply);
         }

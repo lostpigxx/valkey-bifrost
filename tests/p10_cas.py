@@ -99,5 +99,43 @@ def multi(c, port):
              b"{demo}missing", version(c, b"{demo}missing")) == 1
 
 
+def hashed(c, port):
+    put(c, A, None)
+    missing, v = c("BR.HGETV", A, F)
+    assert missing is None and c("BR.HCAS", A, v, F, b"") == 1
+    assert c("BR.PEXPIRE", A, 600000) == 1
+    old = version(c)
+    assert c("BR.HSET", A, "other", "value") == 1
+    assert c("BR.HCAS", A, old, F, "stale") == 0
+    value, v = c("BR.HGETV", A, F)
+    assert value == b""
+    replies = race(port, lambda peer, i: peer("BR.HCAS", A, v, F, i))
+    assert sorted(replies) == [0]*11+[1], replies
+    assert c("BR.HGET", A, F) == str(replies.index(1)).encode()
+    assert c("BR.HCAS", A, version(c), b"", F) == 1
+    assert c("BR.HLEN", A) == 3 and 0 < c("BR.PTTL", A) <= 600000
+    for kind in SEED:
+        put(c, B, kind)
+        g = version(c, B)
+        if kind != "hash":
+            assert c("BR.HCAS", B, g, F, F).startswith("-WRONGTYPE")
+        key = b"{demo}checked"
+        prev = version(c, key)
+        check = ("BR.MCAS", 1, key, prev, F, "CHECK", 1, B, g)
+        put(c, B, kind)
+        assert c(*check) == 0 and version(c, key) == prev
+        assert c(*check[:-1], version(c, B)) == 1
+    assert c("BR.HCAS", A, version(c), bytes(1025), F).startswith("-ERR")
+    assert c("BR.HCAS", A, version(c), F, bytes(1048577)).startswith("-ERR")
+    assert c("BR.HCAS", A, version(c), F, bytes(1048576)) == 1
+    assert c("BR.HGETV", A, F) == [bytes(1048576), version(c)]
+    assert c("BR.PEXPIRE", A, 100) == 1
+    old = version(c)
+    wait(lambda: c("BR.TYPE", A) == "none")
+    assert c("BR.HCAS", A, old, F, 1) == 0
+    assert c("BR.HCAS", A, version(c), F, 2) == 1
+    assert c("BR.HLEN", A) == 1 and c("BR.PTTL", A) == -1
+
+
 if __name__ == "__main__":
-    run(single, multi)
+    run(single, multi, hashed)

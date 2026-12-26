@@ -6,6 +6,7 @@ pub enum Action {
     Put(Vec<u8>, Expiry),
     Delete,
     Check,
+    Field(Vec<u8>, Vec<u8>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -88,6 +89,14 @@ impl Compare {
                 return Err(Error::Arguments);
             }
             Action::Delete
+        } else if cmd.eq_ignore_ascii_case(b"BR.HCAS") {
+            let [field, value] = rest else {
+                return Err(Error::Arguments);
+            };
+            if field.len() > MAX_FIELD || value.len() > MAX_VALUE {
+                return Err(Error::TooLarge);
+            }
+            Action::Field(field.to_vec(), value.to_vec())
         } else {
             let [value, opts @ ..] = rest else {
                 return Err(Error::Arguments);

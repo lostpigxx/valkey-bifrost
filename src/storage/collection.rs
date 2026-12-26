@@ -73,12 +73,17 @@ impl<'a> Plan<'a> {
         };
         state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
         self.changes.insert(meta, Some(state.encode()));
+        self.seal_root()?;
+        Ok(state.revision)
+    }
+
+    fn seal_root(&mut self) -> Result<()> {
         let root = slot_key(self.slot);
         self.changes.insert(
             root.clone(),
             Some(State::root(self.view.get(&root).cloned())?.encode_root()),
         );
-        Ok(state.revision)
+        Ok(())
     }
 
     fn publish(&mut self, name: &[u8], h: Header) -> Result<()> {
@@ -206,7 +211,7 @@ async fn locked_plan(
             }
             Operation::Sorted(op) => p.sorted(req, op)?,
             Operation::List(op, _) => p.list(req, op)?,
-            Operation::Compare(op, _) => p.compare(op, client.cluster_id().await)?,
+            Operation::Compare(op, _) => p.compare(req, op, client.cluster_id().await)?,
             Operation::MSet(_) | Operation::Keys(..) => p.whole(req)?,
             _ => return Err(Error::Arguments),
         };
@@ -294,7 +299,16 @@ impl Store {
                 if !matches!(&req.op,Operation::Keys(_,Some(id)) if view.contains_key(&receipt::key(slot,&req.key,id))) {
                     lock_sources(client,&mut tx,&mut view,req,self.owner,BTreeSet::from([req.key.as_slice()])).await?;
                 }
-            } else if matches!(&req.op,Operation::Compare(..)){
+            } else if let Operation::Compare(op,_) = &req.op {
+                if let crate::protocol::Action::Field(field,_) = &op.terms[0].action {
+                    let p=Plan::new(req,self.owner,&view,0);
+                    if let Some(h)=p.header(&req.key)?.filter(|h|h.kind==Kind::Hash) {
+                        let k=object::field_key(req,h.generation,field);
+                        if let Some(raw)=tx.get_for_update(k.clone()).await.map_err(unavailable)? {
+                            view.insert(k,raw);
+                        }
+                    }
+                }
                 // Only offline restore changes the incarnation. Read it under
                 // lock before deciding conditions or taking the final PD time.
                 if let Some(raw)=tx.get_for_update(vec![8u8]).await.map_err(unavailable)?{
