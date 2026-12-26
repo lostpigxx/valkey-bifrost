@@ -112,11 +112,16 @@ pub async fn resolve_locks(
             .region_for_key(&lock.key.clone().into())
             .await?
             .ver_id();
-        // skip if the region is cleaned
-        if clean_regions
-            .get(&lock.lock_version)
-            .map(|regions| regions.contains(&region_ver_id))
-            .unwrap_or(false)
+        // A Region rollback scan need not see a memory-resident pessimistic
+        // lock. Resolve that specific lock even if this Region was scanned.
+        let pessimistic = lock.lock_type == kvrpcpb::Op::PessimisticLock as i32
+            && !lock.is_txn_file
+            && !lock.use_async_commit;
+        if !pessimistic
+            && clean_regions
+                .get(&lock.lock_version)
+                .map(|regions| regions.contains(&region_ver_id))
+                .unwrap_or(false)
         {
             continue;
         }
@@ -158,8 +163,33 @@ pub async fn resolve_locks(
         };
 
         if let Some(commit_version) = commit_version {
-            // The lock key is already keyspace-encoded. Use the original
-            // Region-wide resolver for rollback or unsupported lock kinds.
+            // Only a final rollback obtained via CheckTxnStatus authorizes
+            // this operation. Use the encoded key and the original transaction
+            // identity. Do not infer rollback from TTL, a missing row or a
+            // transport error. Prewritten mutations still use ResolveLock.
+            if commit_version == 0 && pessimistic {
+                let bound = if lock.lock_for_update_ts == 0 {
+                    current_ts
+                } else {
+                    lock.lock_for_update_ts
+                };
+                let request = requests::new_pessimistic_rollback_request(
+                    vec![lock.key.clone()],
+                    lock.lock_version,
+                    bound,
+                );
+                crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
+                    .retry_multi_region(DEFAULT_REGION_BACKOFF)
+                    .extract_error()
+                    .plan()
+                    .execute()
+                    .await?;
+                if let Some(stats) = reads {
+                    stats.resolves.fetch_add(1, Relaxed);
+                }
+                continue;
+            }
+            // The lock key is already keyspace-encoded.
             let point = reads.is_some_and(|r| r.point)
                 && commit_version > 0
                 && !lock.is_txn_file

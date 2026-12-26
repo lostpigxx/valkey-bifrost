@@ -159,3 +159,96 @@ fn snapshot_cleanup_is_scoped_to_committed_keys() {
         );
     });
 }
+
+#[tokio::test]
+#[ignore = "requires isolated TiKV and expiration of real pessimistic locks"]
+async fn expired_secondaries_do_not_release_a_live_neighbor() {
+    let client = connect().await;
+    let first = "relay:live";
+    let mut live = client.begin_pessimistic().await.unwrap();
+    live.get_for_update(first.to_owned()).await.unwrap();
+    live.get_for_update("relay:guard".to_owned()).await.unwrap();
+
+    // Simulate multiple killed workers. Their queue roots and metadata
+    // stripes share a Region, but each belongs to a different transaction.
+    let mut victims = Vec::new();
+    for i in 0..6 {
+        let options = TransactionOptions::new_pessimistic()
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(CheckLevel::Warn);
+        let mut tx = client.begin_with_options(options).await.unwrap();
+        let root = format!("relay:queue:{i}");
+        tx.get_for_update(format!("{root}:stripe")).await.unwrap();
+        tx.get_for_update(root.clone()).await.unwrap();
+        tx.get_for_update(format!("{root}:receipt")).await.unwrap();
+        victims.push(root);
+    }
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    for root in victims {
+        let mut next = client.begin_pessimistic().await.unwrap();
+        for key in [root.clone(), format!("{root}:receipt")] {
+            let value =
+                tokio::time::timeout(Duration::from_secs(10), next.get_for_update(key.clone()))
+                    .await
+                    .expect("expired secondary stayed locked")
+                    .unwrap();
+            assert!(value.is_none());
+            next.batch_mutate_locked([put(&key, 7)]).unwrap();
+        }
+        assert!(next.commit().await.unwrap().is_some());
+    }
+
+    // Keep the live transaction beyond the original TTL. A competing
+    // request must still wait for it and the server must accept its prewrite.
+    let mut other = client.begin_pessimistic().await.unwrap();
+    {
+        let wait = other.get_for_update("relay:guard".to_owned());
+        tokio::pin!(wait);
+        assert!(tokio::time::timeout(Duration::from_millis(500), &mut wait)
+            .await
+            .is_err());
+        use tikv_client::{Error, TimestampExt};
+        live.batch_mutate_locked([put(first, 8), put("relay:guard", 9)])
+            .unwrap();
+        let start = live.start_timestamp().version();
+        let commit = live.commit().await.unwrap().unwrap().version();
+        // A contender with an older for-update timestamp can legitimately
+        // conflict with the exact transaction that just committed.
+        match wait.await {
+            Ok(value) => assert_eq!(value, Some(vec![9])),
+            Err(Error::PessimisticLockError {
+                inner,
+                success_keys,
+            }) => {
+                assert!(success_keys.is_empty());
+                let Error::MultipleKeyErrors(errors) = *inner else {
+                    panic!("expected a key conflict");
+                };
+                let [Error::KeyError(err)] = errors.as_slice() else {
+                    panic!("expected a single key error");
+                };
+                let conflict = err.conflict.as_ref().expect("expected a write conflict");
+                assert_eq!(conflict.key, b"relay:guard");
+                assert_eq!(
+                    (conflict.conflict_ts, conflict.conflict_commit_ts),
+                    (start, commit)
+                );
+            }
+            Err(e) => panic!("unexpected lock error {e:?}"),
+        }
+    }
+    other.rollback().await.unwrap();
+    let mut check = client.begin_pessimistic().await.unwrap();
+    assert_eq!(
+        check.get_for_update(first.to_owned()).await.unwrap(),
+        Some(vec![8])
+    );
+    assert_eq!(
+        check
+            .get_for_update("relay:guard".to_owned())
+            .await
+            .unwrap(),
+        Some(vec![9])
+    );
+    check.rollback().await.unwrap();
+}
