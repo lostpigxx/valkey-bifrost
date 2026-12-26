@@ -114,6 +114,10 @@ int bf_register(void *ctx, int fd) {
     for (int i = 0; writes[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, writes[i], command, write, 1, 1, 1))
             return VALKEYMODULE_ERR;
+    const char *stores[] = {"br.sunionstore", "br.sinterstore", "br.sdiffstore", NULL};
+    for (int i = 0; stores[i]; i++)
+        if (ValkeyModule_CreateCommand(ctx, stores[i], command, write, 1, -1, 1))
+            return VALKEYMODULE_ERR;
     const char *algebra[] = {"br.sunion", "br.sinter", "br.sdiff", NULL};
     for (int i = 0; algebra[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, algebra[i], command, "readonly blocking deny-script", 1, -1, 1))

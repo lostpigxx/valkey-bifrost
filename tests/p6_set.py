@@ -36,6 +36,10 @@ def basic(c, port):
     assert c("BR.SADD", K, 1, "extra").startswith("-ERR")
     assert c("BR.SCARD", K) == 1024 and c("BR.SISMEMBER", K, "extra") == 0
     assert c("BR.SADD", A, F) == 1
+    assert c("BR.SUNIONSTORE", A, K, A).startswith("-ERR")
+    assert c("BR.SMEMBERS", A) == [F] and c("BR.SCARD", K) == 1024
+    assert c("BR.SUNIONSTORE", B, K) == 1024 and c("BR.SCARD", B) == 1024
+    assert c("BR.DEL", B) == 1
     assert c("BR.SMOVE", A, K, F).startswith("-ERR")
     assert c("BR.SISMEMBER", A, F) == 1 and c("BR.SISMEMBER", K, F) == 0
     assert c("BR.DEL", A) == 1
@@ -167,12 +171,53 @@ def move(c, port):
     assert c("BR.DEL", B) == 1
 
 
+def store(c, port):
+    assert c("BR.SADD", A, F, "a") == 2
+    assert c("BR.SADD", B, F, "b") == 2
+    assert c("BR.EXPIRE", A, 300) == 1
+    for op in ("BR.SUNIONSTORE", "BR.SINTERSTORE", "BR.SDIFFSTORE"):
+        assert c("COMMAND", "GETKEYS", op, K, A, B) == [K, A, B]
+        assert c(op, K, A, "other").startswith("-CROSSSLOT")
+        assert c("BR.SET", K, 9) == "OK"
+        assert c(op, K, A, K).startswith("-WRONGTYPE")
+        assert c("BR.GET", K) == b"9"
+    assert c("BR.SUNIONSTORE", K, A, A, B) == 3
+    assert set(c("BR.SMEMBERS", K)) == {F, b"a", b"b"}
+    assert c("BR.SINTERSTORE", K, A, K, B) == 1
+    assert c("BR.SMEMBERS", K) == [F]
+    assert c("BR.SDIFFSTORE", K, A, K) == 1 and c("BR.SMEMBERS", K) == [b"a"]
+    assert c("BR.SDIFFSTORE", K, K, K) == 0 and c("BR.TYPE", K) == "none"
+    assert c("BR.HSET", K, F, 1) == 1 and c("BR.SINTERSTORE", K, B, A) == 1
+    assert c("BR.SMEMBERS", K) == [F] and c("BR.PTTL", A) > 0
+    assert c("BR.SINTERSTORE", A, A, B) == 1 and c("BR.PTTL", A) == -1
+    assert c("BR.SDIFFSTORE", A, B, A) == 1 and c("BR.SMEMBERS", A) == [b"b"]
+    assert c("BR.DEL", B) == c("BR.DEL", A) == 1
+    assert c("BR.SADD", A, 1, 2) == c("BR.SADD", B, 3, 4) == 2
+    assert c("BR.SUNIONSTORE", K, A) == 2
+    start = Barrier(2, timeout=15)
+
+    def race(write):
+        with Client(port) as peer:
+            start.wait()
+            for i in range(32):
+                if write:
+                    assert peer("BR.SUNIONSTORE", K, A if i % 2 else B) == 2
+                else:
+                    assert peer("BR.SMEMBERS", K) in ([b"1", b"2"], [b"3", b"4"])
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(race, (True, False)))
+    for name in (A, B, K):
+        assert c("BR.DEL", name) == 1
+
+
 def check(backend):
     with valkey(backend, "cache_entries=32") as port, Client(port) as c:
         basic(c, port)
         enumeration(c, port)
         algebra(c, port)
         move(c, port)
+        store(c, port)
         print("Set checks passed", backend, flush=True)
 
 

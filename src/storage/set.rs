@@ -192,6 +192,39 @@ impl<'a> Plan<'a> {
         Ok(result)
     }
 
+    // Publish a new generation even when the destination is also a source.
+    // Only the destination loses its TTL. Empty results remove it entirely.
+    fn replace(&mut self, name: &[u8], result: BTreeSet<Vec<u8>>) -> Result<i64> {
+        if result.len() > MAX_FIELDS {
+            return Err(Error::TooLarge);
+        }
+        if self.header(name)?.is_none() {
+            if let Some(value) = self.view.get(&data_key(self.slot, name)) {
+                Record::decode(value.clone())?;
+            } else if result.is_empty() {
+                return Ok(0);
+            }
+        }
+        let generation = self.advance(name)?;
+        let mut h = Header {
+            kind: Kind::Set,
+            generation,
+            expires: 0,
+            count: result.len() as u32,
+            bytes: 0,
+        };
+        for m in result {
+            h.bytes += m.len() as u32;
+            let k = member_key(self.slot, name, generation, &m);
+            if self.view.contains_key(&k) {
+                return Err(Error::Corrupt);
+            }
+            self.changes.insert(k, Some(Vec::new()));
+        }
+        self.publish(name, h)?;
+        Ok(h.count as i64)
+    }
+
     fn move_member(&mut self, src: &[u8], dest: &[u8], member: &Vec<u8>) -> Result<i64> {
         let Some(h) = self.live(src)? else {
             return Ok(0);
@@ -212,6 +245,10 @@ impl<'a> Plan<'a> {
         let name = &req.key;
         let reply = match op {
             SetOp::Move { dest, member } => Reply::Number(self.move_member(name, dest, member)?),
+            SetOp::Store(op, keys) => {
+                let members = self.calculate(op, keys)?;
+                Reply::Number(self.replace(name, members)?)
+            }
             SetOp::Calculate(op, keys) => {
                 let members = self.calculate(op, keys)?;
                 if let Algebra::Count(limit) = op {
@@ -296,6 +333,99 @@ fn apply_memory(db: &mut Map, slot: u16, changes: Updates) -> Result<()> {
         }
     }
     Ok(())
+}
+
+// Never enumerate with the transaction's old start_ts. All source stripes,
+// business keys and headers are already locked. Discover keys at a fresh
+// timestamp, then take current reads of the exact members under lock.
+async fn lock_sources(
+    client: &TransactionClient,
+    tx: &mut Transaction,
+    view: &mut Map,
+    req: &Request,
+    owner: Owner,
+    sources: &[Vec<u8>],
+) -> Result<()> {
+    let ts = client.current_timestamp().await.map_err(unavailable)?;
+    let version = ts.version();
+    let mut snapshot = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    let unique: BTreeSet<_> = sources.iter().collect();
+    for name in unique {
+        let Some(h) = Plan::new(req, owner, view, 0).header(name)? else {
+            continue;
+        };
+        if h.kind != Kind::Set {
+            continue;
+        }
+        let range = object::field_range(req.slot, name, h.generation);
+        let keys: Vec<Vec<u8>> = snapshot
+            .scan_keys(range, MAX_FIELDS as u32 + 1)
+            .await
+            .map_err(unavailable)?
+            .map(Into::into)
+            .collect();
+        if keys.len() != h.count as usize {
+            return Err(Error::Corrupt);
+        }
+        for chunk in keys.chunks(128) {
+            let current = by_key(
+                tx.batch_get_for_update(chunk.iter().cloned())
+                    .await
+                    .map_err(unavailable)?,
+            );
+            if current.len() != chunk.len() {
+                return Err(Error::Corrupt);
+            }
+            view.extend(current);
+        }
+    }
+    check_snapshot(client, version).await
+}
+
+// A source can expire while output keys are being locked. Recompute with
+// the new PD time after each wait. A difference can gain members on expiry.
+// Only lock new keys; nothing is staged until the complete plan is locked.
+async fn locked_plan(
+    client: &TransactionClient,
+    tx: &mut Transaction,
+    view: &Map,
+    owner: Owner,
+    req: &Request,
+    op: &SetOp,
+) -> Result<(Reply, Updates)> {
+    let mut locked = BTreeSet::new();
+    loop {
+        let now = client
+            .current_timestamp()
+            .await
+            .map_err(unavailable)?
+            .physical as u64;
+        let plan = Plan::new(req, owner, view, now).evaluate(req, op)?;
+        if !matches!(op, SetOp::Store(..)) {
+            return Ok(plan);
+        }
+        let keys: Vec<_> = plan
+            .1
+            .keys()
+            .filter(|k| k[0] == 5 && locked.insert((*k).clone()))
+            .cloned()
+            .collect();
+        if keys.is_empty() {
+            return Ok(plan);
+        }
+        for chunk in keys.chunks(128) {
+            if !tx
+                .batch_get_for_update(chunk.iter().cloned())
+                .await
+                .map_err(unavailable)?
+                .is_empty()
+            {
+                return Err(Error::Corrupt);
+            }
+        }
+        #[cfg(feature = "fault-injection")]
+        tikv_client::test_gate::pause("set_output").await;
+    }
 }
 
 impl Store {
@@ -385,12 +515,10 @@ impl Store {
                     tx.batch_get_for_update(keys).await.map_err(unavailable)?,
                 ));
             }
-            let now = client
-                .current_timestamp()
-                .await
-                .map_err(unavailable)?
-                .physical as u64;
-            let (reply, changes) = Plan::new(req, self.owner, &view, now).evaluate(req, op)?;
+            if let SetOp::Store(_,sources)=op {
+                lock_sources(client,&mut tx,&mut view,req,self.owner,sources).await?;
+            }
+            let (reply,changes)=locked_plan(client,&mut tx,&view,self.owner,req,op).await?;
             if changes.is_empty() {
                 return Ok((reply, false));
             }
