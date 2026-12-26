@@ -343,11 +343,31 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
     // Valkey invokes this before bf_free, and only for connected clients.
     unsafe {
         match &*result.cast::<Answer>() {
-            Ok(Reply::Ok) => bf_ok(ctx),
-            Ok(Reply::Type(name)) => bf_type(ctx, CString::new(*name).unwrap().as_ptr()),
-            Ok(Reply::Value(None)) => bf_null(ctx),
-            Ok(Reply::Value(Some(v))) => bf_bytes(ctx, v.as_ptr(), v.len()),
-            Ok(Reply::Values(items)) => {
+            Ok(reply) => send_reply(ctx, reply),
+            Err(e) => error(ctx, e.message()),
+        }
+    }
+}
+
+unsafe fn send_reply(ctx: Ptr, reply: &Reply) -> c_int {
+    unsafe {
+        match reply {
+            Reply::Status(result) => {
+                let rc = bf_array(ctx, 2);
+                if let Some(item) = result {
+                    bf_bytes(ctx, b"COMMITTED".as_ptr(), 9);
+                    send_reply(ctx, item);
+                } else {
+                    bf_bytes(ctx, b"MISSING".as_ptr(), 7);
+                    bf_null(ctx);
+                }
+                rc
+            }
+            Reply::Ok => bf_ok(ctx),
+            Reply::Type(name) => bf_type(ctx, CString::new(*name).unwrap().as_ptr()),
+            Reply::Value(None) => bf_null(ctx),
+            Reply::Value(Some(v)) => bf_bytes(ctx, v.as_ptr(), v.len()),
+            Reply::Values(items) => {
                 let rc = bf_array(ctx, items.len() as i64);
                 for item in items {
                     match item {
@@ -357,7 +377,7 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 }
                 rc
             }
-            Ok(Reply::Scored(items, with_scores)) => {
+            Reply::Scored(items, with_scores) => {
                 let nested = *with_scores && bf_resp3(ctx) != 0;
                 let width = if *with_scores && !nested { 2 } else { 1 };
                 let rc = bf_array(ctx, items.len() as i64 * width);
@@ -372,16 +392,16 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 }
                 rc
             }
-            Ok(Reply::NullArray) => bf_null_array(ctx),
-            Ok(Reply::Rank(n, s)) => {
+            Reply::NullArray => bf_null_array(ctx),
+            Reply::Rank(n, s) => {
                 let rc = bf_array(ctx, 2);
                 bf_number(ctx, *n);
                 bf_score(ctx, s.value());
                 rc
             }
-            Ok(Reply::Score(None)) => bf_null(ctx),
-            Ok(Reply::Score(Some(n))) => bf_score(ctx, n.value()),
-            Ok(Reply::Scores(items)) => {
+            Reply::Score(None) => bf_null(ctx),
+            Reply::Score(Some(n)) => bf_score(ctx, n.value()),
+            Reply::Scores(items) => {
                 let rc = bf_array(ctx, items.len() as i64);
                 for item in items {
                     match item {
@@ -391,22 +411,22 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 }
                 rc
             }
-            Ok(Reply::Number(n)) => bf_number(ctx, *n),
-            Ok(Reply::Set(items)) => {
+            Reply::Number(n) => bf_number(ctx, *n),
+            Reply::Set(items) => {
                 let rc = bf_set(ctx, items.len() as i64);
                 for item in items {
                     bf_bytes(ctx, item.as_ptr(), item.len());
                 }
                 rc
             }
-            Ok(Reply::Numbers(items)) => {
+            Reply::Numbers(items) => {
                 let rc = bf_array(ctx, items.len() as i64);
                 for n in items {
                     bf_number(ctx, *n);
                 }
                 rc
             }
-            Ok(Reply::ZScan(cursor, page)) => {
+            Reply::ZScan(cursor, page) => {
                 let rc = bf_array(ctx, 2);
                 bf_bytes(ctx, cursor.as_ptr(), cursor.len());
                 bf_array(ctx, (page.len() * 2) as i64);
@@ -416,7 +436,7 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 }
                 rc
             }
-            Ok(Reply::Scan(cursor, page)) => {
+            Reply::Scan(cursor, page) => {
                 let rc = bf_array(ctx, 2);
                 bf_bytes(ctx, cursor.as_ptr(), cursor.len());
                 bf_array(ctx, page.len() as i64);
@@ -425,7 +445,7 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 }
                 rc
             }
-            Ok(Reply::Map(items)) => {
+            Reply::Map(items) => {
                 let rc = bf_map(ctx, items.len() as i64);
                 for (field, value) in items {
                     bf_bytes(ctx, field.as_ptr(), field.len());
@@ -433,7 +453,6 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 }
                 rc
             }
-            Err(e) => error(ctx, e.message()),
         }
     }
 }

@@ -101,6 +101,11 @@ pub(super) fn change(op: Operation, old: Option<&Record>, now: u64) -> Result<(R
 }
 
 pub(super) fn visible(op: &Operation, raw: Option<Vec<u8>>, now: u64) -> Result<Reply> {
+    if matches!(op, Operation::ResultStatus(_)) {
+        return Ok(Reply::Status(
+            receipt::lookup(op, raw.as_deref(), now)?.map(Box::new),
+        ));
+    }
     if matches!(op, Operation::Result(_)) {
         return Ok(receipt::lookup(op, raw.as_deref(), now)?.unwrap_or(Reply::Value(None)));
     }

@@ -72,6 +72,7 @@ impl Error {
 pub enum Reply {
     Scored(Vec<(Vec<u8>, Score)>, bool),
     ZScan(Vec<u8>, Vec<(Vec<u8>, Score)>),
+    Status(Option<Box<Reply>>),
     NullArray,
     Rank(i64, Score),
     Score(Option<Score>),
@@ -92,7 +93,7 @@ pub enum Operation {
     Hash(HashOp),
     Members(SetOp),
     Sorted(ZOp),
-    List(ListOp),
+    List(ListOp, Option<RequestId>),
     Type,
     Get,
     MGet(Vec<Vec<u8>>),
@@ -108,6 +109,7 @@ pub enum Operation {
     IncrBy(i64),
     IncrOnce(i64, RequestId),
     Result(RequestId),
+    ResultStatus(RequestId),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -397,6 +399,12 @@ impl Request {
                 Operation::GetEx(expiry(unit, n, true)?)
             }
             [] if cmd.eq_ignore_ascii_case(b"BR.DEL") => Operation::Del,
+            [id, status]
+                if cmd.eq_ignore_ascii_case(b"BR.RESULT")
+                    && status.eq_ignore_ascii_case(b"WITHSTATUS") =>
+            {
+                Operation::ResultStatus(RequestId::parse(id)?)
+            }
             [id] if cmd.eq_ignore_ascii_case(b"BR.RESULT") => {
                 Operation::Result(RequestId::parse(id)?)
             }
@@ -418,7 +426,7 @@ impl Request {
             {
                 Operation::Members(SetOp::parse(cmd, tail)?)
             }
-            _ => Operation::List(ListOp::parse(slot, cmd, key, tail)?),
+            _ => ListOp::request(slot, cmd, key, tail)?,
         };
         Ok(Self {
             slot,
@@ -428,7 +436,7 @@ impl Request {
     }
 
     pub fn is_read(&self) -> bool {
-        if let Operation::List(op) = &self.op {
+        if let Operation::List(op, _) = &self.op {
             return op.is_read();
         }
         if let Operation::Sorted(op) = &self.op {
@@ -448,6 +456,7 @@ impl Request {
                 | Operation::Exists
                 | Operation::Ttl { .. }
                 | Operation::Result(_)
+                | Operation::ResultStatus(_)
         )
     }
 }

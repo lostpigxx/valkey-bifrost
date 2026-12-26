@@ -127,7 +127,8 @@ int bf_register(void *ctx, int fd) {
                             "br.sadd", "br.srem", "br.zadd", "br.zrem", "br.zincrby",
                             "br.zremrangebyrank", "br.zremrangebyscore",
                             "br.lpush", "br.rpush", "br.lpushx", "br.rpushx", "br.lpop", "br.rpop",
-                            "br.lset", "br.ltrim", "br.lrem", "br.linsert", NULL};
+                            "br.lset", "br.ltrim", "br.lrem", "br.linsert",
+                            "br.lpushid", "br.rpushid", "br.lpushxid", "br.rpushxid", NULL};
     for (int i = 0; reads[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, reads[i], command, "readonly blocking deny-script", 1, 1, 1))
             return VALKEYMODULE_ERR;

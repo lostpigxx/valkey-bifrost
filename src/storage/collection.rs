@@ -194,7 +194,7 @@ async fn locked_plan(
                 result
             }
             Operation::Sorted(op) => p.sorted(req, op)?,
-            Operation::List(op) => p.list(req, op)?,
+            Operation::List(op, _) => p.list(req, op)?,
             _ => return Err(Error::Arguments),
         };
         let keys: Vec<_> = plan
@@ -240,7 +240,9 @@ impl Store {
         let meta: Vec<_> = ids.iter().map(|&id| stripe_key(slot, id)).collect();
         let data: Vec<_> = names.iter().map(|name| data_key(slot, name)).collect();
         let mut heads: Vec<_> = names.iter().map(|name| header_key(slot, name)).collect();
-        if let Operation::Sorted(ZOp::Increment(_, _, Some(id))) = &req.op {
+        if let Operation::Sorted(ZOp::Increment(_, _, Some(id))) | Operation::List(_, Some(id)) =
+            &req.op
+        {
             heads.push(receipt::key(slot, &req.key, id));
         }
         let lanes = ids.iter().map(|&id| lane_index(slot, id)).collect();

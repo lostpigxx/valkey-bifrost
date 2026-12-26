@@ -55,12 +55,29 @@ fn left(s: &[u8]) -> Result<bool> {
 }
 
 impl ListOp {
-    pub(super) fn parse(slot: u16, cmd: &[u8], key: &[u8], args: &[&[u8]]) -> Result<Self> {
+    pub(super) fn request(slot: u16, cmd: &[u8], key: &[u8], args: &[&[u8]]) -> Result<Operation> {
         if cmd.len() > 16 {
             return Err(Error::Arguments);
         }
         let name = cmd.to_ascii_uppercase();
-        Ok(match (name.as_slice(), args) {
+        // A variadic push cannot reserve a trailing pair of binary values.
+        let (base, items, id) = match (name.as_slice(), args) {
+            (b"BR.LPUSHID" | b"BR.RPUSHID" | b"BR.LPUSHXID" | b"BR.RPUSHXID", [id, items @ ..]) => {
+                (&name[..name.len() - 2], items, Some(RequestId::parse(id)?))
+            }
+            (b"BR.LPOP" | b"BR.RPOP" | b"BR.LMOVE" | b"BR.RPOPLPUSH", [items @ .., tag, id])
+                if tag.eq_ignore_ascii_case(b"ID") =>
+            {
+                (name.as_slice(), items, Some(RequestId::parse(id)?))
+            }
+            _ => (name.as_slice(), args, None),
+        };
+        Ok(Operation::List(Self::parse(slot, base, key, items)?, id))
+    }
+
+    fn parse(slot: u16, cmd: &[u8], key: &[u8], args: &[&[u8]]) -> Result<Self> {
+        let name = cmd;
+        Ok(match (name, args) {
             (b"BR.LMOVE" | b"BR.RPOPLPUSH", [dest, options @ ..]) => {
                 let legacy = name == b"BR.RPOPLPUSH";
                 set::source_keys(slot, &[key, dest])?;

@@ -130,6 +130,21 @@ impl Plan<'_> {
 
     pub(super) fn list(mut self, req: &Request, op: &ListOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
+        let receipt_key = if let Operation::List(_, Some(id)) = &req.op {
+            self.state(name)?;
+            if let ListOp::Move { dest, .. } = op {
+                self.state(dest)?;
+            }
+            let k = receipt::key(req.slot, name, id);
+            if let Some(reply) =
+                receipt::lookup(&req.op, self.view.get(&k).map(Vec::as_slice), self.now)?
+            {
+                return Ok((reply, self.changes));
+            }
+            Some(k)
+        } else {
+            None
+        };
         let header = self.list_header(name)?;
         let old = self.sequence(name, header)?;
         let len = old.len();
@@ -241,6 +256,13 @@ impl Plan<'_> {
             }
         };
         self.save_list(name, header, &old, &items)?;
+        if let Some(k) = receipt_key {
+            if self.changes.is_empty() {
+                self.advance(name)?;
+            }
+            self.changes
+                .insert(k, Some(receipt::encode_list(op, &reply)?));
+        }
         Ok((reply, self.changes))
     }
 }

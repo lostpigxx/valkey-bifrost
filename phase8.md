@@ -24,3 +24,9 @@
 ## P8.4 LMOVE 和 RPOPLPUSH 同槽原子转移
 
 - `tests/p8_list.py` 的 move 与 basic 在两后端通过。逐次对照四种方向、同键旋转、空源短路、错误类型和原生序列。每步检查两端元素的多重集合。核对命令键位置、跨槽拒绝、目标满载不丢源元素，已有列表保留 TTL，新目标无 TTL。
+
+## P8.5 List 入队、弹出、转移的事务回执与 WITHSTATUS 查询
+
+- 变长入队使用独立命令 `BR.LPUSHID key id value ...` 及 RPUSHID、LPUSHXID、RPUSHXID。普通 PUSH 末尾的 ID 与后续任意字节始终当作元素。弹出和转移允许可选尾部 `ID deadline_ms:nonce`。身份按源键、截止时间和 nonce 定位，逐字节绑定命令、元素序列、方向、目标和是否显式指定 count。沿用原有 24 小时上限。
+- 回执使用 03 与 FFFD 标记，记录两段有符号计数、操作编号、二进制长度和内容。首次持久化空结果或同键无变化也推进一次版本。原 ID 恢复先检查授权和回执，再执行任何新变更。WITHSTATUS 返回 COMMITTED 或 MISSING 加原回复，IDEXPIRED 仍为错误。
+- `tests/p8_list.py` 的 receipts 和旧 `tests/receipts.py` 在两后端通过。含 12 路同 ID 转移、两种协议、空值与空数组、条件入队返回 0、参数冲突、键被覆盖、跨类型冲突、截止时间和旧整数回执。Clippy 全目标通过。

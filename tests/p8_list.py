@@ -126,5 +126,77 @@ def move(c, port):
         assert contents(c, k) == c("LRANGE", k, 0, -1)
         assert c("BR.DEL", k) == c("DEL", k) == 1
 
+def receipts(c, port):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from receipts import token
+    from stack import wait
+    rid = token()
+    status = lambda key, t: c("BR.RESULT", key, t, "WITHSTATUS")
+    assert status(K, rid) == [b"MISSING", None]
+    pop = ("BR.LPOP", K, "ID", rid)
+    assert c(*pop) is None and status(K, rid) == [b"COMMITTED", None]
+    assert c("BR.RPUSH", K, "ID", rid) == 2
+    assert c(*pop) is None and contents(c) == [b"ID", rid]
+    assert c("BR.LPOP", K, 2) == [b"ID", rid]
+    assert c("BR.LPOP", K, 1, "ID", rid).startswith("-IDCONFLICT")
+    for op, args in [("INCRBY", (2,)), ("HINCRBY", (F, 1)), ("SMOVE", (A, F)),
+                     ("ZINCRBY", (1, F)), ("RPOP", ())]:
+        assert c("BR."+op, K, *args, "ID", rid).startswith("-IDCONFLICT")
+    for version in (2, 3):
+        c("HELLO", version)
+        base = token()+str(version).encode()
+        for op in ("LPUSH", "RPUSH", "LPUSHX", "RPUSHX"):
+            push_id = base+op.encode()
+            assert c("BR.DEL", K) in (0, 1)
+            args = ("BR."+op+"ID", K, push_id, F, "ID", b"")
+            n = 0 if op.endswith("X") else 3
+            assert c(*args) == n and c("BR.RPUSH", K, F) == n+1
+            assert c(*args) == n and c("BR.LLEN", K) == n+1
+            assert status(K, push_id) == [b"COMMITTED", n]
+            assert c(*args[:-1], F).startswith("-IDCONFLICT")
+        c("BR.DEL", K)
+        assert c("BR.RPUSH", K, F, "", F, "stay") == 4
+        batch = ("BR.LPOP", K, 3, "ID", base)
+        assert c(*batch) == c(*batch) == [F, b"", F]
+        assert status(K, base) == [b"COMMITTED", [F, b"", F]]
+        assert contents(c) == [b"stay"]
+        assert c("BR.RPOP", K, 0, "ID", base+b"z") == []
+        assert status(K, base+b"z") == [b"COMMITTED", []]
+        assert c("BR.DEL", K) == 1
+        assert c("BR.RESULT", K, base) == [F, b"", F]
+    c("HELLO", 2)
+    assert c("BR.RPUSH", A, F, F, "last") == 3
+    for i, op in enumerate([("BR.LMOVE", A, B, "LEFT", "RIGHT"), ("BR.RPOPLPUSH", A, B)]):
+        move_id = token()+bytes([i])
+        start = Barrier(12, timeout=15)
+
+        def duplicate(_):
+            with Client(port) as peer:
+                start.wait()
+                return peer(*op, "ID", move_id)
+
+        with ThreadPoolExecutor(12) as pool:
+            assert list(pool.map(duplicate, range(12))) == [[F, b"last"][i]]*12
+        assert c("BR.LMOVE", A, B, "RIGHT", "LEFT", "ID", move_id).startswith("-IDCONFLICT")
+        assert c("BR.LMOVE", A, K, "LEFT", "RIGHT", "ID", move_id).startswith("-IDCONFLICT")
+        assert status(B, move_id) == [b"MISSING", None]
+    assert contents(c, A) == [F] and contents(c, B) == [b"last", F]
+    assert c("BR.SET", A, "new") == "OK" and c("BR.DEL", B) == 1
+    assert c(*op, "ID", move_id) == b"last" and c("BR.GET", A) == b"new"
+    short = token(600)
+    assert c("BR.LPOP", A, "ID", short).startswith("-WRONGTYPE")
+    assert status(A, short) == [b"MISSING", None]
+    assert c("BR.DEL", A) == 1
+    assert c("BR.LPUSHID", A, short, F) == 1
+    wait(lambda: str(status(A, short)).startswith("-IDEXPIRED"))
+    assert c("BR.LPUSHID", A, short, F).startswith("-IDEXPIRED")
+    assert c("BR.LLEN", A) == c("BR.DEL", A) == 1
+    old = token()
+    assert c("BR.INCRBY", A, 3, "ID", old) == 3
+    assert status(A, old) == [b"COMMITTED", 3]
+    assert c("BR.LPUSHID", A, old, F).startswith("-IDCONFLICT")
+    assert c("BR.DEL", A) == 1
+
 if __name__ == "__main__":
-    run(basic, pop, edit, move)
+    run(basic, pop, edit, move, receipts)

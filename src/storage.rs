@@ -254,7 +254,7 @@ impl Store {
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         match &req.op {
-            Operation::List(op) => return self.list(&req, op).await,
+            Operation::List(op, _) => return self.list(&req, op).await,
             Operation::Sorted(op) => return self.sorted(&req, op).await,
             Operation::Members(op) => return self.members(&req, op).await,
             Operation::MGet(keys) => return self.mget(req.slot, keys).await,
@@ -264,7 +264,9 @@ impl Store {
         let id = stripe(&req.key);
         let meta = stripe_key(req.slot, id);
         let key = match &req.op {
-            Operation::Result(id) => receipt::key(req.slot, &req.key, id),
+            Operation::Result(id) | Operation::ResultStatus(id) => {
+                receipt::key(req.slot, &req.key, id)
+            }
             _ => data_key(req.slot, &req.key),
         };
         if let Backend::Memory(store) = &self.backend {
@@ -301,7 +303,8 @@ impl Store {
                 return hash::memory(&mut db, &req, op, state, now);
             }
             if req.is_read() {
-                if !matches!(req.op, Operation::Result(_)) && object::is_collection(raw.as_deref())
+                if !matches!(req.op, Operation::Result(_) | Operation::ResultStatus(_))
+                    && object::is_collection(raw.as_deref())
                 {
                     let bytes = db.get(&object::header_key(req.slot, &req.key));
                     let h =
@@ -403,7 +406,7 @@ impl Store {
                     return reply;
                 }
                 snapshot().get(key.clone()).await.map_err(unavailable)?
-            } else if !matches!(req.op, Operation::Result(_)) {
+            } else if !matches!(req.op, Operation::Result(_) | Operation::ResultStatus(_)) {
                 view.values
                     .get(&key)
                     .filter(|v| object::is_collection(Some(v)))
