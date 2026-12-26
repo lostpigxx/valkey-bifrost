@@ -254,6 +254,7 @@ impl Store {
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         match &req.op {
+            Operation::List(op) => return self.list(&req, op).await,
             Operation::Sorted(op) => return self.sorted(&req, op).await,
             Operation::Members(op) => return self.members(&req, op).await,
             Operation::MGet(keys) => return self.mget(req.slot, keys).await,

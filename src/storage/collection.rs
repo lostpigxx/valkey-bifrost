@@ -1,8 +1,9 @@
-//! Shared Set and ZSet mutation plan. All writes use the same lock and commit path.
+//! Shared Set, ZSet and List mutation plan. All writes use the same lock and commit path.
 use super::object::{self, header_key, Header, Kind, Updates, MAX_FIELDS};
 use super::*;
 use crate::protocol::{SetOp, ZOp};
 use std::collections::BTreeSet;
+mod list;
 mod set;
 mod zset;
 fn member_key(slot: u16, name: &[u8], generation: u64, member: &[u8]) -> Vec<u8> {
@@ -137,7 +138,7 @@ async fn lock_sources(
         let Some(h) = Plan::new(req, owner, view, 0).header(name)? else {
             continue;
         };
-        if h.kind != Kind::Set && h.kind != Kind::ZSet {
+        if !matches!(h.kind, Kind::Set | Kind::ZSet | Kind::List) {
             continue;
         }
         for range in ranges(req.slot, name, h) {
@@ -193,13 +194,14 @@ async fn locked_plan(
                 result
             }
             Operation::Sorted(op) => p.sorted(req, op)?,
+            Operation::List(op) => p.list(req, op)?,
             _ => return Err(Error::Arguments),
         };
         let keys: Vec<_> = plan
             .1
             .keys()
             .filter(|k| {
-                matches!(k[0], 5 | 6) && !view.contains_key(*k) && locked.insert((*k).clone())
+                matches!(k[0], 5..=7) && !view.contains_key(*k) && locked.insert((*k).clone())
             })
             .cloned()
             .collect();
@@ -222,8 +224,12 @@ async fn locked_plan(
 }
 
 fn ranges(slot: u16, name: &[u8], h: Header) -> impl Iterator<Item = std::ops::Range<Vec<u8>>> {
-    std::iter::once(object::field_range(slot, name, h.generation))
-        .chain((h.kind == Kind::ZSet).then(|| object::order_range(slot, name, h.generation)))
+    std::iter::once(if h.kind == Kind::List {
+        object::list_range(slot, name, h.generation)
+    } else {
+        object::field_range(slot, name, h.generation)
+    })
+    .chain((h.kind == Kind::ZSet).then(|| object::order_range(slot, name, h.generation)))
 }
 
 impl Store {

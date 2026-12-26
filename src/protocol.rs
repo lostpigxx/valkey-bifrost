@@ -1,5 +1,7 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
 mod hash;
+mod list;
+pub use list::ListOp;
 mod score;
 pub use score::Score;
 mod set;
@@ -86,6 +88,7 @@ pub enum Operation {
     Hash(HashOp),
     Members(SetOp),
     Sorted(ZOp),
+    List(ListOp),
     Type,
     Get,
     MGet(Vec<Vec<u8>>),
@@ -411,7 +414,7 @@ impl Request {
             {
                 Operation::Members(SetOp::parse(cmd, tail)?)
             }
-            _ => return Err(Error::Arguments),
+            _ => Operation::List(ListOp::parse(cmd, tail)?),
         };
         Ok(Self {
             slot,
@@ -421,6 +424,9 @@ impl Request {
     }
 
     pub fn is_read(&self) -> bool {
+        if let Operation::List(op) = &self.op {
+            return op.is_read();
+        }
         if let Operation::Sorted(op) = &self.op {
             return op.is_read();
         }
