@@ -25,7 +25,7 @@ static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return submit(ctx, argv, argc, 1);
 }
 
-// SINTERCARD starts with numkeys. Do not route on the count or LIMIT.
+// Dynamic read commands start with numkeys. Never route on a count or option.
 static int intercard(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     long long n;
     int positions = ValkeyModule_IsKeysPositionRequest(ctx);
@@ -37,6 +37,20 @@ static int intercard(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) 
         return VALKEYMODULE_OK;
     }
     return submit(ctx, argv, argc, 2);
+}
+
+static int zstore(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    long long n;
+    int positions = ValkeyModule_IsKeysPositionRequest(ctx);
+    if (argc < 4 || ValkeyModule_StringToLongLong(argv[2], &n) || n < 1 ||
+        n > 16 || argc < n + 3)
+        return positions ? VALKEYMODULE_OK : ValkeyModule_WrongArity(ctx);
+    if (positions) {
+        ValkeyModule_KeyAtPos(ctx, 1);
+        for (int i = 3; i < n + 3; i++) ValkeyModule_KeyAtPos(ctx, i);
+        return VALKEYMODULE_OK;
+    }
+    return submit(ctx, argv, argc, 1);
 }
 
 static int reply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
@@ -124,6 +138,16 @@ int bf_register(void *ctx, int fd) {
     const char *algebra[] = {"br.sunion", "br.sinter", "br.sdiff", NULL};
     for (int i = 0; algebra[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, algebra[i], command, "readonly blocking deny-script", 1, -1, 1))
+            return VALKEYMODULE_ERR;
+    const char *zreads[] = {"br.zunion", "br.zinter", "br.zdiff", "br.zintercard", NULL};
+    for (int i = 0; zreads[i]; i++)
+        if (ValkeyModule_CreateCommand(ctx, zreads[i], intercard,
+                                      "readonly blocking deny-script getkeys-api", 0, 0, 0))
+            return VALKEYMODULE_ERR;
+    const char *zstores[] = {"br.zunionstore", "br.zinterstore", "br.zdiffstore", NULL};
+    for (int i = 0; zstores[i]; i++)
+        if (ValkeyModule_CreateCommand(ctx, zstores[i], zstore,
+                                      "write blocking deny-script getkeys-api", 0, 0, 0))
             return VALKEYMODULE_ERR;
     return ValkeyModule_CreateCommand(ctx, "br.smove", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.sintercard", intercard,

@@ -5,7 +5,7 @@ pub use score::Score;
 mod set;
 mod zset;
 pub use set::{Algebra, SetOp};
-pub use zset::ZOp;
+pub use zset::{Calculation, ZOp};
 mod scan;
 pub use hash::{HashOp, MAX_FIELD};
 pub use scan::Scan;
@@ -324,6 +324,18 @@ impl Request {
         }
         if key.len() > MAX_KEY {
             return Err(Error::TooLarge);
+        }
+        if let Some(calc) = Calculation::parse(cmd, slot, &args[1..])? {
+            let name = if calc.store {
+                key.to_vec()
+            } else {
+                calc.keys[0].clone()
+            };
+            return Ok(Self {
+                key: name,
+                slot,
+                op: Operation::Sorted(ZOp::Combine(Box::new(calc))),
+            });
         }
         if let Some(op) = SetOp::algebra(cmd, slot, &args[1..])? {
             let first = if cmd.eq_ignore_ascii_case(b"BR.SINTERCARD") {

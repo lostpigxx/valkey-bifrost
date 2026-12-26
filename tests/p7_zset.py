@@ -154,5 +154,41 @@ def scan_trim(c, port):
     assert c("BR.ZREMRANGEBYSCORE", K, "-inf", 0) == 2
     assert c("BR.TYPE", K) == "none"
 
+def algebra(c, port):
+    for prefix in ("", "BR."):
+        assert c(prefix+"ZADD", A, -2, F, 3, "a", 4, "") == 3
+        assert c(prefix+"SADD", B, "", F, "b") == 3
+    for op in ["ZUNION", "ZINTER", "ZDIFF", "ZINTERCARD"]:
+        for args in [(2, A, B), (3, A, B, A), (1, B), (2, K, A)]:
+            flags = [()] if op == "ZINTERCARD" else [(), ("WITHSCORES",)]
+            if op == "ZINTERCARD":
+                flags.append(("LIMIT", 1))
+            if op in ("ZUNION", "ZINTER"):
+                for agg in ("SUM", "MAX", "MIN"):
+                    flags.append(("WEIGHTS", *[-1, 2, 3][:args[0]], "AGGREGATE", agg, "WITHSCORES"))
+            for tail in flags:
+                actual = c("BR."+op, *args, *tail)
+                expected = c(op, *args, *tail)
+                assert actual == expected, (op, args, tail, actual, expected)
+        assert c("BR."+op, 2, A, "different").startswith("-CROSSSLOT")
+    assert c("COMMAND", "GETKEYS", "BR.ZUNION", 2, A, B, "WEIGHTS", 2, 3) == [A, B]
+    for op in ["ZUNIONSTORE", "ZINTERSTORE", "ZDIFFSTORE"]:
+        assert c("COMMAND", "GETKEYS", "BR."+op, K, 2, A, B) == [K, A, B]
+        assert c("BR."+op, "other", 2, A, B).startswith("-CROSSSLOT")
+        assert c("BR."+op, K, 2, A, B) == c(op, K, 2, A, B)
+        assert c("BR.ZRANGE", K, 0, -1, "WITHSCORES") == c("ZRANGE", K, 0, -1, "WITHSCORES")
+    assert c("BR.SET", K, "original", "PX", 60000) == "OK"
+    for args in [(2, A, K), (2, A, B, "WEIGHTS", 1, "NaN"), (1, A, "WITHSCORES")]:
+        assert c("BR.ZUNIONSTORE", K, *args).startswith(("-ERR", "-WRONGTYPE"))
+        assert c("BR.GET", K) == b"original" and c("BR.PTTL", K) > 0
+    assert c("BR.PEXPIRE", A, 60000) == 1
+    assert c("BR.ZUNIONSTORE", A, 2, A, B, "WEIGHTS", 2, 3) == 4
+    assert c("BR.ZMSCORE", A, F, "", "a", "b") == [b"-1", b"11", b"6", b"3"]
+    assert c("BR.PTTL", A) == -1
+    assert c("BR.ZDIFFSTORE", K, 2, A, A) == 0 and c("BR.TYPE", K) == "none"
+    for key in [A, B, K]:
+        c("DEL", key)
+        c("BR.DEL", key)
+
 if __name__ == "__main__":
-    run(basic, options, ranges, increments, scan_trim)
+    run(basic, options, ranges, increments, scan_trim, algebra)

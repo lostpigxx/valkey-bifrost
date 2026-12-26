@@ -1,6 +1,6 @@
 //! Each active member has exactly one score and one reverse entry.
 use super::*;
-use crate::protocol::{Score, MAX_FIELD};
+use crate::protocol::{Algebra, Calculation, Score, MAX_FIELD};
 use std::collections::BTreeMap;
 
 type Scores = BTreeMap<Vec<u8>, Score>;
@@ -12,10 +12,10 @@ fn ordered(scores: Scores) -> Vec<(Vec<u8>, Score)> {
 }
 
 impl Plan<'_> {
-    fn zheader(&self, name: &[u8]) -> Result<Option<Header>> {
+    fn zheader(&self, name: &[u8], mixed: bool) -> Result<Option<Header>> {
         match self.header(name)? {
             Some(h) if !h.live(self.now) => Ok(None),
-            Some(h) if h.kind == Kind::ZSet => Ok(Some(h)),
+            Some(h) if h.kind == Kind::ZSet || mixed && h.kind == Kind::Set => Ok(Some(h)),
             Some(_) => Err(Error::WrongType),
             None => {
                 if let Some(raw) = self.view.get(&data_key(self.slot, name)) {
@@ -40,6 +40,14 @@ impl Plan<'_> {
                 if member.len() > MAX_FIELD {
                     return Err(Error::Corrupt);
                 }
+                if h.kind == Kind::Set {
+                    if !v.is_empty() {
+                        return Err(Error::Corrupt);
+                    }
+                    bytes += member.len();
+                    scores.insert(member.to_vec(), Score::new(1.)?);
+                    continue;
+                }
                 let score = Score::decode(v)?;
                 let index = object::order_key(self.slot, name, h.generation, score, member);
                 if self.view.get(&index).map(Vec::as_slice) != Some(&[]) {
@@ -51,7 +59,9 @@ impl Plan<'_> {
                 reverse += 1;
             }
         }
-        if bytes != h.bytes as usize || scores.len() != h.count as usize || reverse != scores.len()
+        if bytes != h.bytes as usize
+            || scores.len() != h.count as usize
+            || reverse != if h.kind == Kind::Set { 0 } else { scores.len() }
         {
             return Err(Error::Corrupt);
         }
@@ -101,6 +111,56 @@ impl Plan<'_> {
         )
     }
 
+    fn combine(&mut self, name: &[u8], calc: &Calculation) -> Result<Reply> {
+        // Retain duplicate operands with their own weights. Validate even
+        // sources that cannot contribute after an empty intersection.
+        let mut inputs = Vec::new();
+        for (i, key) in calc.keys.iter().enumerate() {
+            inputs.push((i, self.scores(key, self.zheader(key, true)?)?));
+        }
+        if !matches!(calc.op, Algebra::Difference) {
+            inputs.sort_by_key(|(_, v)| v.len());
+        }
+        let mut result = Scores::new();
+        for (pos, (i, input)) in inputs.into_iter().enumerate() {
+            match calc.op {
+                Algebra::Difference if pos > 0 => result.retain(|m, _| !input.contains_key(m)),
+                Algebra::Intersect | Algebra::Count(_) if pos > 0 => {
+                    result.retain(|m, _| input.contains_key(m));
+                    for (m, score) in &mut result {
+                        *score = calc.combine(i, input[m], Some(*score))?;
+                    }
+                }
+                _ => {
+                    for (m, s) in input {
+                        let score = calc.combine(i, s, result.get(&m).copied())?;
+                        result.insert(m, score);
+                    }
+                }
+            }
+        }
+        let size = result.len();
+        if let Algebra::Count(limit) = calc.op {
+            return Ok(Reply::Number(
+                if limit == 0 { size } else { size.min(limit) } as i64,
+            ));
+        }
+        if !calc.store {
+            return Ok(Reply::Scored(ordered(result), calc.with));
+        }
+        if size == 0 {
+            return Ok(Reply::Number(self.replace(name, BTreeSet::new())?));
+        }
+        if self.header(name)?.is_none() {
+            if let Some(raw) = self.view.get(&data_key(self.slot, name)) {
+                Record::decode(raw.clone())?;
+            }
+        }
+        // New generation, including self-overwrite. No input TTL is copied.
+        self.update_scores(name, None, &Scores::new(), &result)?;
+        Ok(Reply::Number(size as i64))
+    }
+
     pub(super) fn sorted(mut self, req: &Request, op: &ZOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
         if let ZOp::Increment(_, _, Some(id)) = op {
@@ -112,9 +172,13 @@ impl Plan<'_> {
                 return Ok((reply, self.changes));
             }
         }
-        let header = self.zheader(name)?;
+        if let ZOp::Combine(calc) = op {
+            return Ok((self.combine(name, calc)?, self.changes));
+        }
+        let header = self.zheader(name, false)?;
         let scores = self.scores(name, header)?;
         let reply = match op {
+            ZOp::Combine(_) => return Err(Error::Arguments),
             ZOp::Range(range, with) => Reply::Scored(range.select(ordered(scores)), *with),
             ZOp::Count(range) => Reply::Number(range.select(ordered(scores)).len() as i64),
             ZOp::Rank(m, rev, with) => {
@@ -206,7 +270,10 @@ impl Store {
             apply_memory(&mut db, slot, changes)?;
             return Ok(reply);
         }
-        let names = BTreeSet::from([req.key.as_slice()]);
+        let mut names = BTreeSet::from([req.key.as_slice()]);
+        if let ZOp::Combine(calc) = op {
+            names.extend(calc.keys.iter().map(Vec::as_slice));
+        }
         if !op.is_read() {
             return self.write_collection(req, names).await;
         }
@@ -230,7 +297,9 @@ impl Store {
             .collect::<BTreeSet<_>>();
         let mut view = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
         for name in names {
-            let Some(h) = Plan::new(req, self.owner, &view, now).zheader(name)? else {
+            let Some(h) = Plan::new(req, self.owner, &view, now)
+                .zheader(name, matches!(op, ZOp::Combine(_)))?
+            else {
                 continue;
             };
             for range in ranges(slot, name, h) {

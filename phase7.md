@@ -27,3 +27,7 @@
 ## P7.5 ZSCAN 版本游标与原子范围删除
 
 - `tests/p7_zset.py` 的 scan_trim 通过内存和跨 Region TiKV。RESP2/3 的游标、成员和分数字符串均验证。覆盖 MATCH、分页无重漏、更新后拒绝旧游标、开闭区间、负排名、空范围和删空后类型消失。
+
+## P7.6 同槽 ZSet 集合运算与原子 STORE
+
+- `tests/p7_zset.py` 的 algebra 在两后端对照原生通过。ZUNION、ZINTER、ZDIFF、ZINTERCARD 和三个 STORE，Set 隐式分数 1，重复源的独立权重，SUM/MIN/MAX，LIMIT，动态键位置，跨槽拒绝和目标与源重叠。错误时保留目标值和 TTL，成功替换清 TTL，空输出删除目标。

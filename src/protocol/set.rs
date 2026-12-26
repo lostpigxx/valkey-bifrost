@@ -33,7 +33,7 @@ pub(super) fn member(raw: &[u8]) -> Result<Vec<u8>> {
     Ok(raw.to_vec())
 }
 
-fn source_keys(slot: u16, keys: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
+pub(super) fn source_keys(slot: u16, keys: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
     if !(1..=16).contains(&keys.len()) {
         return Err(Error::Arguments);
     }

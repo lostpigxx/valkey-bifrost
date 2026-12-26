@@ -172,7 +172,7 @@ impl Plan<'_> {
 
     // Publish a new generation even when the destination is also a source.
     // Only the destination loses its TTL. Empty results remove it entirely.
-    fn replace(&mut self, name: &[u8], result: BTreeSet<Vec<u8>>) -> Result<i64> {
+    pub(super) fn replace(&mut self, name: &[u8], result: BTreeSet<Vec<u8>>) -> Result<i64> {
         if result.len() > MAX_FIELDS {
             return Err(Error::TooLarge);
         }

@@ -10,6 +10,7 @@ pub enum ZOp {
     Increment(Score, Vec<u8>, Option<RequestId>),
     Scan(Scan),
     Trim(Window),
+    Combine(Box<Calculation>),
     Card,
     Score(Vec<u8>),
     Many(Vec<Vec<u8>>),
@@ -84,6 +85,9 @@ impl ZOp {
         })
     }
     pub(crate) fn is_read(&self) -> bool {
+        if let Self::Combine(calc) = self {
+            return !calc.store;
+        }
         !matches!(
             self,
             Self::Add(..) | Self::Trim(_) | Self::Remove(_) | Self::Increment(..)
@@ -253,5 +257,123 @@ impl Window {
             .take(self.take)
             .map(|(_, item)| item)
             .collect()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Aggregate {
+    Sum,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Calculation {
+    pub(crate) op: Algebra,
+    pub(crate) store: bool,
+    pub(crate) keys: Vec<Vec<u8>>,
+    pub(crate) with: bool,
+    weights: Vec<Score>,
+    aggregate: Aggregate,
+}
+
+impl Calculation {
+    pub(super) fn parse(cmd: &[u8], slot: u16, mut args: &[&[u8]]) -> Result<Option<Self>> {
+        if cmd.len() > 16
+            || !cmd
+                .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"BR.Z"))
+        {
+            return Ok(None);
+        }
+        let cmd = cmd.to_ascii_uppercase();
+        let store = cmd.ends_with(b"STORE");
+        let op = match cmd.as_slice() {
+            b"BR.ZUNION" | b"BR.ZUNIONSTORE" => Algebra::Union,
+            b"BR.ZINTER" | b"BR.ZINTERSTORE" => Algebra::Intersect,
+            b"BR.ZDIFF" | b"BR.ZDIFFSTORE" => Algebra::Difference,
+            b"BR.ZINTERCARD" => Algebra::Count(0),
+            _ => return Ok(None),
+        };
+        if store {
+            if key_slot(args[0]) != slot {
+                return Err(Error::CrossSlot);
+            }
+            args = &args[1..];
+        }
+        let [count, tail @ ..] = args else {
+            return Err(Error::Arguments);
+        };
+        let n = usize::try_from(integer(count)?).map_err(|_| Error::Arguments)?;
+        if !(1..=16).contains(&n) || n > tail.len() {
+            return Err(Error::Arguments);
+        }
+        let (keys, mut flags) = tail.split_at(n);
+        let mut calc = Self {
+            keys: set::source_keys(slot, keys)?,
+            store,
+            op,
+            with: false,
+            weights: vec![Score::new(1.)?; n],
+            aggregate: Aggregate::Sum,
+        };
+        let weighted = matches!(calc.op, Algebra::Union | Algebra::Intersect);
+        while let [tag, rest @ ..] = flags {
+            flags = rest;
+            if weighted && tag.eq_ignore_ascii_case(b"WEIGHTS") && rest.len() >= n {
+                calc.weights = rest[..n]
+                    .iter()
+                    .map(|s| Score::parse(s))
+                    .collect::<Result<_>>()?;
+                flags = &rest[n..];
+            } else if weighted && tag.eq_ignore_ascii_case(b"AGGREGATE") {
+                let [method, tail @ ..] = rest else {
+                    return Err(Error::Arguments);
+                };
+                calc.aggregate = if method.eq_ignore_ascii_case(b"SUM") {
+                    Aggregate::Sum
+                } else if method.eq_ignore_ascii_case(b"MIN") {
+                    Aggregate::Min
+                } else if method.eq_ignore_ascii_case(b"MAX") {
+                    Aggregate::Max
+                } else {
+                    return Err(Error::Arguments);
+                };
+                flags = tail;
+            } else if matches!(calc.op, Algebra::Count(_)) && tag.eq_ignore_ascii_case(b"LIMIT") {
+                let [limit, tail @ ..] = rest else {
+                    return Err(Error::Arguments);
+                };
+                calc.op =
+                    Algebra::Count(usize::try_from(integer(limit)?).map_err(|_| Error::Arguments)?);
+                flags = tail;
+            } else if !store
+                && !matches!(calc.op, Algebra::Count(_))
+                && tag.eq_ignore_ascii_case(b"WITHSCORES")
+            {
+                calc.with = true;
+            } else {
+                return Err(Error::Arguments);
+            }
+        }
+        Ok(Some(calc))
+    }
+
+    // Valkey maps undefined weighted products and sums to zero. Increments
+    // reject NaN instead. No NaN is ever encodable in either index.
+    pub(crate) fn combine(&self, i: usize, value: Score, old: Option<Score>) -> Result<Score> {
+        let product = self.weights[i].value() * value.value();
+        let weighted = Score::new(if product.is_nan() { 0. } else { product })?;
+        let Some(previous) = old else {
+            return Ok(weighted);
+        };
+        Ok(match self.aggregate {
+            Aggregate::Sum => {
+                let sum = previous.value() + weighted.value();
+                Score::new(if sum.is_nan() { 0. } else { sum })?
+            }
+            Aggregate::Min => previous.min(weighted),
+            Aggregate::Max => previous.max(weighted),
+        })
     }
 }
