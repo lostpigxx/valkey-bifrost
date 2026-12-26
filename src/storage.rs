@@ -13,7 +13,6 @@ mod collection;
 mod cross;
 mod hash;
 mod metrics;
-mod multi;
 mod object;
 mod receipt;
 mod string;
@@ -257,8 +256,7 @@ impl Store {
             Operation::List(op, _) => return self.list(&req, op).await,
             Operation::Sorted(op) => return self.sorted(&req, op).await,
             Operation::Members(op) => return self.members(&req, op).await,
-            Operation::MGet(keys) => return self.mget(req.slot, keys).await,
-            Operation::MSet(pairs) => return self.mset(&req, pairs).await,
+            Operation::MGet(_) | Operation::MSet(_) => return self.whole(&req).await,
             _ => {}
         }
         let id = stripe(&req.key);

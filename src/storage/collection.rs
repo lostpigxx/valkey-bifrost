@@ -3,6 +3,7 @@ use super::object::{self, header_key, Header, Kind, Updates, MAX_FIELDS};
 use super::*;
 use crate::protocol::{SetOp, ZOp};
 use std::collections::BTreeSet;
+mod keys;
 mod list;
 mod set;
 mod zset;
@@ -195,6 +196,7 @@ async fn locked_plan(
             }
             Operation::Sorted(op) => p.sorted(req, op)?,
             Operation::List(op, _) => p.list(req, op)?,
+            Operation::MSet(_) => p.whole(req)?,
             _ => return Err(Error::Arguments),
         };
         let keys: Vec<_> = plan
@@ -271,7 +273,7 @@ impl Store {
                     )
                     .await?;
                 }
-            } else {
+            } else if !matches!(req.op, Operation::MSet(_)) {
                 lock_sources(client, &mut tx, &mut view, req, self.owner, names).await?;
             }
             let (reply, changes) = locked_plan(client, &mut tx, &view, self.owner, req).await?;
