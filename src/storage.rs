@@ -571,7 +571,11 @@ async fn lock_set(
             })
             .await;
         match locked {
-            Ok(values) => return Ok((tx, values)),
+            Ok(values) => {
+                #[cfg(feature = "fault-injection")]
+                tikv_client::test_gate::pause("locked").await;
+                return Ok((tx, values));
+            }
             Err(e) => {
                 let kind = metrics.classify(&e);
                 metrics.rollback(&mut tx).await?;
@@ -602,6 +606,8 @@ fn confirmed<T>(outcome: tikv_client::Result<Option<T>>) -> Result<()> {
 async fn finish<T>(metrics: &Metrics, mut tx: Transaction, staged: Result<T>) -> Result<T> {
     match staged {
         Ok(reply) => {
+            #[cfg(feature = "fault-injection")]
+            tikv_client::test_gate::pause("staged").await;
             // Never resubmit an increment on a missing commit acknowledgement.
             metrics.commit(&mut tx).await?;
             Ok(reply)

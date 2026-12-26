@@ -93,6 +93,9 @@
 #![allow(clippy::field_reassign_with_default)]
 
 pub mod backoff;
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub mod test_gate;
 #[doc(hidden)]
 pub mod raw;
 pub mod request;

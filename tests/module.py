@@ -66,14 +66,14 @@ class Client:
 
 
 @contextmanager
-def valkey(*options, port=None, cluster=False, with_process=False):
+def valkey(*options, port=None, cluster=False, with_process=False, env=None):
     port = port or ports(1)[0]
     cmd = ["valkey-server", "--bind", HOST, "--port", str(port), "--save", "",
            "--appendonly", "no", "--io-threads", "4", "--enable-module-command", "local"]
     if cluster:
         cmd += ["--cluster-enabled", "yes", "--cluster-config-file", "nodes.conf"]
     cmd += ["--loadmodule", str(MODULE), *options]
-    with server(cmd) as proc:
+    with server(cmd, env=env) as proc:
         def ready():
             with Client(port) as c:
                 return c("PING") == "PONG" and f"process_id:{proc.pid}\r\n".encode() in c("INFO", "server")

@@ -9,6 +9,13 @@ description = "Valkey String commands backed by TiKV transactions"
 name = "bifrost"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+fault-injection = ["tikv-client/fault-injection"]
+
+[profile.fault]
+inherits = "dev"
+debug = 0
+
 [dependencies]
 tikv-client = { path = "vendor/tikv-client", version = "=0.4.0", default-features = false }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }

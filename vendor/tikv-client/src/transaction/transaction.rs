@@ -601,7 +601,9 @@ impl<PdC: PdClient> Transaction<PdC> {
             .map(|m| m.encode_keyspace(self.keyspace, KeyMode::Txn))
             .collect();
         if !self.is_pessimistic()
-            || !mutations.iter().all(|m| self.buffer.has_pessimistic_lock(m.key()))
+            || !mutations
+                .iter()
+                .all(|m| self.buffer.has_pessimistic_lock(m.key()))
         {
             return Err(Error::StringError("missing pessimistic lock".into()));
         }
@@ -1338,8 +1340,13 @@ impl<PdC: PdClient> Committer<PdC> {
         // If we didn't use 1pc, prewrite will set `try_one_pc` to false.
         if self.options.try_one_pc {
             stats.one_pc = true;
+            #[cfg(feature = "fault-injection")]
+            crate::test_gate::pause("one_pc").await;
             return Ok(min_commit_ts);
         }
+
+        #[cfg(feature = "fault-injection")]
+        crate::test_gate::pause("prewritten").await;
 
         let commit_ts = if self.options.async_commit {
             // FIXME: min_commit_ts == 0 => fallback to normal 2PC
@@ -1359,6 +1366,8 @@ impl<PdC: PdClient> Committer<PdC> {
                 }
             }
         };
+        #[cfg(feature = "fault-injection")]
+        crate::test_gate::pause("primary").await;
         tokio::spawn(self.commit_secondary(commit_ts.clone()).map(|res| {
             if let Err(e) = res {
                 log::warn!("Failed to commit secondary keys: {}", e);
@@ -1468,6 +1477,12 @@ impl<PdC: PdClient> Committer<PdC> {
             })
             .await?;
 
+        // Suppress a successful primary RPC result before the committer sees it.
+        #[cfg(feature = "fault-injection")]
+        if crate::test_gate::pause("lost_ack").await {
+            self.undetermined = true;
+            return Err(Error::StringError("test: lost primary response".into()));
+        }
         Ok(commit_version)
     }
 
@@ -1558,6 +1573,22 @@ impl<PdC: PdClient> Committer<PdC> {
                 .map(|m| m.key.into())
                 .filter(|key| &primary_key != key);
             new_commit_request(keys, start_version.clone(), commit_version)
+        };
+        #[cfg(feature = "fault-injection")]
+        let req = if crate::test_gate::selected("partial") && req.keys.len() > 1 {
+            let mut rest = req;
+            let mut first = rest.clone();
+            first.keys = vec![rest.keys.remove(0)];
+            PlanBuilder::new(self.rpc.clone(), self.keyspace, first)
+                .retry_multi_region(self.options.retry_options.region_backoff.clone())
+                .extract_error()
+                .plan()
+                .execute()
+                .await?;
+            crate::test_gate::pause("partial").await;
+            rest
+        } else {
+            req
         };
         let plan = PlanBuilder::new(self.rpc, self.keyspace, req)
             .resolve_lock(

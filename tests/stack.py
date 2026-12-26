@@ -38,11 +38,11 @@ def wait(condition, process=None, timeout=30):
 
 
 @contextlib.contextmanager
-def server(command):
+def server(command, *, env=None):
     with tempfile.TemporaryDirectory(prefix="bifrost-") as tmp:
         log = Path(tmp) / "test.log"
         with log.open("wb") as out:
-            proc = subprocess.Popen(command, cwd=tmp, stdout=out, stderr=subprocess.STDOUT)
+            proc = subprocess.Popen(command, cwd=tmp, stdout=out, stderr=subprocess.STDOUT, env=env)
             try:
                 yield proc
             except BaseException:
