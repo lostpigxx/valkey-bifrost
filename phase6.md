@@ -51,3 +51,7 @@ BR.SMOVE source destination member [ID deadline_ms:nonce] 与 INCRBY、HINCRBY �
 备份沿用 [01,06) 范围，含 Set 或 SMOVE 结果使用 BFRST003，兼容 BFRST001/002。校验标记与头部类型、代次、计数、成员空值和转移结果的目标槽。升级前停流、排空并备份，统一替换模块和工具。回退须恢复旧备份并核对后续写入，禁止混部。
 
 本机 `python3 tests/p6_set.py`、`tests/receipts.py`、`tests/p5_hash.py` 双后端通过，含 12 路同 ID、零结果、删除后重试和跨命令冲突。故障构建 `python3 tests/p6_restore.py` 通过，覆盖旧备份升级、仅有转移记录、到期回收、旧进程及重启后拒绝访问、15 份重新计算 CRC 的损坏输入、跨集群导入丢失确认后的逐字节核验与续写。
+
+### 分区版本耗尽回归
+
+`python3 tests/p6_revision.py` 在独立 TiKV 导入最后一次可写的分区版本。首次 SMOVE 将 0 与版本上限一同提交，修复前 BR.RESULT 可读但原 ID 重试错误返回溢出。原因是预留可能用到的新代次早于结果查询。修复后只为可生成的代次取锁，直到确需修改时才拒绝版本溢出。Hash 同步处理，避免错误覆盖跨命令的 IDCONFLICT。原 ID 重试、跨命令冲突、空删除和拒绝实际新写入的测试均通过。

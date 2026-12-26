@@ -100,6 +100,43 @@ impl<'a> Plan<'a> {
         }
     }
 
+    fn locks(
+        &self,
+        req: &Request,
+        op: &SetOp,
+        names: &BTreeSet<&[u8]>,
+    ) -> Result<BTreeSet<Vec<u8>>> {
+        let mut keys = BTreeSet::new();
+        if let SetOp::Move { id: Some(id), .. } = op {
+            keys.insert(receipt::key(self.slot, &req.key, id));
+        }
+        for &name in names {
+            let h = self.header(name)?;
+            // Only an insertion can need a new generation. For colliding
+            // stripes a real move advances the source first. An exhausted
+            // counter prevents a mutation in advance(), never a receipt hit.
+            let advance = match op {
+                SetOp::Add(_) => Some(1),
+                SetOp::Move { dest, .. } if name == dest && name != req.key => {
+                    Some(1 + u64::from(stripe(name) == stripe(&req.key)))
+                }
+                _ => None,
+            };
+            let next = if h.is_none_or(|h| h.expires != 0) {
+                let revision = self.state(name)?.revision;
+                advance.and_then(|n| revision.checked_add(n))
+            } else {
+                None
+            };
+            for generation in h.map(|h| h.generation).into_iter().chain(next) {
+                for member in op.members() {
+                    keys.insert(member_key(self.slot, name, generation, member));
+                }
+            }
+        }
+        Ok(keys)
+    }
+
     // Two distinct keys can share a stripe. Never overwrite a previous
     // advance in this plan with the revision from the original view.
     fn advance(&mut self, name: &[u8]) -> Result<u64> {
@@ -556,41 +593,16 @@ impl Store {
             view.extend(by_key(
                 tx.batch_get_for_update(heads).await.map_err(unavailable)?,
             ));
-            let mut keys = BTreeSet::new();
-            if let SetOp::Move{id:Some(id),..}=op {
-                keys.insert(receipt::key(slot,&req.key,id));
-            }
-            let plan = Plan::new(req, self.owner, &view, 0);
-            for name in names {
-                let h = plan.header(name)?;
-                for m in op.members() {
-                    if let Some(h) = h {
-                        keys.insert(member_key(slot, name, h.generation, m));
-                    }
-                    if h.is_none_or(|h| h.expires != 0) {
-                        let next = plan
-                            .state(name)?
-                            .revision
-                            .checked_add(1)
-                            .ok_or(Error::Overflow)?;
-                        keys.insert(member_key(slot, name, next, m));
-                        // Removing the source can advance the destination's
-                        // stripe before creating a new destination.
-                        if matches!(op,SetOp::Move{dest,..} if name==dest && name!=req.key && stripe(name)==stripe(&req.key)) {
-                            keys.insert(member_key(slot,name,next.checked_add(1).ok_or(Error::Overflow)?,m));
-                        }
-                    }
-                }
-            }
+            let keys = Plan::new(req, self.owner, &view, 0).locks(req, op, &names)?;
             if !keys.is_empty() {
                 view.extend(by_key(
                     tx.batch_get_for_update(keys).await.map_err(unavailable)?,
                 ));
             }
-            if let SetOp::Store(_,sources)=op {
-                lock_sources(client,&mut tx,&mut view,req,self.owner,sources).await?;
+            if let SetOp::Store(_, sources) = op {
+                lock_sources(client, &mut tx, &mut view, req, self.owner, sources).await?;
             }
-            let (reply,changes)=locked_plan(client,&mut tx,&view,self.owner,req,op).await?;
+            let (reply, changes) = locked_plan(client, &mut tx, &view, self.owner, req, op).await?;
             if changes.is_empty() {
                 return Ok((reply, false));
             }

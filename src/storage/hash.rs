@@ -150,14 +150,18 @@ fn change(
     values: &Map,
 ) -> Result<(Reply, Updates)> {
     let mut changes = Updates::new();
-    let next = state.revision.checked_add(1).ok_or(Error::Overflow)?;
-    let mut h = old.unwrap_or(Header {
-        kind: Kind::Hash,
-        generation: next,
-        expires: 0,
-        count: 0,
-        bytes: 0,
-    });
+    let next = state.revision.checked_add(1);
+    let mut h = match old {
+        Some(h) => h,
+        None if matches!(op, HashOp::Delete(_)) => return Ok((Reply::Number(0), changes)),
+        None => Header {
+            kind: Kind::Hash,
+            generation: next.ok_or(Error::Overflow)?,
+            expires: 0,
+            count: 0,
+            bytes: 0,
+        },
+    };
     let mut affected = 0;
     let mut count = h.count as i64;
     let mut bytes = h.bytes as i64;
@@ -219,7 +223,7 @@ fn change(
     }
     h.count = count as u32;
     h.bytes = bytes as u32;
-    state.revision = next;
+    state.revision = next.ok_or(Error::Overflow)?;
     changes.insert(stripe_key(req.slot, stripe(&req.key)), Some(state.encode()));
     changes.insert(
         data_key(req.slot, &req.key),
@@ -288,11 +292,9 @@ pub(super) async fn write(
             keys.push(field_key(req, h.generation, f));
         }
         if h.is_none_or(|v| v.expires != 0) {
-            keys.push(field_key(
-                req,
-                state.revision.checked_add(1).ok_or(Error::Overflow)?,
-                f,
-            ));
+            if let Some(next) = state.revision.checked_add(1) {
+                keys.push(field_key(req, next, f));
+            }
         }
     }
     let receipt_key = receipt::write_key(req);
@@ -300,7 +302,11 @@ pub(super) async fn write(
         keys.push(k.clone());
     }
     keys.sort_unstable();
-    let values = by_key(tx.batch_get_for_update(keys).await.map_err(unavailable)?);
+    let values = if keys.is_empty() {
+        Map::new()
+    } else {
+        by_key(tx.batch_get_for_update(keys).await.map_err(unavailable)?)
+    };
     let now = client
         .current_timestamp()
         .await
