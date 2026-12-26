@@ -3,6 +3,7 @@
 use crate::protocol::{Error, Operation, Reply, Request, Result};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 use tokio::sync::oneshot;
 
 const LIMIT: usize = 64;
@@ -14,6 +15,7 @@ enum Signal {
 }
 
 struct Waiter {
+    queued: Instant,
     id: u64,
     increment: Option<(Vec<u8>, i64)>,
     send: oneshot::Sender<Signal>,
@@ -36,7 +38,7 @@ pub(crate) struct Ticket {
 
 pub struct Batch {
     pub(crate) ticket: Arc<Ticket>,
-    followers: Vec<(i64, oneshot::Sender<Signal>)>,
+    followers: Vec<(i64, oneshot::Sender<Signal>, Instant)>,
 }
 
 pub enum Admission {
@@ -67,6 +69,7 @@ impl Lane {
         };
         let (send, recv) = oneshot::channel();
         q.waiting.push_back(Waiter {
+            queued: Instant::now(),
             id,
             increment,
             send,
@@ -95,7 +98,8 @@ impl Lane {
                         break;
                     }
                     let delta = *delta;
-                    followers.push((delta, q.waiting.pop_front().unwrap().send));
+                    let next = q.waiting.pop_front().unwrap();
+                    followers.push((delta, next.send, next.queued));
                 }
             }
         }
@@ -125,6 +129,10 @@ impl Drop for Ticket {
 }
 
 impl Batch {
+    pub fn follower_starts(&self) -> impl Iterator<Item = Instant> + '_ {
+        self.followers.iter().map(|f| f.2)
+    }
+
     pub fn deltas(&self) -> impl Iterator<Item = i64> + '_ {
         self.followers.iter().map(|f| f.0)
     }
@@ -135,13 +143,13 @@ impl Batch {
                 assert_eq!(replies.len(), 1 + self.followers.len());
                 let mut replies = replies.into_iter();
                 let first = replies.next().unwrap();
-                for ((_, send), reply) in self.followers.into_iter().zip(replies) {
+                for ((_, send, _), reply) in self.followers.into_iter().zip(replies) {
                     let _ = send.send(Signal::Done(reply));
                 }
                 first
             }
             Err(e) => {
-                for (_, send) in self.followers {
+                for (_, send, _) in self.followers {
                     let _ = send.send(Signal::Done(Err(e)));
                 }
                 Err(e)

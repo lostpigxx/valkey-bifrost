@@ -2,22 +2,60 @@
 //! authorize, or acknowledge a transaction. Timers count completed calls,
 //! including errors. A cancelled future supplies no elapsed sample.
 use super::*;
-use std::ffi::CStr;
+use std::ffi::{CStr, CString};
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::time::{Duration, Instant};
 use tikv_client::transaction::CommitStats;
 
+// Exclusive storage, cumulative export. Only INFO scans the buckets.
+const UPPER_US: [u64; 30] = [
+    1, 4, 16, 64, 125, 250, 500, 750, 1000, 1500, 2000, 3000, 4000, 5000, 6000, 8000, 10000, 12000,
+    15000, 20000, 25000, 30000, 40000, 50000, 75000, 100000, 250000, 500000, 1000000, 5000000,
+];
+
 #[derive(Default)]
 pub(super) struct Phase {
+    buckets: [AtomicU64; UPPER_US.len() + 1],
+    overflow_max: AtomicU64,
     calls: AtomicU64,
     ns: AtomicU64,
 }
 
 impl Phase {
     pub(super) fn record(&self, elapsed: Duration) {
+        let us = elapsed.as_nanos().div_ceil(1000) as u64;
+        let index = UPPER_US.partition_point(|limit| *limit < us);
+        if index == UPPER_US.len() {
+            self.overflow_max.fetch_max(us, Relaxed);
+        }
+        self.buckets[index].fetch_add(1, Relaxed);
         self.ns.fetch_add(elapsed.as_nanos() as u64, Relaxed);
         self.calls.fetch_add(1, Relaxed);
+    }
+
+    fn histogram(&self, prefix: &str, emit: &mut impl FnMut(&CStr, u64)) {
+        let mut total = 0;
+        let cumulative = self.buckets.each_ref().map(|n| {
+            total += n.load(Relaxed);
+            total
+        });
+        let rank = total - total / 100;
+        let mut p99 = 0;
+        for (i, count) in cumulative.into_iter().enumerate() {
+            let bound = UPPER_US.get(i);
+            let name = match bound {
+                Some(us) => format!("{prefix}_le_{us}us"),
+                None => format!("{prefix}_le_inf"),
+            };
+            emit(&CString::new(name).unwrap(), count);
+            if rank > 0 && count >= rank && p99 == 0 {
+                p99 = bound
+                    .copied()
+                    .unwrap_or_else(|| self.overflow_max.load(Relaxed));
+            }
+        }
+        emit(&CString::new(format!("{prefix}_p99_us")).unwrap(), p99);
     }
 
     pub(super) async fn time<F: Future>(&self, f: F) -> F::Output {
@@ -32,6 +70,8 @@ impl Phase {
 pub(super) struct Metrics {
     pub lane_wait: Phase,
     pub cross_wait: Phase,
+    pub lane_member_wait: Phase,
+    pub cross_member_wait: Phase,
     pub txn_begin: Phase,
     pub txn_lock: Phase,
     pub txn_clock: Phase,
@@ -119,6 +159,7 @@ impl Store {
             ($($field:ident),*) => {$(
                 emit(name!($field, "_calls"), m.$field.calls.load(Relaxed));
                 emit(name!($field, "_ns"), m.$field.ns.load(Relaxed));
+                m.$field.histogram(stringify!($field), &mut emit);
             )*};
         }
         macro_rules! counters {
@@ -126,8 +167,18 @@ impl Store {
                 emit(name!($field, ""), m.$field.load(Relaxed));
             )*};
         }
+        let (checks, resolutions, points) = self.reads.locks.counts();
+        emit(c"read_lock_checks", checks);
+        emit(c"read_lock_resolves", resolutions);
+        emit(c"read_lock_points", points);
+        let (waiting, age, relaxed) = self.cross.queue_stats();
+        emit(c"cross_waiting", waiting);
+        emit(c"cross_oldest_us", age);
+        emit(c"cross_relaxed", relaxed);
         phases!(
             lane_wait,
+            lane_member_wait,
+            cross_member_wait,
             cross_wait,
             txn_begin,
             txn_lock,
@@ -152,5 +203,36 @@ impl Store {
             cross_lock_splits,
             cross_cold_splits
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cumulative_buckets_include_boundary_and_use_nearest_rank() {
+        let phase = Phase::default();
+        let field = |name: &str| {
+            let mut found = None;
+            phase.histogram("x", &mut |key, value| {
+                if key.to_bytes() == name.as_bytes() {
+                    found = Some(value);
+                }
+            });
+            found.unwrap()
+        };
+        assert_eq!(field("x_p99_us"), 0);
+        for _ in 0..98 {
+            phase.record(Duration::from_micros(500));
+        }
+        phase.record(Duration::from_nanos(500001));
+        phase.record(Duration::from_secs(7));
+        assert_eq!(field("x_le_500us"), 98);
+        assert_eq!(field("x_le_750us"), 99);
+        assert_eq!(field("x_le_inf"), 100);
+        assert_eq!(field("x_p99_us"), 750);
+        phase.record(Duration::from_secs(6));
+        assert_eq!(field("x_p99_us"), 7000000);
     }
 }

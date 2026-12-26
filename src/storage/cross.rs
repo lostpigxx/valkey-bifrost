@@ -46,6 +46,7 @@ enum Outcome {
 }
 
 struct Member {
+    queued: Instant,
     meta: Vec<u8>,
     key: Vec<u8>,
     op: Operation,
@@ -75,7 +76,9 @@ pub(super) struct Pool {
     wait_us: AtomicU64,
     budget: Duration,
     hard: Semaphore,
-    pub(super) relaxed: AtomicU64,
+    relaxed: AtomicU64,
+    waiting: StdMutex<std::collections::BTreeSet<(Instant, u64)>>,
+    next_id: AtomicU64,
     slots: Semaphore,
     tail: StdMutex<Weak<Window>>,
     batches: AtomicU64,
@@ -86,7 +89,24 @@ pub(super) struct Pool {
     lose_ack: std::sync::atomic::AtomicBool,
 }
 
+// A cancelled leader must immediately disappear from the queue gauge.
+struct Waiting<'a>(&'a Pool, (Instant, u64));
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.0.waiting.lock().unwrap().remove(&self.1);
+    }
+}
+
 impl Pool {
+    pub(super) fn queue_stats(&self) -> (u64, u64, u64) {
+        let q = self.waiting.lock().unwrap();
+        let age = q
+            .first()
+            .map_or(0, |(start, _)| start.elapsed().as_micros() as u64);
+        (q.len() as u64, age, self.relaxed.load(Relaxed))
+    }
+
     pub(super) fn new(limit: usize) -> Self {
         Self {
             limit,
@@ -96,6 +116,8 @@ impl Pool {
             budget: Duration::from_millis(1),
             hard: Semaphore::new(MAX_PARALLEL),
             relaxed: 0.into(),
+            waiting: StdMutex::default(),
+            next_id: 0.into(),
             slots: Semaphore::new(UNITS as usize),
             tail: StdMutex::default(),
             batches: 0.into(),
@@ -145,6 +167,9 @@ impl Pool {
     async fn admit(&self, units: u32, start: Instant) -> AdmissionPermits<'_> {
         // Keep FIFO order at the hard limit, including after budget expiry.
         // Only the weighted wait is cancellable. No transaction exists yet.
+        let id = (start, self.next_id.fetch_add(1, Relaxed));
+        self.waiting.lock().unwrap().insert(id);
+        let _waiting = Waiting(self, id);
         let hard = self.hard.acquire().await.unwrap();
         let acquire = self.slots.acquire_many(units);
         let weight = if self.adaptive && !self.budget.is_zero() {
@@ -254,6 +279,7 @@ impl Store {
 
         let (send, recv) = oneshot::channel();
         let member = Member {
+            queued: Instant::now(),
             meta: meta.clone(),
             key: key.clone(),
             op: req.op.clone(),
@@ -264,7 +290,13 @@ impl Store {
             let start = Instant::now();
             let _permit = pool.admit(plan.units, start).await;
             let mut group = window.lock().unwrap().take().unwrap().members;
-            let elapsed = start.elapsed();
+            let sealed = Instant::now();
+            for member in &group {
+                self.metrics
+                    .cross_member_wait
+                    .record(sealed - member.queued);
+            }
+            let elapsed = sealed - start;
             self.metrics.cross_wait.record(elapsed);
             pool.observe_wait(elapsed.as_micros() as u64);
             group.retain(|m| !m.send.is_closed());
@@ -473,7 +505,7 @@ mod tests {
                     .is_err()
             );
             assert_eq!(pool.hard.available_permits(), MAX_PARALLEL);
-            assert_eq!(pool.relaxed.load(Relaxed), 0);
+            assert_eq!(pool.queue_stats(), (0, 0, 0));
             drop(held);
             assert!(pool.try_admit(3).is_some());
         }
@@ -522,6 +554,7 @@ mod tests {
                 panic!()
             };
             let member = Member {
+                queued: Instant::now(),
                 meta: stripe_key(slot, 0),
                 key: data_key(slot, &vec![0; crate::protocol::MAX_KEY]),
                 op: req.op,

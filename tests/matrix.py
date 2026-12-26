@@ -89,7 +89,29 @@ def trial(ctrl, port, case, backend, index, scale, split=False):
             assert diff["prewrite_responses"] >= 2 * committed, diff
         row["metrics"] = {k: v for k, v in diff.items() if k.startswith(
             ("txn_", "commit_", "prewrite_", "lock_", "cross_wait_", "lane_wait_",
-             "cross_lock_", "cross_cold_", "rollback_", "reused_", "unknown"))}
+             "cross_lock_", "cross_cold_", "rollback_", "reused_", "unknown",
+             "read_lock_", "cross_relaxed", "lane_member_", "cross_member_"))
+            and "_le_" not in k and not k.endswith("_p99_us")}
+        if "txn_commit_le_inf" in diff:
+            # Recompute the interval percentile. Never subtract two P99s.
+            assert diff["lane_member_wait_calls"] == result["write"]["n"]
+            assert diff["read_lock_points"] <= diff["read_lock_resolves"]
+            assert after["bifrost_cross_waiting"] == after["bifrost_cross_oldest_us"] == 0
+            row["stage_p99_us"] = {}
+            for name in diff:
+                if not name.endswith("_le_inf"):
+                    continue
+                prefix = name.removesuffix("_le_inf")
+                total = diff[name]
+                assert total == diff[prefix + "_calls"]
+                limits = sorted((int(k.removeprefix(prefix + "_le_")[:-2]), v)
+                                for k, v in diff.items()
+                                if k.startswith(prefix + "_le_") and k.endswith("us"))
+                counts = [0] + [n for _, n in limits] + [total]
+                assert limits and counts == sorted(counts)
+                if total:
+                    row["stage_p99_us"][prefix] = next(
+                        (us for us, n in limits if n >= total - total // 100), ">5000000")
     # Optional timing counters from an instrumented copy of the library.
     if diff.get("samples"):
         assert diff["samples"] == result["write"]["n"]

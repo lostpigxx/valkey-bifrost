@@ -340,7 +340,12 @@ impl Store {
             Admission::Finished(reply) => return reply,
             Admission::Lead(batch) => batch,
         };
-        self.metrics.lane_wait.record(waiting.elapsed());
+        let selected = std::time::Instant::now();
+        self.metrics.lane_wait.record(selected - waiting);
+        self.metrics.lane_member_wait.record(selected - waiting);
+        for queued in batch.follower_starts() {
+            self.metrics.lane_member_wait.record(selected - queued);
+        }
         let outcome = self.dispatch(client, req, meta, key, &batch).await;
         if let Ok(replies) = &outcome {
             self.grouped.fetch_add(
