@@ -223,5 +223,27 @@ def lifetime(c, port):
     assert c("BR.MSET", K, 8, A, 9) == "OK" and c("BR.MGET", K, A) == [b"8", b"9"]
     assert c("BR.DEL", K) == c("BR.DEL", A) == 1
 
+def pipeline(c, port):
+    from module import encode
+    ops = (("LPUSH", A, "", F), ("LINDEX", A, 0), ("LMOVE", A, B, "LEFT", "RIGHT"),
+           ("LPOP", A), ("RPOPLPUSH", B, A), ("LRANGE", A, 0, -1), ("RPOP", A, 1))
+    c.conn.sendall(b"".join(encode("BR."+cmd, *args) for cmd, *args in ops * 10))
+    assert [c.read() for _ in ops * 10] == [2, F, F, b"", F, [F], [F]] * 10
+    assert contents(c, A) == contents(c, B) == []
+
+def large_receipt(c, port):
+    from receipts import token
+    payload = bytes(range(256))*4
+    rid = token(120000)
+    for i in range(64):
+        assert c("BR.RPUSH", K, *([payload]*16)) == (i+1)*16
+    cmd = ("BR.RPOP", K, 1024, "ID", rid)
+    expected = [payload]*1024
+    assert c(*cmd) == expected and c("BR.TYPE", K) == "none"
+    assert c("BR.RPUSH", K, "keep") == 1
+    assert c("BR.RESULT", K, rid, "WITHSTATUS") == [b"COMMITTED", expected]
+    assert c(*cmd) == expected and contents(c) == [b"keep"]
+    assert c("BR.DEL", K) == 1
+
 if __name__ == "__main__":
-    run(basic, pop, edit, move, receipts, lifetime)
+    run(basic, pop, edit, move, receipts, lifetime, pipeline, large_receipt)

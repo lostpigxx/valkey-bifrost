@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md) 和 [Phase 7](phase7.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md) 和 [Phase 8](phase8.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -73,7 +73,7 @@ flowchart TB
 | `BR.DEL key` | `0` 或 `1` | 只有删除仍有效的记录才返回 1。返回 0 也可清掉已过期数据并推进版本 |
 | `BR.INCRBY key delta` | 更新后的有符号 64 位整数 | 缺失或过期按 0 开始，新值永久有效。已有有效键沿用原到期时间 |
 
-表中四条为基础形式。[Phase 3 扩展](phase3.md)增加递增请求 ID 和结果查询、条件 SET、期限管理、INCR/DECR、GETDEL/GETEX 与同槽多键操作。[Phase 5](phase5.md) 增加 BR.TYPE 与 Hash。[Phase 6](phase6.md) 增加 Set 和同槽集合运算。[Phase 7](phase7.md) 增加 ZSet 和槽内只读检查。键只对应一种活跃类型，TTL、DEL 和槽授权作用于整键。SET 和 MSET 可覆盖 Hash、Set 和 ZSet，MGET 对三者都返回空项。取值、字段和成员操作遇到活跃的错误类型时返回 WRONGTYPE。
+表中四条为基础形式。[Phase 3 扩展](phase3.md)增加递增请求 ID 和结果查询、条件 SET、期限管理、INCR/DECR、GETDEL/GETEX 与同槽多键操作。[Phase 5](phase5.md) 增加 BR.TYPE 与 Hash。[Phase 6](phase6.md) 增加 Set 和同槽集合运算。[Phase 7](phase7.md) 增加 ZSet 和槽内只读检查。[Phase 8](phase8.md) 增加 List、队列转移和带状态的结果查询。键只对应一种活跃类型，TTL、DEL 和槽授权作用于整键。SET 和 MSET 可覆盖 Hash、Set、ZSet 和 List，MGET 对四者都返回空项。取值、字段和成员操作遇到活跃的错误类型时返回 WRONGTYPE。
 
 键和值均允许二进制和空字节串，长度上限分别为 4 KiB 和 1 MiB。整数须为规范十进制，拒绝 `+1`、`01`、`-0`、多余空白和越界值。加法溢出、非整数和无效过期时间不会改变该命令的值或版本。
 
@@ -120,15 +120,18 @@ sequenceDiagram
 | --- | --- | --- | --- |
 | 槽根 | `01 || slot:u16` | `01 03 87` | `owner:u64 || epoch:u64 || base_revision:u64 || 02` |
 | 槽内分区 | `01 || slot:u16 || stripe:u8` | `01 03 87 c4` | `owner:u64 || epoch:u64 || revision:u64` |
-| String 或集合标记 | `02 || slot:u16 || key` | `02 03 87 || {demo}counter` | `expire_ms:u64 || payload` 或四字节 Hash 标记 `42 46 48 01`、Set 标记 `42 46 53 01` 或 ZSet 标记 `42 46 5a 01` |
+| String 或集合标记 | `02 || slot:u16 || key` | `02 03 87 || {demo}counter` | `expire_ms:u64 || payload` 或四字节 Hash 标记 `42 46 48 01`、Set 标记 `42 46 53 01`、ZSet 标记 `42 46 5a 01` 或 List 标记 `42 46 4c 01` |
 | 请求结果 | `03 || slot:u16 || len:u16 || key || deadline_ms:u64 || nonce` | [编码与判定](src/storage/receipt.rs) | `delta:i64 || result:i64`，HINCRBY 再追加 `field_len:u16 || field` |
-| 集合头部 | `04 || slot:u16 || key` | [编码与检查](src/storage/object.rs) | Hash 使用 `generation:u64 || expire_ms:u64 || count:u32 || bytes:u32`，Set 在其前加 `53` 字节，ZSet 加 `5a` 字节 |
+| 集合头部 | `04 || slot:u16 || key` | [编码与检查](src/storage/object.rs) | Hash 使用 `generation:u64 || expire_ms:u64 || count:u32 || bytes:u32`，Set 在其前加 `53` 字节，ZSet 加 `5a` 字节，List 加 `4c` 字节 |
 | Hash 字段、Set 或 ZSet 成员 | `05 || slot:u16 || len:u16 || key || generation:u64 || field` | 字段或成员允许为空 | Hash 存原始值，Set 存空值，ZSet 存 8 字节有序分数 |
 | ZSet 分数索引 | `06 || slot:u16 || len:u16 || key || generation:u64 || score || member` | 同分时按成员字节序 | 空值 |
+| List 元素 | `07 || slot:u16 || len:u16 || key || generation:u64 || position:u32` | 从零连续编号，位置允许复用 | 元素原始字节 |
 
 - **owner** 是允许服务该槽的持有者编号。**epoch** 是交接代数，防止旧进程在槽位转回同一持有者后重新获得权限。模块启动时固定一对 `(owner, epoch)`，普通读写都要比对两者。
 - **revision** 是分区的逻辑写版本。每次更改推进一次，旧 DEL 返回 0 时也推进。条件不满足或重复 ID 命中不推进。MSET 对每个不同键推进一次。交接改变授权并保留写版本。这样能区分“数据变了”和“服务者变了”。
 - **expire_ms** 为绝对毫秒，0 表示永久。TiKV 路径使用 PD 时间戳的物理毫秒。读时取快照时间，写时在取得锁后再取时间。到期时刻即视为缺失。覆盖和删除可回收过期记录。运维工具也可按槽[扫描并锁后复核](src/storage/sweep.rs)。
+
+[List 的回执](src/storage/receipt/list.rs)采用 `arg_count:i64 || result_count:i64 || fffd || tag:u8 || payload`。操作码区分命令和方向，二进制字段前加两字节长度。入队绑定完整元素序列，弹出区分省略 count 和指定 count，转移绑定目标。回复计数 -1 表示已提交的空结果，0 项数组与单项空字节串另行编码。源键和 ID 使用与旧回执相同的物理键。原 ID 恢复只返回此前保存的结果，不依赖列表仍然存在。
 
 ZINCRBY 的回执值为 `delta:score || result:score || fffe || len:u16 || member`。分数与双索引共用[规范编码](src/protocol/score.rs)。将正负零统一为正零，拒绝 NaN，负数位模式全部取反，非负数翻转符号位，按大端写入。05 和 06 各有一行对应每个成员。头部只统计一次成员长度加 8 字节。仅更新分数时同一代内删除旧 06 行，覆盖 05，插入新的 06 行。
 
@@ -177,6 +180,14 @@ SMOVE 的结果键使用源键。结果记录在 `0:i64 || result:i64` 后追加
 [有序集合](src/storage/collection/zset.rs)复用[集合写事务](src/storage/collection.rs)。同槽运算保留源顺序和每个权重，锁集合对键去重。计算前核对当前代索引、成员数和字节数。单键更新只暂存差异，STORE 发布新代，目标与输入重叠时先完成源读取。新输出行在暂存前锁定并验证不存在。空输出删除目标。带 ID 的 ZINCRBY 在同一事务锁住回执，先核对授权和已有结果，成功增量与首次回复一起落盘。只读集合运算使用一个快照，ZSCORE 只在验证授权、类型、代次、版本与期限后复用缓存，未命中加载分数时检查对应的反向记录。
 
 服务进程崩溃可能留下仍存活的悲观锁。初始加锁阶段遇到纯悲观锁解析耗尽，可在回滚成功后按原次数和请求期限重新加锁。部分成功未清理、混合错误、预写锁和提交结果不明均不进入这条重试路径。
+
+### 列表位置和队列转移
+
+[List](src/storage/collection/list.rs) 在 `[0,count)` 存储连续位置，允许重复和空元素。头部 bytes 是所有值的总字节数。写事务先占用源和目标的本地队列，锁住相关分区、数据、根、头部与可选回执，再用新快照发现当前代的位置并取锁后当前值。在有界序列上执行命令，只暂存不同位置的更新。新增位置必须补锁并验证不存在，等待后重新判断期限和操作结果。旧代不再可见，由 sweep 按代次回收。
+
+LMOVE 在同一份锁定视图中完成弹出与插入。同键时只处理一次序列。异键有各自的期限和代次，已有目标保持 TTL，到期目标按新键处理。源到期可产生空回复。目标类型或容量出错时回滚。带 ID 的空结果、条件入队未命中和未改变内容的同键转移也需要首次保存回执并推进版本。
+
+LINDEX 先验证授权和期限，再按本次头部长度转换负索引。缓存键含代次和位置，复用时检查 owner、epoch 和分区版本。即使位置在同代被新的元素占用，旧缓存也无法覆盖新值。LRANGE 和 LPOS 在单个快照上检查连续性、项数和总字节数。
 
 ### 两类合批如何配合
 
@@ -312,7 +323,7 @@ sequenceDiagram
 | `ERR storage unavailable` 或记录损坏 | 存储访问或记录校验失败 | 排查 PD、TiKV、锁竞争或记录格式，保留现场 |
 | `UNKNOWN`、写请求超时或连接中断 | 调用方无法据此判断是否已提交 | 禁止盲目重放写入。交接结果未知时先查询槽状态 |
 
-对带 ID 的 INCRBY、HINCRBY、ZINCRBY、SMOVE，先执行 BR.RESULT，转移操作使用源键查询。空回复仍有可能在途。有效期内只允许以原命令、原参数、原 ID 恢复请求。到期需业务对账。多个并发写者存在时，仅查询计数器终值也无法判明某个请求是否成功。
+对带 ID 的递增、入队、弹出和转移操作，先执行 BR.RESULT，转移操作使用源键查询。加入 WITHSTATUS 后可以区分 COMMITTED 的空结果与 MISSING。后者仍有可能在途。有效期内只允许以原命令、原参数、原 ID 恢复请求。到期需业务对账。多个并发写者存在时，仅查询计数器终值也无法判明某个请求是否成功。
 
 模块只把初始加锁阶段明确的写冲突、死锁和纯悲观锁解析耗尽纳入有界重试。单键、集合和 MSET 路径在确认回滚后重新开事务，最多重试 32 次，交接最多重试 12 次，退避由 1 ms 增至最多 32 ms，仍受请求时限约束。聚合错误中每一项都必须可重试。SDK 先回滚部分成功的分片，残留成功键、混入其他错误或回滚失败都停止重试。提交报错或缺少时间戳一律按未知结果处理。
 
@@ -340,7 +351,7 @@ sequenceDiagram
 
 ### 单槽只读检查
 
-`bifrost-ctl PD SLOT check OWNER EPOCH` 先检查授权，在同一只读快照依次扫描 01～06 的该槽范围，再核对快照内授权和 PD 安全点。与[归档](src/storage/archive.rs)共用的校验器检查根、分区、类型、代次、成员数、字节数、回执和两个方向的索引。当前代包括尚未清理的过期键。可证明已退役的旧代行单独计数，无需存在完整索引对。没有旧代头时，无法恢复历史类型或验证历史内容。检查只报告快照事实，不能判断另一笔尚在进行中的事务最终是否成功。
+`bifrost-ctl PD SLOT check OWNER EPOCH` 先检查授权，在同一只读快照依次扫描 01～07 的该槽范围，再核对快照内授权和 PD 安全点。与[归档](src/storage/archive.rs)共用的校验器检查根、分区、类型、代次、成员数、字节数、回执、两个方向的索引和列表的位置范围。列表要求位置唯一、总数等于头部 count 且每个位置小于 count，因此能够发现空元素被移到区间外造成的缺口。当前代包括尚未清理的过期键。可证明已退役的旧代行单独计数，无需存在完整索引对。没有旧代头时，无法恢复历史类型或验证历史内容。检查只报告快照事实，不能判断另一笔尚在进行中的事务最终是否成功。
 
 ### 部署与恢复
 
@@ -379,7 +390,7 @@ sequenceDiagram
 
 ### 初版蓝图中的扩展
 
-初版把 Bifrost 定位为可以承载多种数据处理逻辑的计算层。当前支持 String、Hash、Set、ZSet 与同槽批量读写。后续扩展可以复用主线程与后台的职责划分、请求限流和版本化记录，但需要分别定义数据是否可见、如何重建以及失败后如何恢复。
+初版把 Bifrost 定位为可以承载多种数据处理逻辑的计算层。当前支持 String、Hash、Set、ZSet、List 与同槽批量读写。后续扩展可以复用主线程与后台的职责划分、请求限流和版本化记录，但需要分别定义数据是否可见、如何重建以及失败后如何恢复。
 
 - **扫描与过期回收。** 当前业务键以槽号开头。跨槽前缀扫描需要定义每槽游标、授权和交接期间的重复规则。清理过期记录前应重新加锁确认版本与期限，防止误删刚覆盖的新值。
 - **全文检索。** 若允许索引异步可见，可在一个事务里保存文档、版本及变更记录。后台按版本构建倒排索引，保存检查点，查询时过滤旧版本和删除记录。需要先定义可见延迟和重放顺序，验证空索引重建与删除后重放。高开销的求交与打分应与网络 I/O 分开调度。
@@ -398,4 +409,5 @@ sequenceDiagram
 | Hash、分代回收、迁移与崩溃恢复 | [验收记录](phase5.md) · [完整回归](tests/phase5.sh) |
 | Set、转移幂等和集合运算原子性 | [验收记录](phase6.md) · [完整回归](tests/phase6.sh) |
 | ZSet、双索引、浮点回执与完整性检查 | [验收记录](phase7.md) · [完整回归](tests/phase7.sh) |
+| List、队列守恒、结果状态和混合恢复 | [验收记录](phase8.md) · [完整回归](tests/phase8.sh) |
 | 本地构建与结果复现 | [启动与验收](README.md) · [早期基线](performance-baseline.md) · [五项优化](performance.md) · [跨键合批](cross-performance.md) · [跨区实验](experiments/regions/README.md) |

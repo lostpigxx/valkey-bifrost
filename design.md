@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md) 与 [Phase 7 有序集合](phase7.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md) 与 [Phase 8 列表与队列](phase8.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -26,6 +26,10 @@
 | P7.4～P7.6 回执与集合运算 | 原子保存 ZINCRBY 结果，区间删除和同槽 STORE 在锁后当前读上计算 | [并发历史](tests/p7_history.py)、[故障矩阵](tests/p7_faults.py) |
 | P7.7～P7.8 生命周期和检查 | 迟到填充不覆盖新值，回收不越代，单槽只读检查与混合归档共用校验器 | [过期与缓存](tests/p7_lifecycle.py)、[恢复演练](tests/p7_restore.py) |
 | P7.9 正确性回归 | 原生差分、崩溃后独立写入、真实跨 Region 与选主 | [本地入口](tests/phase7.sh)、[差分](tests/p7_diff.py)、[崩溃续写](tests/p7_recovery.py) |
+| P8.0～P8.3 列表 | 按位置保存重复元素和空值，单快照读取，整键限制和顺序更新 | [协议与边界](tests/p8_list.py)、[原生差分](tests/p8_diff.py) |
+| P8.4～P8.5 队列转移与回执 | 同槽两端一起提交，记录返回值，即使第一次操作没有取到元素也可确定结果 | [并发历史与守恒](tests/p8_history.py)、[版本上限](tests/p8_revision.py) |
+| P8.6～P8.7 生命周期与归档 | 位置复用不读到旧值，回收不越代，检查元素位置连续性与总字节数 | [生命周期](tests/p8_lifecycle.py)、[五类型恢复](tests/p8_restore.py) |
+| P8.8 正确性验收 | 真实跨 Region 提交故障、失去多数派与选主后核对回执和两端序列 | [本地入口](tests/phase8.sh)、[故障注入](tests/p8_faults.py) |
 
 ## 历史原型范围
 

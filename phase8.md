@@ -2,6 +2,12 @@
 
 基线 `0f20000`。只在本机隔离环境运行。沿用 TiKV 悲观事务、锁后当前读、PD 时间、owner/epoch 校验、提交确认和本地同键队列。
 
+## 本地复现
+
+准备 [README](README.md#正确性验收) 中的工具后，在仓库根目录运行 `bash tests/phase8.sh`。脚本构建 release 和 fault 两套模块，使用独立临时目录和回环端口，不连接现有数据库。只运行某一项时，先按脚本导出对应的 `BIFROST_MODULE` 路径。不要将带故障断点的模块用于业务环境。
+
+[命令与队列示例](README.md#list-列表与队列) · [位置和事务模型](architecture.md#列表位置和队列转移) · [参数解析](src/protocol/list.rs) · [列表变更](src/storage/collection/list.rs) · [回执编码](src/storage/receipt/list.rs)
+
 ## P8.0 List 类型、位置编码和边界校验
 
 - 保留 01～06 和原有头部编码。02 标记为 `BFL\x01`，04 头部为 `L || generation:u64 || expires:u64 || count:u32 || bytes:u32`。07 元素键为 `07 || slot:u16 || key_len:u16 || key || generation:u64 || position:u32`，整数按大端编码，值存原始字节。
@@ -40,3 +46,26 @@
 
 - `python3 tests/stack.py --split cargo test --locked --lib audit_list_gap_is_read_only -- --ignored` 通过。在真实 TiKV 移动一条空元素，行数和字节数均不变，制造中间缺口。两次检查和 LRANGE 均拒绝，检查不改版本。还原位置后检查恢复。
 - fault 模块 `python3 tests/p8_restore.py` 从 v4 升级到 v5。五种类型同库，验证二进制、重复元素、绝对 TTL、授权、版本、整数、单值、批量、空值和空数组回执。39 份重算 CRC 的损坏文件均被 verify 和 import 拒绝，目标仍为空。丢失导入确认后直接核对目标，再导出逐字节一致。仅剩 List 回执仍使用 v5。
+
+## P8.8 List 原生差分、并发守恒、事务断点与三副本故障验收
+
+- `tests/p8_list.py` 在内存和跨 Region TiKV 均通过，含 70 条同连接流水线命令和 1024 个 1024 字节元素的整批弹出回执。重建列表后仍能取回原回复。`tests/p8_revision.py` 在版本达到 u64 上限时仍能查询、恢复空结果，拒绝新写。
+- `tests/p8_diff.py` 对照原生 Valkey 9.1，在两个后端分别跑 RESP2 和 RESP3，种子 8802、8803。共 4000 步，每步核对回复及三个键的状态，全部一致。
+- `tests/p8_history.py` 在两个 Valkey 实例、四条连接上以种子 880 验证 128 组并发历史，2048 个事件均可线性化。并发生产、消费和转移后，104 个元素中 40 个待取、16 个已消费、48 个已转移，重复值按出现次数核对无误。
+- `tests/p8_faults.py` 的入队、批量弹出、转移各通过 7 个断点，共 21 项。覆盖单 Region 提交，以及跨 Region 加锁、暂存、预写、主键提交、部分次级提交和丢失确认。核对两端序列、缓存、TTL、版本、回执、只读检查及后续独立写入。
+- 三副本失去多数派时 LPOP 返回 UNKNOWN，恢复后查到 COMMITTED 和原批次。切主时 LMOVE 也返回 UNKNOWN，恢复后查到 MISSING，源和目标均保持原序列。两项均通过。具体提交结果受故障时序影响，MISSING 只说明查询快照没有回执，不能单凭它重放写入。
+
+## 全量本地回归与边界
+
+以下命令逐项通过，最终回归无失败。格式检查、全目标 Clippy、30 项库单测通过。18 项需要 TiKV 的库测试在普通和切分 Region 的临时集群上各通过一次。P4 回归包含 4096 步和 32 次故障注入。未使用 GitHub Actions。
+
+```bash
+bash tests/correctness.sh && python3 tests/leader.py
+bash tests/phase4.sh --seed 460 --rounds 32 --steps 128
+bash tests/phase5.sh
+bash tests/phase6.sh
+bash tests/phase7.sh
+bash tests/phase8.sh
+```
+
+本机隔离测试未覆盖跨主机网络分区、断电和磁盘损坏，有限种子不能穷尽并发交错。位置检查无法单独识别结构自洽的内容调换，需要与已知快照核对。本期仅支持非阻塞列表和同槽转移，未实现消费确认和自动重新投递。
