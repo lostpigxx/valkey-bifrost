@@ -30,3 +30,8 @@
 - 变长入队使用独立命令 `BR.LPUSHID key id value ...` 及 RPUSHID、LPUSHXID、RPUSHXID。普通 PUSH 末尾的 ID 与后续任意字节始终当作元素。弹出和转移允许可选尾部 `ID deadline_ms:nonce`。身份按源键、截止时间和 nonce 定位，逐字节绑定命令、元素序列、方向、目标和是否显式指定 count。沿用原有 24 小时上限。
 - 回执使用 03 与 FFFD 标记，记录两段有符号计数、操作编号、二进制长度和内容。首次持久化空结果或同键无变化也推进一次版本。原 ID 恢复先检查授权和回执，再执行任何新变更。WITHSTATUS 返回 COMMITTED 或 MISSING 加原回复，IDEXPIRED 仍为错误。
 - `tests/p8_list.py` 的 receipts 和旧 `tests/receipts.py` 在两后端通过。含 12 路同 ID 转移、两种协议、空值与空数组、条件入队返回 0、参数冲突、键被覆盖、跨类型冲突、截止时间和旧整数回执。Clippy 全目标通过。
+
+## P8.6 List 版本缓存、锁后过期复查和旧代位置回收
+
+- fault 模块 `tests/p8_list.py` 的 lifetime 和 `python3 tests/p8_lifecycle.py` 通过。按快照头部解析负索引，每次授权并按代次、版本和 TTL 复核缓存。旧填充晚于出队后位置复用，不遮蔽新值。
+- 锁前插入、补锁期间源或目标到期、清理候选被同名 ZSet 覆盖、过期回执回收、跨类型读写和旧 owner 拒绝均符合预期。LPOP 暂存后断开连接，确认前读到 MISSING，随后查到原值。交接后新 owner 用原 ID 恢复且下一项未被弹出。

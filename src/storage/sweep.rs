@@ -44,7 +44,7 @@ impl Store {
         let version = ts.version();
         let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
         let mut deleted = [0; 3];
-        for kind in [2, 3, 5, 6] {
+        for kind in [2, 3, 5, 6, 7] {
             let mut start = prefix(kind, slot);
             let end = prefix(kind, slot + 1);
             loop {
@@ -78,8 +78,10 @@ impl Store {
                         }
                         continue;
                     }
-                    if kind == 5 || kind == 6 {
-                        if kind == 6 && !raw.is_empty() {
+                    if kind >= 5 {
+                        if kind == 6 && !raw.is_empty()
+                            || kind == 7 && raw.len() > crate::protocol::MAX_FIELD
+                        {
                             return Err(Error::Corrupt);
                         }
                         let (name, generation, _) = object::field_parts(&key)?;

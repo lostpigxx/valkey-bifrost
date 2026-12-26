@@ -198,5 +198,30 @@ def receipts(c, port):
     assert c("BR.LPUSHID", A, old, F).startswith("-IDCONFLICT")
     assert c("BR.DEL", A) == 1
 
+def lifetime(c, port):
+    from stack import wait
+    assert c("BR.RPUSH", K, "", F, 1) == 3
+    assert c("BR.MGET", K, K) == [None, None] and c("BR.EXISTS", K) == 1
+    for cmd in [("GET",), ("HSET", F, 4), ("SADD", F), ("ZADD", 1, F)]:
+        assert c("BR."+cmd[0], K, *cmd[1:]).startswith("-WRONGTYPE")
+    assert c("BR.PEXPIRE", K, 60000) == 1
+    assert c("BR.LINDEX", K, -1) == c("BR.LINDEX", K, 2) == b"1"
+    assert c("BR.LPOP", K) == b"" and c("BR.LINDEX", K, 0) == F
+    assert c("BR.PTTL", K) > 0 and c("BR.PERSIST", K) == 1
+    assert c("BR.PTTL", K) == -1 and c("BR.PEXPIRE", K, 450) == 1
+    assert c("BR.LINDEX", K, -2) == F
+    wait(lambda: c("BR.LINDEX", K, -2) is None)
+    assert c("BR.LPUSHX", K, F) == 0 and c("BR.RPUSH", K, 8) == 1
+    assert c("BR.LINDEX", K, 0) == b"8" and c("BR.PTTL", K) == -1
+    assert c("BR.EXPIRE", K, 60) == 1
+    assert c("BR.SET", K, 3, "XX", "KEEPTTL") == "OK" and c("BR.PTTL", K) > 0
+    for make in [("HSET", F, 1), ("SADD", F), ("ZADD", 3, F)]:
+        assert c("BR.LPUSH", K, F).startswith("-WRONGTYPE")
+        assert c("BR.DEL", K) == 1 and c("BR."+make[0], K, *make[1:]) == 1
+        assert c("BR.LPOP", K).startswith("-WRONGTYPE")
+    assert c("BR.DEL", K) == c("BR.LPUSH", K, F) == 1
+    assert c("BR.MSET", K, 8, A, 9) == "OK" and c("BR.MGET", K, A) == [b"8", b"9"]
+    assert c("BR.DEL", K) == c("BR.DEL", A) == 1
+
 if __name__ == "__main__":
-    run(basic, pop, edit, move, receipts)
+    run(basic, pop, edit, move, receipts, lifetime)

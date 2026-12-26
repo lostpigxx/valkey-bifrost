@@ -267,13 +267,52 @@ impl Plan<'_> {
     }
 }
 
+// A negative index is resolved against the authorized header on every
+// read. A cached value is tied to the resulting physical position.
+fn indexed_key(slot: u16, name: &[u8], h: Header, index: i64) -> Option<Vec<u8>> {
+    let pos = relative(index, h.count as usize) as usize;
+    (pos < h.count as usize).then(|| object::position_key(slot, name, h.generation, pos))
+}
+
+async fn cached_index(
+    cache: &Cache,
+    key: &[u8],
+    state: State,
+    now: u64,
+    expires: u64,
+    fetch: impl std::future::Future<Output = Result<Option<Vec<u8>>>>,
+) -> Result<Reply> {
+    cache
+        .read(key, state, now, async {
+            let value = fetch.await?.ok_or(Error::Corrupt)?;
+            if value.len() > MAX_FIELD {
+                return Err(Error::Corrupt);
+            }
+            Ok(Some(Record { expires, value }.encode()))
+        })
+        .await
+}
+
 impl Store {
     pub(in crate::storage) async fn list(&self, req: &Request, op: &ListOp) -> Result<Reply> {
         let slot = req.slot;
         let name = &req.key;
         if let Backend::Memory(db) = &self.backend {
             let mut db = db.lock().await;
-            let plan = Plan::new(req, self.owner, &db, now_ms()?);
+            let now = now_ms()?;
+            let plan = Plan::new(req, self.owner, &db, now);
+            if let (Some(cache), ListOp::Index(index)) = (&self.cache, op) {
+                let Some(h) = plan.list_header(name)? else {
+                    return Ok(Reply::Value(None));
+                };
+                let Some(key) = indexed_key(slot, name, h, *index) else {
+                    return Ok(Reply::Value(None));
+                };
+                let state = plan.state(name)?;
+                let value = db.get(&key).cloned();
+                drop(db);
+                return cached_index(cache, &key, state, now, h.expires, async { Ok(value) }).await;
+            }
             let (reply, changes) = plan.list(req, op)?;
             apply_memory(&mut db, slot, changes)?;
             return Ok(reply);
@@ -299,7 +338,25 @@ impl Store {
             header_key(slot, name),
         ];
         let mut view = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
-        if let Some(h) = Plan::new(req, self.owner, &view, now).list_header(name)? {
+        let plan = Plan::new(req, self.owner, &view, now);
+        if let Some(h) = plan.list_header(name)? {
+            if let (Some(cache), ListOp::Index(index)) = (&self.cache, op) {
+                let Some(key) = indexed_key(slot, name, h, *index) else {
+                    check_snapshot(client, version).await?;
+                    return Ok(Reply::Value(None));
+                };
+                let state = plan.state(name)?;
+                let reply = cached_index(cache, &key, state, now, h.expires, async {
+                    #[cfg(feature = "fault-injection")]
+                    tikv_client::test_gate::pause("list_fill").await;
+                    let v = snapshot.get(key.clone()).await.map_err(unavailable)?;
+                    check_snapshot(client, version).await?;
+                    Ok(v)
+                })
+                .await?;
+                check_snapshot(client, version).await?;
+                return Ok(reply);
+            }
             view.extend(by_key(
                 snapshot
                     .scan(
