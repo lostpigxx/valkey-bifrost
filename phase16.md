@@ -28,3 +28,9 @@ Python applyv 的 Result.versions 按原顺序保存在 SQLite 的 grants 表。
 Queue.ack 可附加最多 7 个不同业务键的 SetValue、Adjust 或 Check。通过 queue.business_key 映射到独立的 data 命名空间。Adjust 对缺失按零计算，保留既有期限，仅接受规范有符号 64 位整数和明确上下限。SetValue 可指定旧值或缺失条件。客户端先读后计算，最终由同一笔事务校验任务五键和业务键。条件冲突抛 ConditionFailed，失去租约抛 LostLease。
 
 [p16_business](tests/p16_business.py) 在内存和双实例切分 TiKV 通过。核对整数边界、错误类型、末项前提失败和重复目标的原子性。12 个任务争 1 件库存，只有一笔同时完成任务并增加积分。
+
+## P16.4 业务操作身份、参数冲突与长期结果查询
+
+Queue.complete 使用队列内 1～128 字节的 operation_id，永久保存按顺序编码的业务意图、任务 ID 与结果。相同业务 ID 和参数返回原 Completion，不重复修改数据。不同任务、动作顺序、金额或结果报 OperationConflict。lookup 只查询业务记录，不延长请求回执有效期。业务标记和 done 都无自动过期。业务记录使用有版本的规范 JSON，二进制转十六进制，编码后上限 1 MiB。
+
+[p16_idempotency](tests/p16_idempotency.py) 两后端 12 个客户端各自使用独立日志同时提交，积分只增加一次。历史查询、参数冲突、超限与损坏标记拒绝通过。

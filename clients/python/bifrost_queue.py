@@ -230,3 +230,42 @@ class Queue:
             return False
         actions = {4: ("DEL",), 0: ("SET", state.dead), 2: ("SET", count)}
         return self._transition(job, state, actions, b"redrive").applied
+
+    def _operation_key(self, operation_id):
+        return self.prefix + b"op:" + _id(operation_id)
+
+    def lookup(self, operation_id):
+        """A snapshot of a permanent business record, independent of request expiry."""
+        raw, _ = self.client.read("BR.GETV", self._operation_key(operation_id))
+        return None if raw is None else business.decode(operation_id, raw)
+
+    def complete(self, lease, *, operation_id, changes=(), result=b""):
+        if lease.queue != self.name:
+            raise LostLease(lease.job)
+        outcome = business.Completion(operation_id, lease.job, result, tuple(changes))
+        data = business.encode(outcome)
+        key = self._operation_key(operation_id)
+
+        def existing(raw):
+            if raw != data:
+                business.decode(operation_id, raw)
+                raise business.OperationConflict(operation_id)
+            return outcome
+
+        raw, version = self.client.read("BR.GETV", key)
+        if raw is not None:
+            return existing(raw)
+        try:
+            terms = self._finish_terms(lease, result, outcome.changes)
+            terms.append((key, version, "SET", data))
+            applied = self.client.applyv(*terms, label=b"complete:"+operation_id)
+            if applied.applied:
+                return outcome
+            self._owned(lease)
+            raise business.ConditionFailed(lease.job)
+        except (LostLease, business.ConditionFailed):
+            # A competing submitter may have finished after the first lookup.
+            saved, _ = self.client.read("BR.GETV", key)
+            if saved is None:
+                raise
+            return existing(saved)

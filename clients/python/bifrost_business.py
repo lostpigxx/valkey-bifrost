@@ -1,6 +1,7 @@
 """Binary business names live in a separate, queue-local key space."""
 from dataclasses import dataclass
 from types import EllipsisType
+import json
 
 MIN = -(2**63)
 MAX = 2**63-1
@@ -95,3 +96,66 @@ def prepare(queue, changes):
             else:
                 plans.append((key, token, "SET", change.value))
     return plans
+
+class OperationConflict(Exception):
+    """An operation ID already identifies a different business request."""
+
+
+class InvalidRecord(Exception):
+    """The stored business intent is not a valid canonical record."""
+
+
+@dataclass(frozen=True)
+class Completion:
+    operation_id: bytes
+    job: bytes
+    result: bytes
+    changes: tuple
+
+
+def _wire(change):
+    name = change.name.hex()
+    if type(change) is Adjust:
+        return ["add", name, change.delta, change.minimum, change.maximum]
+    precondition = change.expected
+    wanted = "*" if precondition is ... else None if precondition is None else precondition.hex()
+    if type(change) is Check:
+        return ["check", name, wanted]
+    return ["set", name, change.value.hex(), wanted]
+
+
+def _change(row):
+    def expected(v):
+        return ... if v == "*" else None if v is None else bytes.fromhex(v)
+
+    match row:
+        case ["add", name, delta, low, high]:
+            return Adjust(bytes.fromhex(name), delta, low, high)
+        case ["check", name, value]:
+            return Check(bytes.fromhex(name), expected(value))
+        case ["set", name, value, old]:
+            return SetValue(bytes.fromhex(name), bytes.fromhex(value), expected(old))
+        case _:
+            raise ValueError("unknown action")
+
+
+def encode(completion):
+    c = completion
+    if not binary(c.operation_id, 128) or not binary(c.job, 128) or len(c.changes) > 6:
+        raise ValueError("invalid identity or too many actions")
+    validate(c.changes)
+    row = ["B16", c.operation_id.hex(), c.job.hex(), binary(c.result).hex(),
+           [_wire(change) for change in c.changes]]
+    return binary(json.dumps(row, separators=(",", ":")).encode("ascii"))
+
+
+def decode(operation_id, raw):
+    try:
+        _, name, job, result, rows = json.loads(raw)
+        c = Completion(bytes.fromhex(name), bytes.fromhex(job), bytes.fromhex(result),
+                       tuple(map(_change, rows)))
+        if operation_id != c.operation_id or encode(c) != raw:
+            raise ValueError("noncanonical record")
+        return c
+    except (ValueError, TypeError, RecursionError) as exc:
+        raise InvalidRecord(operation_id) from exc
