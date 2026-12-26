@@ -1,6 +1,6 @@
 //! Bounded offline restore. Validate every record before contacting the target.
-//! A file includes the entire Bifrost namespace at one timestamp, including
-//! expired records. Absolute deadlines are never rebased at import.
+//! A file includes portable Bifrost records at one timestamp, including expired
+//! records. Local concurrency stamps expire on restore. Absolute deadlines do not.
 use super::*;
 use crate::protocol::key_slot;
 use std::collections::BTreeMap;
@@ -324,11 +324,15 @@ impl Store {
         let mut bytes = FRAMING;
         let mut retired = 0;
         let ranges = match slot {
-            Some(slot) => (1..=7)
+            Some(slot) => (1..=8)
                 .map(|kind| (sweep::prefix(kind, slot), sweep::prefix(kind, slot + 1)))
                 .collect::<Vec<_>>(),
-            None => vec![(vec![1], vec![8])],
+            None => vec![(vec![1], vec![9])],
         };
+        if slot.is_some() {
+            let local = snapshot.get(vec![8u8]).await.map_err(unavailable)?;
+            stamp::incarnation(local.as_ref())?;
+        }
         for (mut start, end) in ranges {
             loop {
                 let mut done = true;
@@ -344,6 +348,26 @@ impl Store {
                     done = false;
                     start = key.clone();
                     start.push(0);
+                    // Imported records receive a new token namespace. Validate
+                    // source watermarks here without transporting old identities.
+                    if key.first() == Some(&8) {
+                        if key.len() == 1 {
+                            stamp::incarnation(Some(&v))?;
+                        } else {
+                            let [8, hi, lo, name @ ..] = key.as_slice() else {
+                                return Err(Error::Corrupt);
+                            };
+                            let s = u16::from_be_bytes([*hi, *lo]);
+                            if name.len() > crate::protocol::MAX_KEY || key_slot(name) != s {
+                                return Err(Error::Corrupt);
+                            }
+                            let state = State::decode(
+                                archive.rows.get(&stripe_key(s, stripe(name))).cloned(),
+                            )?;
+                            stamp::revision(Some(&v), state)?;
+                        }
+                        continue;
+                    }
                     if matches!(key.first(), Some(5..=7)) && !archive.current_field(&key, &v)? {
                         retired += 1;
                         continue;
@@ -385,11 +409,24 @@ impl Store {
             {
                 return Err(Error::NotEmpty);
             }
+            let previous = tx.get_for_update(vec![8u8]).await.map_err(unavailable)?;
             let ts = client.current_timestamp().await.map_err(unavailable)?;
             let version = ts.version();
+            if stamp::incarnation(previous.as_ref())? >= version {
+                return Err(Error::Corrupt);
+            }
             let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
             if view
                 .scan_keys(vec![1u8]..vec![8u8], 1)
+                .await
+                .map_err(unavailable)?
+                .next()
+                .is_some()
+            {
+                return Err(Error::NotEmpty);
+            }
+            if view
+                .scan_keys(vec![8u8, 0]..vec![9], 1)
                 .await
                 .map_err(unavailable)?
                 .next()
@@ -414,22 +451,20 @@ impl Store {
                     return Err(Error::NotEmpty);
                 }
             }
-            if archive.rows.is_empty() {
-                return Ok(false);
-            }
+            // Even an empty archive invalidates a token for a missing key.
             let changes = archive
                 .rows
                 .into_iter()
                 .map(|(k, v)| Mutation::Put(k.into(), v))
+                .chain(std::iter::once(Mutation::Put(
+                    vec![8u8].into(),
+                    version.to_be_bytes().to_vec(),
+                )))
                 .collect();
-            self.metrics.stage(&mut tx, changes)?;
-            Ok(true)
+            self.metrics.stage(&mut tx, changes)
         }
         .await;
-        if staged == Ok(false) {
-            return self.metrics.rollback(&mut tx).await;
-        }
-        finish(&self.metrics, tx, staged.map(|_| ())).await
+        finish(&self.metrics, tx, staged).await
     }
 }
 

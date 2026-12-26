@@ -147,6 +147,7 @@ impl Store {
                         .await
                         .map_err(unavailable)?
                         .physical as u64;
+                    stamp::revision(current.get(&stamp::key(&data)), state)?;
                     if active != Some(old) || old.live(now) {
                         return Ok(false);
                     }
@@ -208,6 +209,7 @@ impl Store {
                 return Ok(false);
             }
             if key[0] == 2 {
+                stamp::revision(current.get(&stamp::key(&key)), state)?;
                 state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
                 changes.push(stamp::put(&key, state));
                 changes.push(Mutation::Put(meta.into(), state.encode()));
