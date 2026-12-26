@@ -107,6 +107,61 @@ impl Scan {
     }
 }
 
+/// SLOTSCAN continues after a full binary key, never a collection offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SlotScan {
+    pub(crate) cursor: Vec<u8>,
+    pub(crate) filter: Scan,
+    pub(crate) kind: Option<Vec<u8>>,
+    pub(crate) pattern: Option<Vec<u8>>,
+}
+
+impl SlotScan {
+    pub(super) fn parse(args: &[&[u8]]) -> Result<Self> {
+        let [cursor, rest @ ..] = args else {
+            return Err(Error::Arguments);
+        };
+        if cursor.is_empty() || cursor.len() > 2 * (MAX_KEY + 32) || !rest.len().is_multiple_of(2) {
+            return Err(Error::Arguments);
+        }
+        let mut options = vec![b"0".as_slice()];
+        let mut pattern = None;
+        let mut kind = None;
+        let mut count = false;
+        for [flag, value] in rest.as_chunks::<2>().0 {
+            if flag.eq_ignore_ascii_case(b"TYPE") && kind.is_none() {
+                if ![b"string".as_slice(), b"set", b"zset", b"hash", b"list"]
+                    .iter()
+                    .any(|t| value.eq_ignore_ascii_case(t))
+                {
+                    return Err(Error::Arguments);
+                }
+                kind = Some(value.to_ascii_lowercase());
+            } else {
+                if flag.eq_ignore_ascii_case(b"MATCH") && pattern.is_none() {
+                    if value.len() > MAX_FIELD {
+                        return Err(Error::TooLarge);
+                    }
+                    pattern = Some(value.to_vec());
+                } else if flag.eq_ignore_ascii_case(b"COUNT") && !count {
+                    count = true;
+                } else {
+                    return Err(Error::Arguments);
+                }
+                options.extend([*flag, *value]);
+            }
+        }
+        let mut filter = Scan::parse(&options)?;
+        filter.count = filter.count.min(64);
+        Ok(Self {
+            cursor: cursor.to_vec(),
+            filter,
+            kind,
+            pattern,
+        })
+    }
+}
+
 fn tokens(raw: &[u8]) -> Result<Vec<Token>> {
     let mut output = vec![];
     let mut iter = raw.iter().copied().peekable();

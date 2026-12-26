@@ -22,7 +22,7 @@ impl Kind {
             Self::List => LIST,
         }
     }
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Self::Hash => "hash",
             Self::Set => "set",

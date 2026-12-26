@@ -10,7 +10,7 @@ pub use set::{Algebra, SetOp};
 pub use zset::{Calculation, ZOp};
 mod scan;
 pub use hash::{HashOp, MAX_FIELD};
-pub use scan::Scan;
+pub use scan::{Scan, SlotScan};
 pub const MAX_KEY: usize = 4096;
 pub const MAX_VALUE: usize = 1024 * 1024;
 pub type Result<T> = std::result::Result<T, Error>;
@@ -109,6 +109,7 @@ pub enum KeyOp {
 pub enum Operation {
     Keys(KeyOp, Option<RequestId>),
     ExistsMany(Vec<Vec<u8>>),
+    SlotScan(SlotScan),
     Hash(HashOp),
     Members(SetOp),
     Sorted(ZOp),
@@ -395,6 +396,9 @@ impl Request {
             {
                 Operation::Hash(HashOp::parse(cmd, tail)?)
             }
+            _ if cmd.eq_ignore_ascii_case(b"BR.SLOTSCAN") => {
+                Operation::SlotScan(SlotScan::parse(tail)?)
+            }
             _ if cmd.eq_ignore_ascii_case(b"BR.MGET") => multi(slot, &args[1..], false)?,
             [dest, opts @ ..] if cmd.eq_ignore_ascii_case(b"BR.COPY") => {
                 validate_keys(slot, &args[1..3], false)?;
@@ -532,6 +536,7 @@ impl Request {
                 | Operation::Type
                 | Operation::MGet(_)
                 | Operation::ExistsMany(_)
+                | Operation::SlotScan(_)
                 | Operation::Exists
                 | Operation::Ttl { .. }
                 | Operation::Result(_)

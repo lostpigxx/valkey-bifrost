@@ -25,6 +25,18 @@ static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     return submit(ctx, argv, argc, 1);
 }
 
+// A routing key does not authorize enumeration of other names in the slot.
+static int slot_scan(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    ValkeyModuleString *name = ValkeyModule_GetCurrentUserName(ctx);
+    ValkeyModuleUser *user = name ? ValkeyModule_GetModuleUserFromUserName(name) : NULL;
+    if (name) ValkeyModule_FreeString(ctx, name);
+    int denied = !user || !ValkeyModule_ACLCheckKeyPrefixPermissions ||
+        ValkeyModule_ACLCheckKeyPrefixPermissions(user, "", 0, VALKEYMODULE_CMD_KEY_ACCESS);
+    if (user) ValkeyModule_FreeModuleUser(user);
+    if (denied) return ValkeyModule_ReplyWithError(ctx, "NOPERM SLOTSCAN requires read access to all keys");
+    return command(ctx, argv, argc);
+}
+
 // Dynamic read commands start with numkeys. Never route on a count or option.
 static int intercard(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
     long long n;
@@ -164,6 +176,7 @@ int bf_register(void *ctx, int fd) {
         || ValkeyModule_CreateCommand(ctx, "br.mget", command, "readonly blocking deny-script", 1, -1, 1)
         || ValkeyModule_CreateCommand(ctx, "br.mset", command, write, 1, -1, 2)
         || ValkeyModule_CreateCommand(ctx, "br.msetnx", command, write, 1, -1, 2)
+        || ValkeyModule_CreateCommand(ctx, "br.slotscan", slot_scan, "readonly blocking deny-script", 1, 1, 1)
         || ValkeyModule_RegisterInfoFunc(ctx, info)
         || ValkeyModule_EventLoopAdd(fd, VALKEYMODULE_EVENTLOOP_READABLE, on_ready, NULL);
 }
