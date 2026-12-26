@@ -3,7 +3,7 @@ name = "valkey-bifrost"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Valkey String and Hash commands backed by TiKV transactions"
+description = "Valkey String, Hash and Set commands backed by TiKV transactions"
 
 [lib]
 name = "bifrost"

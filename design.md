@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md) 与 [Phase 5 多类型与 Hash](phase5.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md) 与 [Phase 6 Set 与同槽事务](phase6.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -18,6 +18,10 @@
 | P5.3～P5.4 递增与期限 | 结果绑定命令与字段，跨类型替换、删除和到期后不能复活旧值 | [事务故障](tests/p5_faults.py)、[差分](tests/p5_diff.py) |
 | P5.5～P5.6 扫描与交接 | 游标和缓存验证版本，回收复核代次和授权 | [旧字段回收](tests/p5_sweep.py)、[缓存与交接](tests/p5_cache.py) |
 | P5.7～P5.8 升级与回归 | 旧库兼容、全库校验、确认丢失和并发历史验证 | [导入](tests/p5_restore.py)、[历史](tests/p5_history.py)、[统一入口](tests/phase5.sh) |
+| P6.0～P6.2 集合 | 统一对象布局，保留旧编码，校验代次、成员和计数 | [成员、枚举和游标](tests/p6_set.py) |
+| P6.3～P6.5 集合事务 | 同一快照计算，原子转移和覆盖，输出补锁后重新判定 TTL | [并发历史](tests/p6_history.py)、[锁后复查](tests/p6_lifecycle.py) |
+| P6.6～P6.7 生命周期 | 清理不能误删新代，转移结果可跨交接和恢复查询 | [恢复演练](tests/p6_restore.py) |
+| P6.8 正确性回归 | 对照原生 Valkey，在真实故障下检查成员守恒与结果一致 | [本地入口](tests/phase6.sh)、[故障测试](tests/p6_faults.py) |
 
 ## 历史原型范围
 

@@ -4,7 +4,7 @@
 
 ## P3.0 回归入口
 
-`bash tests/correctness.sh` 是本地和 [CI](.github/workflows/correctness.yml) 的共同入口。需要稳定版 Rust、rustfmt、Clippy、C 编译器、Python 3.10+、Valkey 9.1.0、PD 和 TiKV 8.5.2。独立运行下文 Python 用例前按 [README](README.md) 构建并设置 BIFROST_MODULE。测试只启动临时回环实例，禁止向已有数据库注入故障。
+`bash tests/correctness.sh` 是本地回归入口。[历史 CI 配置](.github/workflows/correctness.yml) 已停用。需要稳定版 Rust、rustfmt、Clippy、C 编译器、Python 3.10+、Valkey 9.1.0、PD 和 TiKV 8.5.2。独立运行下文 Python 用例前按 [README](README.md) 构建并设置 BIFROST_MODULE。测试只启动临时回环实例，禁止向已有数据库注入故障。
 
 | 检查 | 核对内容 |
 | --- | --- |
@@ -15,7 +15,7 @@
 
 P3.0 建立基线时，本机 macOS ARM64（PD x86_64）通过格式、Clippy、22 项常规测试及两轮各 16 项 TiKV 测试。所有 Python 场景通过，含 18,240 次读与 5,760 次递增、96 条已接收请求的崩溃用例和 TiKV 重启。首次构建受本机 Cargo 镜像配置影响，改用预缓存依赖后通过。测试结束后本地日志包装器使用了 zsh 保留变量，已修正包装器，仓库入口使用 bash。托管环境的运行情况见下节。单机进程故障不涵盖机房隔离、磁盘损坏或多副本同时失效。
 
-### GitHub Actions 环境
+### 历史 GitHub Actions 环境
 
 [首次托管运行](https://github.com/lostpigxx/valkey-bifrost/actions/runs/51882707368)在启动 TiKV 8.5.2 时失败。Ubuntu runner 的文件描述符上限为 65,536，默认配置要求至少 123,880。[临时实例配置](tests/tikv.toml)将 RocksDB 与 RaftDB 的 max-open-files 各设为 8,192，单副本、重启和三副本测试共用，保留事务、持久化和副本数设置。可在单独的 Bash 子进程内用 `ulimit -n 65536` 复现该资源限制。最新结果见 [main 分支运行记录](https://github.com/lostpigxx/valkey-bifrost/actions/workflows/correctness.yml?query=branch%3Amain)。
 
@@ -113,4 +113,4 @@ Phase 4 补充了维护快照的 PD GC 安全点检查。导出、在线比对�
 
 ### 三副本 Leader 故障
 
-CI 在主套件后独立运行 `python3 tests/leader.py`，需要同时启动 3 个 TiKV 投票副本和 2 个 Valkey 实例。测试确认切分后的两个 Region 都有 3 个投票副本，再丢弃一条带 ID 的递增回包，终止业务 Region 的 Leader 并等待重新选举。本机通过，剩余 2 个投票副本保留已确认的 50 次递增，交替续写到 100。另一组键查询得到 42，原 ID 重试仍为 42，缓存读取、TTL、二进制值和后续 MSET 均符合预期。此次故障发生在请求排空之后，未验证提交 RPC 途中失去多数副本或多机网络分区。
+在主套件后独立运行 `python3 tests/leader.py`，需要同时启动 3 个 TiKV 投票副本和 2 个 Valkey 实例。测试确认切分后的两个 Region 都有 3 个投票副本，再丢弃一条带 ID 的递增回包，终止业务 Region 的 Leader 并等待重新选举。本机通过，剩余 2 个投票副本保留已确认的 50 次递增，交替续写到 100。另一组键查询得到 42，原 ID 重试仍为 42，缓存读取、TTL、二进制值和后续 MSET 均符合预期。此次故障发生在请求排空之后，未验证提交 RPC 途中失去多数副本或多机网络分区。

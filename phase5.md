@@ -52,7 +52,7 @@ HGET 复用现有有界缓存与在途读取合并。每次读取先在新快照
 
 ## P5.8 接入 Hash 差分、并发历史与故障恢复回归
 
-执行 [bash tests/phase5.sh](tests/phase5.sh)，使用 README 的依赖和临时回环集群。脚本清除外部测试目标与故障设置。前四项使用 release，后四项只在专用 fault 构建上执行。GitHub Actions 在原有正确性、三副本选主和 Phase 4 长版回归之后运行同一脚本。
+执行 [bash tests/phase5.sh](tests/phase5.sh)，使用 README 的依赖和临时回环集群。脚本清除外部测试目标与故障设置。前四项使用 release，后四项只在专用 fault 构建上执行。该阶段曾接入 GitHub Actions，现已停用。请按 README 在本地验收。
 
 | 本机验收 | 结果 |
 | --- | --- |

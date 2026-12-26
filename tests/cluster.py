@@ -57,6 +57,15 @@ def verify():
         assert a("BR.MGET", "{demo}b", KEY) == [b"abc", b"41"]
         assert a("BR.GET", KEY) == a("BR.GET", KEY) == b"41"
         assert a.stats()["bifrost_cache_hits"] == 1
+        left, right = "{demo}left", "{demo}right"
+        count = ("BR.SINTERCARD", 2, left, right, "LIMIT", 1)
+        assert b(*count).startswith(f"-MOVED {SLOT} ")
+        assert a("BR.SINTERCARD", 2, left, "{other}key").startswith("-CROSSSLOT")
+        assert a("BR.SMOVE", left, "{other}key", "p").startswith("-CROSSSLOT")
+        assert a("BR.SUNIONSTORE", left, right, "{other}key").startswith("-CROSSSLOT")
+        assert a("BR.SADD", left, "p", "q") == 2
+        assert a("BR.SADD", right, "q") == a(*count) == 1
+        assert a("BR.SISMEMBER", left, "p") == 1
         assert "owner=1 epoch=1" in ctl()
         source, target = a("CLUSTER", "MYID"), b("CLUSTER", "MYID")
         assert b("CLUSTER", "SETSLOT", SLOT, "IMPORTING", source) == "OK"
@@ -68,6 +77,8 @@ def verify():
         assert a("BR.GET", KEY).startswith("-FENCED")
         assert a("BR.SET", "{demo}other", 0).startswith("-FENCED")
         assert a("BR.MSET", KEY, 0, "{demo}b", 1).startswith("-FENCED")
+        assert a("BR.SISMEMBER", left, "p").startswith("-FENCED")
+        assert a("BR.SMOVE", left, right, "p").startswith("-FENCED")
         assert a("CLUSTER", "SETSLOT", SLOT, "MIGRATING", target) == "OK"
         assert a("BR.GET", KEY).startswith(f"-ASK {SLOT} ")
         assert b("ASKING") == "OK"
@@ -76,6 +87,9 @@ def verify():
             assert node("CLUSTER", "SETSLOT", SLOT, "NODE", target) == "OK"
         wait(lambda: a("BR.GET", KEY).startswith(f"-MOVED {SLOT} "))
         assert b("BR.MGET", KEY, "{demo}b") == [b"41", b"abc"]
+        assert b(*count) == 1 and b("BR.SMOVE", left, right, "p") == 1
+        assert b("BR.SUNIONSTORE", left, left, right) == 2
+        assert b("BR.SINTERCARD", 2, left, right) == 2
         assert b("BR.INCRBY", KEY, 1) == 42
         assert b("BR.GET", KEY) == b"42"
         assert b("BR.DEL", KEY) == 1

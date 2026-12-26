@@ -55,3 +55,39 @@ BR.SMOVE source destination member [ID deadline_ms:nonce] 与 INCRBY、HINCRBY �
 ### 分区版本耗尽回归
 
 `python3 tests/p6_revision.py` 在独立 TiKV 导入最后一次可写的分区版本。首次 SMOVE 将 0 与版本上限一同提交，修复前 BR.RESULT 可读但原 ID 重试错误返回溢出。原因是预留可能用到的新代次早于结果查询。修复后只为可生成的代次取锁，直到确需修改时才拒绝版本溢出。Hash 同步处理，避免错误覆盖跨命令的 IDCONFLICT。原 ID 重试、跨命令冲突、空删除和拒绝实际新写入的测试均通过。
+
+## P6.8 Set 原生差分、跨 Region 并发历史与故障恢复验收
+
+统一入口为 [bash tests/phase6.sh](tests/phase6.sh)。与前期回归共用 Rust、Python 标准库、Valkey 9.1.0 和 PD/TiKV 8.5.2，先运行 release 构建，再构建独立的 fault 产物用于暂停、终止和丢弃确认。在仓库根目录按 README 运行，测试只使用临时回环数据库。本次未使用 GitHub Actions。
+
+| 本机复现 | 结果 |
+| --- | --- |
+| `tests/p6_set.py`、`tests/p6_revision.py` | 内存与切分 TiKV 验证 15 条 Set 命令及原有跨类型行为，极限版本专项回归通过。用真实 valkey-cli 执行 README 示例，交集为 0，合并后恰好 3 个成员 |
+| `tests/p6_diff.py` | 原生 Valkey 与 BR. 对照。两个后端各跑 RESP2、RESP3，种子 682、683 每组 500 步，合计 2000 步。22 种随机命令的响应和操作后相关键的类型、内容、期限状态均一致 |
+| `tests/p6_history.py` | 种子 688，两个进程四个客户端。显式切分授权与业务数据，再将 A、B 的成员记录分到不同 Region。64 组共 1024 个事件都能找到满足实时顺序的串行解释。检查器拒绝丢失成员、重复成员和重复 ID 返回改变三个反例 |
+| `tests/p6_lifecycle.py`、`tests/p6_restore.py` | 在锁等待、TTL、清理、缓存、交接与导入确认丢失处实测。旧备份可升级，新备份再次导出字节一致，全部 15 份损坏文件被拒绝 |
+| `tests/p6_faults.py` | 单 Region 一阶段提交后崩溃，加上跨 Region 锁后、暂存后、预写后、确认丢失、主键提交后和部分次级提交后的 SMOVE 与 SUNIONSTORE，共 13 例。核对两边成员、计数、TTL、缓存、revision 和原 ID 结果均通过 |
+| `tests/p6_faults.py` 三投票副本 | 在 Commit RPC 途中暂停多数副本或终止 Leader。两次都返回 UNKNOWN。前者恢复后查到结果 1，成员已移动。后者查不到结果，成员仍在源集合。没有根据空结果重发写入，也不要求每次故障的提交结局相同 |
+| `bash tests/correctness.sh` 与 `python3 tests/leader.py` | 格式、Clippy、28 项常规测试及单 Region、切分 Region 各 21 项集成测试通过。临时 Valkey Cluster 验证动态路由、跨槽拒绝、交接后旧缓存拒绝服务与新节点读写。原有重启、恢复及三副本选主通过 |
+| `bash tests/phase4.sh --seed 460 --rounds 32 --steps 128` 与 `bash tests/phase5.sh` | 故障、恢复、4096 步随机组合、Hash 差分与并发历史等回归均通过 |
+
+### 失败与复验
+
+同时运行四套本地回归时，曾有一次锁后崩溃用例在核对原值、计数、期限、版本和结果后，新增成员的 SADD 没有返回预期的 1。原断言未记录回复，无法确认原因。已增加实际回复、超时、未确认提交计数和只读成员状态的失败诊断。没有修改超时、放宽断言或重发未决写。之后完整 P6 通过，另在三套新建数据库中顺序复跑 13 个提交边界场景，合计 39 例均通过。保留该次未能稳定复现的失败记录。
+
+单独复现提交边界时，设置 BIFROST_MODULE 指向 fault 构建并使用同目录的 bifrost-ctl，在仓库根目录执行以下命令。
+
+```sh
+PYTHONPATH=tests python3 - <<'PY'
+from p4_commit import check
+from p6_faults import prepare
+from stack import tikv
+for _ in range(3):
+    with tikv() as pd:
+        check(pd, prepare, "p6")
+PY
+```
+
+### 范围与风险
+
+差分按成员集合对比，不依赖集合枚举顺序，正 TTL 只对比生效状态，绝对期限与失效边界由恢复和受控暂停另测。并发检查限固定种子、有限历史和本机临时进程。未覆盖真实多机网络分区、物理磁盘损坏、所有并发调度与超大对象。当前只有整键 TTL，不支持跨槽运算、随机取出或在线迁槽。

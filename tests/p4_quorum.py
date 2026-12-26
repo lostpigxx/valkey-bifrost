@@ -32,18 +32,7 @@ def stopped(nodes):
                 node.send_signal(signal.SIGCONT)
 
 
-def check(pd, api, nodes, warm, majority, field=None):
-    tag = "noquorum" if majority else "election"
-    key, rid = "{" + tag + "}k", token(300000)
-    if field is None:
-        assert warm("BR.SET", key, 40, "PX", 300000) == "OK"
-        read, incr, base = ("BR.GET", key), ("BR.INCRBY", key), 1
-    else:
-        assert warm("BR.HSET", key, field, 40, "other", 8) == 2
-        assert warm("BR.PEXPIRE", key, 300000) == 1
-        read, incr, base = ("BR.HGET", key, field), ("BR.HINCRBY", key, field), 2
-    assert warm(*read) == warm(*read) == b"40"
-    cmd = (*incr, 2, "ID", rid)
+def interrupt(pd, api, nodes, warm, majority, cmd, read, expected):
     with blocked(pd, "prewritten", cmd, timeout=6000 if majority else 45000) as (gate, proc, c):
         victim = leader(api)
         paused = [nodes[victim]]
@@ -62,12 +51,28 @@ def check(pd, api, nodes, warm, majority, field=None):
                 wait(lambda: all(r.get("leader", {}).get("store_id") in set(nodes)-{victim}
                                  for r in business(api)), timeout=80)
                 reply = c.read()
-                assert reply == 42 or str(reply).startswith("-UNKNOWN"), reply
+                assert reply == expected or str(reply).startswith("-UNKNOWN"), reply
         assert c.stats()["bifrost_txn_begin_calls"] == 1
     if majority:
         wait(lambda: replicated(business(api), nodes), timeout=90)
-    if reply != 42:
+    if reply != expected:
         time.sleep(21)
+    return victim, reply
+
+
+def check(pd, api, nodes, warm, majority, field=None):
+    tag = "noquorum" if majority else "election"
+    key, rid = "{" + tag + "}k", token(300000)
+    if field is None:
+        assert warm("BR.SET", key, 40, "PX", 300000) == "OK"
+        read, incr, base = ("BR.GET", key), ("BR.INCRBY", key), 1
+    else:
+        assert warm("BR.HSET", key, field, 40, "other", 8) == 2
+        assert warm("BR.PEXPIRE", key, 300000) == 1
+        read, incr, base = ("BR.HGET", key, field), ("BR.HINCRBY", key, field), 2
+    assert warm(*read) == warm(*read) == b"40"
+    cmd = (*incr, 2, "ID", rid)
+    victim, reply = interrupt(pd, api, nodes, warm, majority, cmd, read, 42)
     with valkey(f"pd_endpoints={pd}", "timeout_ms=20000") as port, Client(port) as fresh:
         fresh.conn.settimeout(25)
         result = fresh("BR.RESULT", key, rid)
@@ -88,7 +93,7 @@ def check(pd, api, nodes, warm, majority, field=None):
         print(tag, "primary", victim, "reply", reply, "receipt", result, "value", number, flush=True)
 
 
-def run(field=None):
+def run(field=None, scenario=check):
     with cluster() as (endpoint, api, nodes):
         wait(lambda: replicated(business(api), nodes), timeout=100)
         separated = split(endpoint, replicas=3)
@@ -96,8 +101,8 @@ def run(field=None):
              replicated(business(api), nodes), timeout=60)
         with valkey(f"pd_endpoints={endpoint}", "cache_entries=64", "timeout_ms=3000") as port:
             with Client(port) as observer:
-                check(endpoint, api, nodes, observer, True, field)
-                check(endpoint, api, nodes, observer, False, field)
+                scenario(endpoint, api, nodes, observer, True, field)
+                scenario(endpoint, api, nodes, observer, False, field)
         assert separated()
 
 
