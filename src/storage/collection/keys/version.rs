@@ -41,34 +41,54 @@ impl Plan<'_> {
     fn read_versioned(&self, req: &Request, read: &VersionRead, cluster: u64) -> Result<Reply> {
         let pair = |name: &[u8]| {
             let live = self.live_key(name)?;
-            let token = self.version(name, &live, cluster)?.encode(name);
+            let version = self.version(name, &live, cluster)?;
+            let token = Reply::Value(Some(version.encode(name)));
             let value = match (read, live) {
-                (VersionRead::Type, value) => Reply::Type(match value {
+                (VersionRead::Type | VersionRead::Metadata(_), value) => Reply::Type(match value {
                     None => "none",
                     Some(Live::String(_)) => "string",
                     Some(Live::Collection(h)) => h.kind.name(),
                 }),
-                (_, None) => Reply::Value(None),
-                (VersionRead::Field(field), Some(Live::Collection(h))) if h.kind == Kind::Hash => {
-                    let v = self
-                        .view
-                        .get(&object::field_key(req, h.generation, field))
-                        .cloned();
-                    if v.as_ref()
-                        .is_some_and(|r| r.len() > crate::protocol::MAX_VALUE)
-                    {
-                        return Err(Error::Corrupt);
+                (VersionRead::Fields(fields, multi), value) => {
+                    let generation = match value {
+                        None => None,
+                        Some(Live::Collection(h)) if h.kind == Kind::Hash => Some(h.generation),
+                        _ => return Err(Error::WrongType),
+                    };
+                    let field = |f: &Vec<u8>| {
+                        let v =
+                            generation.and_then(|g| self.view.get(&object::field_key(req, g, f)));
+                        if v.is_some_and(|r| r.len() > crate::protocol::MAX_VALUE) {
+                            return Err(Error::Corrupt);
+                        }
+                        Ok(Reply::Value(v.cloned()))
+                    };
+                    if *multi {
+                        Reply::Array(fields.iter().map(field).collect::<Result<_>>()?)
+                    } else {
+                        field(&fields[0])?
                     }
-                    Reply::Value(v)
                 }
+                (_, None) => Reply::Value(None),
                 (VersionRead::Get | VersionRead::Many(_), Some(Live::String(v))) => {
                     Reply::Value(Some(v.value))
                 }
                 _ => return Err(Error::WrongType),
             };
-            Ok(Reply::Array(vec![value, Reply::Value(Some(token))]))
+            let mut row = vec![value, token];
+            if matches!(read, VersionRead::Metadata(_)) {
+                let ttl = match (version.kind, version.expires) {
+                    (0, _) => -2,
+                    (_, 0) => -1,
+                    (_, expires) => {
+                        i64::try_from(expires - self.now).map_err(|_| Error::Overflow)?
+                    }
+                };
+                row.push(Reply::Number(ttl));
+            }
+            Ok(Reply::Array(row))
         };
-        if let VersionRead::Many(names) = read {
+        if let VersionRead::Many(names) | VersionRead::Metadata(names) = read {
             return Ok(Reply::Array(
                 names.iter().map(|n| pair(n)).collect::<Result<_>>()?,
             ));
@@ -90,7 +110,7 @@ impl Store {
         let slot = req.slot;
         let mut keys = BTreeSet::from([vec![8], slot_key(slot)]);
         let names = match read {
-            VersionRead::Many(names) => names.as_slice(),
+            VersionRead::Many(names) | VersionRead::Metadata(names) => names.as_slice(),
             _ => std::slice::from_ref(&req.key),
         };
         for name in names {
@@ -108,17 +128,18 @@ impl Store {
             .snapshot(ts, TransactionOptions::new_optimistic().read_only())
             .with_read_locks(self.reads.locks.clone());
         let mut view = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
-        if let VersionRead::Field(f) = read {
+        if let VersionRead::Fields(fields, _) = read {
             if let Some(h) = Plan::new(req, self.owner, &view, now)
                 .header(&req.key)?
                 .filter(|h| h.kind == Kind::Hash && h.live(now))
             {
                 #[cfg(feature = "fault-injection")]
                 tikv_client::test_gate::pause("version_field").await;
-                let key = object::field_key(req, h.generation, f);
-                if let Some(v) = snapshot.get(key.clone()).await.map_err(unavailable)? {
-                    view.insert(key, v);
-                }
+                let keys: BTreeSet<_> = fields
+                    .iter()
+                    .map(|f| object::field_key(req, h.generation, f))
+                    .collect();
+                view.extend(by_key(snapshot.batch_get(keys).await.map_err(unavailable)?));
             }
         }
         check_snapshot(client, version).await?;

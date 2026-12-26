@@ -115,7 +115,8 @@ pub enum VersionRead {
     Type,
     Get,
     Many(Vec<Vec<u8>>),
-    Field(Vec<u8>),
+    Metadata(Vec<Vec<u8>>),
+    Fields(Vec<Vec<u8>>, bool),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -455,17 +456,31 @@ impl Request {
                 Operation::Versioned(VersionRead::Type)
             }
             [] if cmd.eq_ignore_ascii_case(b"BR.GETV") => Operation::Versioned(VersionRead::Get),
-            [field] if cmd.eq_ignore_ascii_case(b"BR.HGETV") => {
-                if field.len() > MAX_FIELD {
+            _ if cmd.eq_ignore_ascii_case(b"BR.HGETV")
+                || cmd.eq_ignore_ascii_case(b"BR.HMGETV") =>
+            {
+                let multi = cmd.eq_ignore_ascii_case(b"BR.HMGETV");
+                if tail.is_empty() || tail.len() > if multi { 16 } else { 1 } {
+                    return Err(Error::Arguments);
+                }
+                if tail.iter().any(|f| f.len() > MAX_FIELD) {
                     return Err(Error::TooLarge);
                 }
-                Operation::Versioned(VersionRead::Field(field.to_vec()))
-            }
-            _ if cmd.eq_ignore_ascii_case(b"BR.MGETV") => {
-                validate_keys(slot, &args[1..], false)?;
-                Operation::Versioned(VersionRead::Many(
-                    args[1..].iter().map(|k| k.to_vec()).collect(),
+                Operation::Versioned(VersionRead::Fields(
+                    tail.iter().map(|f| f.to_vec()).collect(),
+                    multi,
                 ))
+            }
+            _ if cmd.eq_ignore_ascii_case(b"BR.MGETV")
+                || cmd.eq_ignore_ascii_case(b"BR.MVERSION") =>
+            {
+                validate_keys(slot, &args[1..], false)?;
+                let names = args[1..].iter().map(|k| k.to_vec()).collect();
+                Operation::Versioned(if cmd.eq_ignore_ascii_case(b"BR.MVERSION") {
+                    VersionRead::Metadata(names)
+                } else {
+                    VersionRead::Many(names)
+                })
             }
             _ if cmd
                 .get(..4)
