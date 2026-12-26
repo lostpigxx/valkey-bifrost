@@ -41,6 +41,7 @@ struct Config {
     workers: usize,
     cache_entries: usize,
     write_batch: usize,
+    point_cleanup: bool,
     write_adaptive: bool,
     limit: usize,
     deadline: Duration,
@@ -59,6 +60,7 @@ impl Config {
             workers: 4,
             cache_entries: 0,
             write_batch: MAX_BATCH,
+            point_cleanup: true,
             write_adaptive: true,
             limit: 256,
             deadline: Duration::from_secs(5),
@@ -82,6 +84,7 @@ impl Config {
                 }
                 "owner" => cfg.owner.id = bounded(v, 1, u64::MAX)?,
                 "epoch" => cfg.owner.epoch = bounded(v, 1, u64::MAX)?,
+                "point_cleanup" => cfg.point_cleanup = bounded(v, 0, 1)? == 1,
                 "write_adaptive" => cfg.write_adaptive = bounded(v, 0, 1)? == 1,
                 "write_batch" => cfg.write_batch = bounded(v, 1, MAX_BATCH)?,
                 "cache_entries" => cfg.cache_entries = bounded(v, 0, 4096)?,
@@ -165,6 +168,7 @@ impl Service {
             store: Arc::new(
                 store
                     .with_cache(cfg.cache_entries)
+                    .with_point_cleanup(cfg.point_cleanup)
                     .with_write_batch(cfg.write_batch)
                     .with_adaptive_writes(cfg.write_adaptive),
             ),
@@ -377,6 +381,9 @@ mod tests {
         assert!(Config::parse(&[b"backend=memory", b"timeout_ms=0"]).is_none());
         assert!(Config::parse(&[b"backend=memory", b"owner=2"]).is_none());
         assert!(Config::parse(&[b"owner=2", b"owner=1"]).is_none());
+        assert!(Config::parse(&[]).unwrap().point_cleanup);
+        assert!(!Config::parse(&[b"point_cleanup=0"]).unwrap().point_cleanup);
+        assert!(Config::parse(&[b"point_cleanup=2"]).is_none());
         assert!(Config::parse(&[]).unwrap().write_adaptive);
         assert!(
             !Config::parse(&[b"write_adaptive=0"])

@@ -65,3 +65,63 @@ async fn prewrite_rejects_expired_lock_after_another_writer_commits() {
     );
     check.rollback().await.unwrap();
 }
+
+// On a current-thread runtime the spawned secondary commit cannot run
+// before block_on returns. Drop the runtime to leave real secondary locks.
+#[test]
+#[ignore = "requires isolated TiKV via tests/stack.py"]
+fn snapshot_cleanup_is_scoped_to_committed_keys() {
+    use std::sync::Arc;
+    use tikv_client::transaction::ReadLocks;
+
+    let runtime = || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let keys = ["secondary:a", "secondary:b", "secondary:c"];
+    let before = runtime().block_on(async {
+        let client = connect().await;
+        let mut tx = client.begin_pessimistic().await.unwrap();
+        tx.put("secondary:primary".to_owned(), vec![1])
+            .await
+            .unwrap();
+        for k in keys {
+            tx.put(k.to_owned(), vec![42]).await.unwrap();
+        }
+        let before = client.current_timestamp().await.unwrap();
+        assert!(tx.commit().await.unwrap().is_some());
+        before
+    });
+
+    runtime().block_on(async {
+        let client = connect().await;
+        let locks = Arc::new(ReadLocks::new(true));
+        let options = TransactionOptions::new_optimistic().read_only();
+        let mut now = client
+            .snapshot(client.current_timestamp().await.unwrap(), options.clone())
+            .with_read_locks(locks.clone());
+        assert_eq!(now.get(keys[0].to_owned()).await.unwrap(), Some(vec![42]));
+        assert_eq!(locks.counts(), (1, 1, 1));
+        // Two more keys of the same committed transaction, same Region.
+        let rest = now
+            .batch_get(keys[1..].iter().map(|k| k.to_string()))
+            .await
+            .unwrap()
+            .map(|pair| pair.1)
+            .collect::<Vec<_>>();
+        assert_eq!(rest, [vec![42], vec![42]]);
+        let (checks, resolves, points) = locks.counts();
+        assert!((2..=3).contains(&checks));
+        assert_eq!((resolves, points), (3, 3));
+        let mut old = client.snapshot(before, options).with_read_locks(locks);
+        assert_eq!(
+            old.batch_get(keys.map(str::to_owned))
+                .await
+                .unwrap()
+                .count(),
+            0
+        );
+    });
+}

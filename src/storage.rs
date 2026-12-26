@@ -184,6 +184,11 @@ impl Store {
         }
     }
 
+    pub(crate) fn with_point_cleanup(mut self, enabled: bool) -> Self {
+        self.reads.locks = Arc::new(tikv_client::transaction::ReadLocks::new(enabled));
+        self
+    }
+
     pub fn with_cache(mut self, entries: usize) -> Self {
         self.cache = std::num::NonZeroUsize::new(entries).map(Cache::new);
         self
@@ -301,10 +306,12 @@ impl Store {
             let view = self.reads.view(&batch, client).await?;
             let now = view.ts.physical as u64;
             let snapshot = || {
-                client.snapshot(
-                    view.ts.clone(),
-                    TransactionOptions::new_optimistic().read_only(),
-                )
+                client
+                    .snapshot(
+                        view.ts.clone(),
+                        TransactionOptions::new_optimistic().read_only(),
+                    )
+                    .with_read_locks(self.reads.locks.clone())
             };
             let state = match view.values.get(&meta) {
                 Some(raw) => State::decode(Some(raw.clone()))?,

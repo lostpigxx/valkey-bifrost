@@ -42,6 +42,36 @@ fn format_key_for_log(key: &[u8]) -> String {
     format!("len={}, prefix={:?}", key.len(), &key[..prefix_len])
 }
 
+/// Opt-in policy shared by a store's read-only snapshots. These counters
+/// measure logical operations, excluding retries inside a single operation.
+pub struct ReadLocks {
+    point: bool,
+    checks: std::sync::atomic::AtomicU64,
+    resolves: std::sync::atomic::AtomicU64,
+    points: std::sync::atomic::AtomicU64,
+}
+
+impl ReadLocks {
+    pub fn new(point: bool) -> Self {
+        Self {
+            point,
+            checks: 0.into(),
+            resolves: 0.into(),
+            points: 0.into(),
+        }
+    }
+
+    /// Transaction status checks, all resolutions and key-scoped resolutions.
+    pub fn counts(&self) -> (u64, u64, u64) {
+        use std::sync::atomic::Ordering::Relaxed;
+        (
+            self.checks.load(Relaxed),
+            self.resolves.load(Relaxed),
+            self.points.load(Relaxed),
+        )
+    }
+}
+
 /// _Resolves_ the given locks. Returns locks still live. When there is no live locks, all the given locks are resolved.
 ///
 /// If a key has a lock, the latest status of the key is unknown. We need to "resolve" the lock,
@@ -49,11 +79,13 @@ fn format_key_for_log(key: &[u8]) -> String {
 /// the key. We first use `CheckTxnStatus` to get the transaction's final status (committed or
 /// rolled back), then use `ResolveLock` to resolve the remaining locks in the transaction.
 pub async fn resolve_locks(
+    reads: Option<&ReadLocks>,
     locks: Vec<kvrpcpb::LockInfo>,
     timestamp: Timestamp,
     pd_client: Arc<impl PdClient>,
     keyspace: Keyspace,
 ) -> Result<Vec<kvrpcpb::LockInfo> /* live_locks */> {
+    use std::sync::atomic::Ordering::Relaxed;
     debug!("resolving locks");
     let ts = pd_client.clone().get_timestamp().await?;
     let caller_start_ts = timestamp.version();
@@ -92,6 +124,9 @@ pub async fn resolve_locks(
         let commit_version = match commit_versions.get(&lock.lock_version) {
             Some(&commit_version) => Some(commit_version),
             None => {
+                if let Some(stats) = reads {
+                    stats.checks.fetch_add(1, Relaxed);
+                }
                 // TODO: handle primary mismatch error.
                 let status = lock_resolver
                     .get_txn_status_from_lock(
@@ -123,16 +158,35 @@ pub async fn resolve_locks(
         };
 
         if let Some(commit_version) = commit_version {
+            // The lock key is already keyspace-encoded. Use the original
+            // Region-wide resolver for rollback or unsupported lock kinds.
+            let point = reads.is_some_and(|r| r.point)
+                && commit_version > 0
+                && !lock.is_txn_file
+                && !lock.use_async_commit
+                && matches!(
+                    kvrpcpb::Op::try_from(lock.lock_type),
+                    Ok(kvrpcpb::Op::Put | kvrpcpb::Op::Del | kvrpcpb::Op::Insert)
+                );
+            if let Some(stats) = reads {
+                stats.resolves.fetch_add(1, Relaxed);
+                if point {
+                    stats.points.fetch_add(1, Relaxed);
+                }
+            }
             let cleaned_region = resolve_lock_with_retry(
-                &lock.key,
-                lock.lock_version,
+                &lock,
                 commit_version,
-                lock.is_txn_file,
+                point,
                 pd_client.clone(),
                 keyspace,
                 OPTIMISTIC_BACKOFF,
             )
             .await?;
+            // Other keys in the same Region may still be locked.
+            if point {
+                continue;
+            }
             clean_regions
                 .entry(lock.lock_version)
                 .or_default()
@@ -143,14 +197,16 @@ pub async fn resolve_locks(
 }
 
 async fn resolve_lock_with_retry(
-    #[allow(clippy::ptr_arg)] key: &Vec<u8>,
-    start_version: u64,
+    lock: &kvrpcpb::LockInfo,
     commit_version: u64,
-    is_txn_file: bool,
+    point: bool,
     pd_client: Arc<impl PdClient>,
     keyspace: Keyspace,
     mut backoff: Backoff,
 ) -> Result<RegionVerId> {
+    let key = &lock.key;
+    let start_version = lock.lock_version;
+    let is_txn_file = lock.is_txn_file;
     debug!("resolving locks with retry");
     let mut attempt = 0;
     loop {
@@ -158,8 +214,11 @@ async fn resolve_lock_with_retry(
         debug!("resolving locks: attempt {}", attempt);
         let store = pd_client.clone().store_for_key(key.into()).await?;
         let ver_id = store.region_with_leader.ver_id();
-        let request =
+        let mut request =
             requests::new_resolve_lock_request(start_version, commit_version, is_txn_file);
+        if point {
+            request.keys.push(key.clone());
+        }
         let plan_builder =
             match crate::request::PlanBuilder::new(pd_client.clone(), keyspace, request)
                 .single_region_with_store(store.clone())
@@ -651,10 +710,20 @@ mod tests {
 
         let key = vec![1];
         let region1 = MockPdClient::region1();
-        let resolved_region =
-            resolve_lock_with_retry(&key, 1, 2, false, client.clone(), keyspace, backoff.clone())
-                .await
-                .unwrap();
+        let resolved_region = resolve_lock_with_retry(
+            &kvrpcpb::LockInfo {
+                key,
+                lock_version: 1,
+                ..Default::default()
+            },
+            2,
+            false,
+            client.clone(),
+            keyspace,
+            backoff.clone(),
+        )
+        .await
+        .unwrap();
         assert_eq!(region1.ver_id(), resolved_region);
 
         // Test resolve lock over retry limit
@@ -664,9 +733,20 @@ mod tests {
         )
         .unwrap();
         let key = vec![100];
-        resolve_lock_with_retry(&key, 3, 4, false, client, keyspace, backoff)
-            .await
-            .expect_err("should return error");
+        resolve_lock_with_retry(
+            &kvrpcpb::LockInfo {
+                key,
+                lock_version: 3,
+                ..Default::default()
+            },
+            4,
+            false,
+            client,
+            keyspace,
+            backoff,
+        )
+        .await
+        .expect_err("should return error");
     }
 
     #[tokio::test]
@@ -702,9 +782,15 @@ mod tests {
         lock.lock_version = 1;
         lock.lock_ttl = 100; // not expired under MockPdClient's Timestamp::default()
 
-        let live_locks = resolve_locks(vec![lock], Timestamp::default(), client, Keyspace::Disable)
-            .await
-            .unwrap();
+        let live_locks = resolve_locks(
+            None,
+            vec![lock],
+            Timestamp::default(),
+            client,
+            Keyspace::Disable,
+        )
+        .await
+        .unwrap();
 
         assert!(live_locks.is_empty());
         assert_eq!(check_txn_status_count.load(Ordering::SeqCst), 1);

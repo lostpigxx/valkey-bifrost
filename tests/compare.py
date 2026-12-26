@@ -15,6 +15,8 @@ CASES = {
               ("hot", "incr", 100, 30000), ("spread", "incr", 1, 1000)],
     "isolation": [("spread", "invalid", 100, 20000), ("spread", "incr", 100, 30000),
                   ("spread", "0", 100, 20000)],
+    "tail": [("spread", "90", 100, 60000), ("spread", "50", 100, 32000),
+             ("spread", "incr", 100, 30000), ("hot", "incr", 100, 20000)],
     "phase2": [("spread", "incr", 100, 30000), ("spread", "0", 100, 20000),
                ("spread", "incr", 32, 12000), ("hot", "incr", 100, 20000),
                ("spread", "incr", 1, 800)],
@@ -76,7 +78,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--cache", type=int, default=0)
     args = parser.parse_args()
-    args.split = args.split or args.suite in ("split", "phase2")
+    args.split = args.split or args.suite in ("split", "phase2", "tail")
     assert args.rounds > 0 and args.modules[0].stem != args.modules[1].stem
     matrix.LOAD.parent.mkdir(exist_ok=True, parents=True)
     subprocess.run(["rustc", "--edition=2021", "-O", Path(__file__).with_name("load.rs"),

@@ -83,6 +83,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         PlanBuilder {
             pd_client: self.pd_client.clone(),
             plan: ResolveLock {
+                reads: None,
                 inner: self.plan,
                 timestamp,
                 backoff,
@@ -91,6 +92,21 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             phantom: PhantomData,
         }
+    }
+
+    pub(crate) fn resolve_read_lock(
+        self,
+        timestamp: Timestamp,
+        backoff: Backoff,
+        keyspace: Keyspace,
+        reads: Option<Arc<crate::transaction::ReadLocks>>,
+    ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
+    where
+        P::Result: HasLocks,
+    {
+        let mut builder = self.resolve_lock(timestamp, backoff, keyspace);
+        builder.plan.reads = reads;
+        builder
     }
 
     pub fn cleanup_locks(

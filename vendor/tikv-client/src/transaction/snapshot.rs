@@ -23,6 +23,12 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    /// Configure only Get and BatchGet on this snapshot, never writer plans.
+    pub fn with_read_locks(mut self, reads: std::sync::Arc<super::ReadLocks>) -> Self {
+        self.transaction.read_locks = Some(reads);
+        self
+    }
+
     /// Get the value associated with the given key.
     pub async fn get(&mut self, key: impl Into<Key>) -> Result<Option<Value>> {
         trace!("invoking get request on snapshot");

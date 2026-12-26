@@ -55,6 +55,7 @@ valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
 | `max_inflight` | 256 | 最多挂起 1 至 4096 个请求，满时返回 BUSY |
 | `timeout_ms` | 5000 | 异步处理时间上限，1 至 120000 毫秒 |
 | `write_batch` | 16 | TiKV 跨键合批上限，取 1 到 16。设为 1 关闭跨键合批，保留同键递增合批 |
+| `point_cleanup` | 1 | GET 快照只对已确认提交的普通锁按键清理。设为 0 恢复 SDK 按 Region 清理 |
 | `write_adaptive` | 1 | 根据积压和排队耗时调整并发及每批上限。设为 0 固定 8 路并发。两种模式每批编码键和输入值合计最多 64 KiB |
 | `cache_entries` | 0 | 0 关闭缓存，最多 4096 项。按条目限制，单个值最大 1 MiB |
 

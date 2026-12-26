@@ -28,6 +28,7 @@ mod lock;
 pub mod lowering;
 mod requests;
 pub use lock::LockResolver;
+pub use lock::ReadLocks;
 pub use lock::ResolveLocksContext;
 pub use lock::ResolveLocksOptions;
 mod snapshot;

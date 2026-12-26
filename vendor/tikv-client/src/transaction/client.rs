@@ -336,6 +336,7 @@ impl Client {
         let mut live_locks = locks;
         loop {
             let resolved_locks = resolve_locks(
+                None,
                 live_locks.encode_keyspace(self.keyspace, KeyMode::Txn),
                 timestamp.clone(),
                 self.pd.clone(),

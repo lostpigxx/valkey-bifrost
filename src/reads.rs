@@ -58,6 +58,7 @@ impl Batch {
 }
 
 pub struct Reads {
+    pub locks: Arc<tikv_client::transaction::ReadLocks>,
     tail: Mutex<Weak<Batch>>,
     permits: Semaphore,
     snapshots: AtomicU64,
@@ -66,6 +67,7 @@ pub struct Reads {
 impl Reads {
     pub fn new() -> Self {
         Self {
+            locks: Arc::new(tikv_client::transaction::ReadLocks::new(true)),
             tail: Mutex::new(Weak::new()),
             permits: Semaphore::new(8),
             snapshots: 0.into(),
@@ -97,8 +99,9 @@ impl Reads {
                 let keys = batch.seal();
                 self.snapshots.fetch_add(1, Relaxed);
                 let ts = client.current_timestamp().await.map_err(unavailable)?;
-                let mut snapshot =
-                    client.snapshot(ts.clone(), TransactionOptions::new_optimistic().read_only());
+                let mut snapshot = client
+                    .snapshot(ts.clone(), TransactionOptions::new_optimistic().read_only())
+                    .with_read_locks(self.locks.clone());
                 let values = if keys.len() == 1 {
                     let mut values = Map::new();
                     let key = keys.into_iter().next().unwrap();

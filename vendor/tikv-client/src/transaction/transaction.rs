@@ -85,6 +85,7 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     rpc: Arc<PdC>,
     options: TransactionOptions,
     keyspace: Keyspace,
+    pub(super) read_locks: Option<Arc<super::ReadLocks>>,
     is_heartbeat_started: bool,
     start_instant: Instant,
 }
@@ -108,6 +109,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             rpc,
             options,
             keyspace,
+            read_locks: None,
             is_heartbeat_started: false,
             start_instant: std::time::Instant::now(),
         }
@@ -140,11 +142,12 @@ impl<PdC: PdClient> Transaction<PdC> {
         let retry_options = self.options.retry_options.clone();
         let keyspace = self.keyspace;
 
+        let reads = self.read_locks.clone();
         self.buffer
             .get_or_else(key, |key| async move {
                 let request = new_get_request(key, timestamp.clone());
                 let plan = PlanBuilder::new(rpc, keyspace, request)
-                    .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
+                    .resolve_read_lock(timestamp, retry_options.lock_backoff, keyspace, reads)
                     .retry_multi_region(DEFAULT_REGION_BACKOFF)
                     .merge(CollectSingle)
                     .post_process_default()
@@ -275,11 +278,12 @@ impl<PdC: PdClient> Transaction<PdC> {
             .map(move |k| k.into().encode_keyspace(keyspace, KeyMode::Txn));
         let retry_options = self.options.retry_options.clone();
 
+        let reads = self.read_locks.clone();
         self.buffer
             .batch_get_or_else(keys, move |keys| async move {
                 let request = new_batch_get_request(keys, timestamp.clone());
                 let plan = PlanBuilder::new(rpc, keyspace, request)
-                    .resolve_lock(timestamp, retry_options.lock_backoff, keyspace)
+                    .resolve_read_lock(timestamp, retry_options.lock_backoff, keyspace, reads)
                     .retry_multi_region(retry_options.region_backoff)
                     .merge(Collect)
                     .plan();
