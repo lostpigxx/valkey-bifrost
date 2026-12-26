@@ -4,10 +4,15 @@ from contextlib import ExitStack
 import json
 import random
 from threading import Barrier, Lock
+import time
 
 from module import Client, encode, valkey
 from regions import split
 from stack import tikv, wait
+
+# Pinned tikv-client MAX_TTL (transaction.rs), plus the same expiry margin
+# as tests/locked.rs. Process exit stops renewal of pessimistic locks.
+LOCK_EXPIRY_SECONDS = 21
 
 
 def race(ports):
@@ -92,19 +97,30 @@ def crash(pd, cached):
         assert pending > 0
         proc.kill()
         proc.wait(timeout=10)
+        locks_expire = time.monotonic() + LOCK_EXPIRY_SECONDS
 
-    # Never resend any ambiguous increment. Wait out any abandoned locks by
-    # retrying reads only. Use a different delta for the post-restart write.
+    # A snapshot can see committed data through a pure pessimistic lock.
+    # Check acknowledged data immediately, retrying only transient read errors.
     with valkey(f"pd_endpoints={pd}") as fresh, Client(fresh) as c:
         def visible():
-            return c("BR.GET", keys[0]) == b"1" and cached("BR.GET", keys[0]) == b"1"
+            for reader in (c, cached):
+                reply = reader("BR.GET", keys[0])
+                if reply in ("-ERR storage read timeout", "-ERR storage unavailable"):
+                    return False
+                assert reply == b"1", (keys[0], reply)
+            return True
 
         wait(visible, timeout=45)
+        # Snapshot visibility alone does not establish write readiness. Give
+        # orphaned locks their TTL before taking the baseline for new writes.
+        time.sleep(max(0, locks_expire - time.monotonic()))
         values = [int(c("BR.GET", key)) for key in keys]
         assert values[0] == 1 and set(values) <= {0, 1}
         for key, value in zip(keys, values):
             assert int(cached("BR.GET", key)) == value
-            assert c("BR.INCRBY", key, 10) == value + 10
+            # Send exactly once. Never retry a write, including on UNKNOWN.
+            reply = c("BR.INCRBY", key, 10)
+            assert reply == value + 10, (key, value, reply)
             assert int(cached("BR.GET", key)) == value + 10
         print(json.dumps(dict(admitted=len(keys), pending_before_crash=pending,
                               observed_after_restart=sum(values))), flush=True)

@@ -19,6 +19,8 @@ P3.0 建立基线时，本机 macOS ARM64（PD x86_64）通过格式、Clippy、
 
 [首次托管运行](https://github.com/lostpigxx/valkey-bifrost/actions/runs/51882707368)在启动 TiKV 8.5.2 时失败。Ubuntu runner 的文件描述符上限为 65,536，默认配置要求至少 123,880。[临时实例配置](tests/tikv.toml)将 RocksDB 与 RaftDB 的 max-open-files 各设为 8,192，单副本、重启和三副本测试共用，保留事务、持久化和副本数设置。可在单独的 Bash 子进程内用 `ulimit -n 65536` 复现该资源限制。最新结果见 [main 分支运行记录](https://github.com/lostpigxx/valkey-bifrost/actions/workflows/correctness.yml?query=branch%3Amain)。
 
+[第二次托管运行](https://github.com/lostpigxx/valkey-bifrost/actions/runs/51883441893)已通过两轮 TiKV 测试，随后在 Valkey 崩溃后新写入的断言处失败。本机重复复现取得 UNKNOWN，超时 1 次，已完成的锁调用和提交调用均为 0。快照能看到已确认值时，崩溃进程的悲观锁仍可能有效。[崩溃测试](tests/faults.py)在重启后立即核对已确认值，只允许暂时性读错误重试。从旧进程退出计时，经过 SDK 的 20 秒锁期限和 1 秒余量后，再检查全部 96 个键并逐键发送一次新递增。保留默认请求时限和原有计数断言，不重发任何结果未知的写入。
+
 ## P3.1 递增请求 ID 与结果查询
 
 `BR.INCRBY key delta [ID deadline_ms:nonce]` 兼容旧格式。ID 只在同一 DB 0 二进制键内有效，跨连接、Valkey 重启和槽交接保留。截止时间使用正整数 Unix 毫秒，冒号后的随机串为 1～64 字节。两者共同组成 ID。锁齐后按 PD 时间要求 `now < deadline <= now + 86400000`，内存后端使用本机时间。客户端应预留时钟误差和处理时间。例如在 shell 中执行
