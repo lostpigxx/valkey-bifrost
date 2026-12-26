@@ -155,9 +155,59 @@ impl<'a> Plan<'a> {
         Ok(changed.len() as i64)
     }
 
+    fn all(&self, name: &[u8]) -> Result<BTreeSet<Vec<u8>>> {
+        let mut values = BTreeSet::new();
+        let Some(h) = self.live(name)? else {
+            return Ok(values);
+        };
+        let prefix = object::prefix(self.slot, name, h.generation);
+        let mut bytes = 0;
+        for (k, v) in self.view {
+            if let Some(member) = k.strip_prefix(prefix.as_slice()) {
+                if !v.is_empty() || member.len() > crate::protocol::MAX_FIELD {
+                    return Err(Error::Corrupt);
+                }
+                bytes += member.len();
+                values.insert(member.to_vec());
+            }
+        }
+        if values.len() != h.count as usize || bytes != h.bytes as usize {
+            return Err(Error::Corrupt);
+        }
+        Ok(values)
+    }
+
     fn evaluate(mut self, req: &Request, op: &SetOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
         let reply = match op {
+            SetOp::All => Reply::Set(self.all(name)?.into_iter().collect()),
+            SetOp::Scan(scan) => {
+                let members = self.all(name)?;
+                let (offset, cursor) =
+                    scan.page(name, self.state(name)?.revision, members.len())?;
+                let page = members
+                    .into_iter()
+                    .skip(offset)
+                    .take(scan.count)
+                    .filter(|m| scan.matches(m))
+                    .collect();
+                Reply::Scan(cursor.to_string().into_bytes(), page)
+            }
+            SetOp::Many(members) => {
+                let h = self.live(name)?;
+                Reply::Numbers(
+                    members
+                        .iter()
+                        .map(|m| match h {
+                            Some(h) => {
+                                present(self.view, &member_key(self.slot, name, h.generation, m))
+                                    .map(i64::from)
+                            }
+                            None => Ok(0),
+                        })
+                        .collect::<Result<_>>()?,
+                )
+            }
             SetOp::Card => Reply::Number(self.live(name)?.map_or(0, |h| h.count as i64)),
             SetOp::Contains(m) => Reply::Number(match self.live(name)? {
                 None => 0,
@@ -232,6 +282,15 @@ impl Store {
             let mut view = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
             let plan = Plan::new(req, self.owner, &view, now);
             if let Some(h) = plan.live(&req.key)? {
+                if matches!(op, SetOp::All | SetOp::Scan(_)) {
+                    let range = object::field_range(slot, &req.key, h.generation);
+                    view.extend(by_key(
+                        snapshot
+                            .scan(range, MAX_FIELDS as u32 + 1)
+                            .await
+                            .map_err(unavailable)?,
+                    ));
+                }
                 let keys: BTreeSet<_> = op
                     .members()
                     .iter()

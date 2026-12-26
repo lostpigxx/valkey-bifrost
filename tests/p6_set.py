@@ -39,9 +39,43 @@ def basic(c, port):
     assert c("BR.DEL", K) == 1
 
 
+def enumeration(c, port):
+    assert c("BR.SSCAN", K, 0) == [b"0", []]
+    members = {F, b"", b"a1", b"a2", b"*", b"\xff"}
+    assert c("BR.SADD", K, *members) == len(members)
+    assert c("BR.SMISMEMBER", K, F, "z", F, "") == [1, 0, 1, 1]
+    assert c("BR.SMEMBERS", K) == sorted(members)
+    assert c("HELLO", 3)
+    assert c("BR.SMEMBERS", K) == members
+    assert c("BR.SMISMEMBER", K, "z", F) == [0, 1]
+    cursor, items = 0, []
+    for _ in range(8):
+        cursor, page = c("BR.SSCAN", K, cursor, "COUNT", 2)
+        items += page
+        if cursor == b"0":
+            break
+    assert cursor == b"0" and items == sorted(members)
+    assert c("BR.SSCAN", K, 0, "MATCH", b"a[1-2]") == [b"0", [b"a1", b"a2"]]
+    assert c("BR.SSCAN", K, 0, "MATCH", b"\0?") == [b"0", [F]]
+    assert c("BR.SSCAN", K, 0, "MATCH", br"\*") == [b"0", [b"*"]]
+    for extra in [("NOVALUES",), ("COUNT", 0), ("MATCH", b"[")]:
+        assert c("BR.SSCAN", K, 0, *extra).startswith("-ERR")
+    cursor, empty = c("BR.SSCAN", K, 0, "MATCH", "z*", "COUNT", 1)
+    assert not empty and cursor != b"0"
+    with Client(port) as peer:
+        assert peer("BR.SREM", K, F) == 1
+    assert c("BR.SSCAN", K, cursor).startswith("-STALECURSOR")
+    assert c("HELLO", 2)
+    assert c("BR.DEL", K) == 1
+    assert c("BR.SADD", K, "x", "y") == 2
+    assert c("BR.SSCAN", K, cursor).startswith("-STALECURSOR")
+    assert c("BR.DEL", K) == 1
+
+
 def check(backend):
     with valkey(backend, "cache_entries=32") as port, Client(port) as c:
         basic(c, port)
+        enumeration(c, port)
         print("Set checks passed", backend, flush=True)
 
 

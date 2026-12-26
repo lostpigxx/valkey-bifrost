@@ -120,6 +120,16 @@ pub(super) fn prefix(slot: u16, name: &[u8], generation: u64) -> Vec<u8> {
     .concat()
 }
 
+pub(super) fn field_range(slot: u16, name: &[u8], generation: u64) -> std::ops::Range<Vec<u8>> {
+    let start = prefix(slot, name, generation);
+    let mut end = start.clone();
+    while end.last() == Some(&255) {
+        end.pop();
+    }
+    *end.last_mut().unwrap() += 1;
+    start..end
+}
+
 pub(super) fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8> {
     let mut k = prefix(req.slot, &req.key, generation);
     k.extend_from_slice(field);

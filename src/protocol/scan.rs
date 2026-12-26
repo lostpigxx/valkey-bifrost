@@ -18,6 +18,19 @@ pub struct Scan {
 }
 
 impl Scan {
+    pub(crate) fn page(&self, name: &[u8], revision: u64, size: usize) -> Result<(usize, u128)> {
+        // Opaque decimal cursor. Authorize every page independently.
+        let stamp = ((crc32fast::hash(name) as u128) << 80) | ((revision as u128) << 16);
+        let offset = (self.cursor & 0xffff) as usize;
+        if self.cursor != 0
+            && (self.cursor != stamp | offset as u128 || offset == 0 || offset >= size)
+        {
+            return Err(Error::StaleCursor);
+        }
+        let next = offset + self.count;
+        let cursor = if next < size { stamp | next as u128 } else { 0 };
+        Ok((offset, cursor))
+    }
     pub(super) fn parse(args: &[&[u8]]) -> Result<Self> {
         let [cursor, rest @ ..] = args else {
             return Err(Error::Arguments);

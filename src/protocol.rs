@@ -34,7 +34,7 @@ pub enum Error {
 impl Error {
     pub fn message(self) -> &'static str {
         match self {
-            Self::StaleCursor => "STALECURSOR hash changed, restart from 0",
+            Self::StaleCursor => "STALECURSOR collection changed, restart from 0",
             Self::WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
             Self::CrossSlot => "CROSSSLOT keys must belong to one slot",
             Self::Arguments => "ERR wrong number of arguments or syntax error",
@@ -63,6 +63,8 @@ pub enum Reply {
     Value(Option<Vec<u8>>),
     Number(i64),
     Values(Vec<Option<Vec<u8>>>),
+    Set(Vec<Vec<u8>>),
+    Numbers(Vec<i64>),
     Map(Vec<(Vec<u8>, Vec<u8>)>),
     Scan(Vec<u8>, Vec<Vec<u8>>),
 }

@@ -52,6 +52,8 @@ class Client:
             return data
         if tag == b"*":
             return [self.read() for _ in range(int(body))]
+        if tag == b"~":
+            return {self.read() for _ in range(int(body))}
         if tag == b"%":
             return {self.read(): self.read() for _ in range(int(body))}
         raise AssertionError(line)

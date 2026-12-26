@@ -13,3 +13,9 @@
 新增 BR.SADD、BR.SREM、BR.SCARD 和 BR.SISMEMBER。标记为 `42 46 53 01`，04 头部在原 24 字节布局前加 S，05 键尾保存成员，物理值为空。标记与头部必须一致。每个成员最多 1024 字节，可为空。每集合最多 1024 个成员，每次增删最多 16 个参数。写入先锁分区、键、根、头部、旧代及可能新建的成员键，再取 PD 时间。空操作不推进版本，删除最后一个成员删除整键。
 
 本机 Clippy、`python3 tests/p6_set.py` 和 `python3 tests/p5_hash.py` 通过。内存和切分 TiKV 均覆盖二进制、重复成员、12 路竞争、1024 个成员上限及超限后无部分变更。
+
+## P6.2 成员枚举、批量查询与版本游标
+
+BR.SMEMBERS 在 RESP2 返回数组，在 RESP3 返回集合。BR.SMISMEMBER 接受 1～16 个成员，按原序返回 0 或 1。BR.SSCAN key cursor [MATCH pattern] [COUNT n] 复用 HSCAN 的二进制匹配和版本校验。游标按原字符串回传，空页仍须检查游标是否为 0。每页独立取快照，遇到 STALECURSOR 从 0 重新扫描。分区内其他键写入也可能使游标失效。
+
+本机 `python3 tests/p6_set.py` 和 `python3 tests/p5_hash.py` 双后端通过，覆盖协议切换、重复查询、空成员、分页、二进制模式、跨连接删除和同名重建。

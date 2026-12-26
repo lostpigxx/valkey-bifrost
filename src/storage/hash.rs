@@ -53,21 +53,7 @@ fn read(
         HashOp::Get(f) => Ok(Reply::Value(get(f).cloned())),
         HashOp::Scan(scan) => {
             let fields = enumerate(req, h, values)?;
-            // Opaque decimal cursor. Authorize every page independently.
-            let stamp =
-                ((crc32fast::hash(&req.key) as u128) << 80) | ((state.revision as u128) << 16);
-            let offset = (scan.cursor & 0xffff) as usize;
-            if scan.cursor != 0
-                && (scan.cursor != stamp | offset as u128 || offset == 0 || offset >= fields.len())
-            {
-                return Err(Error::StaleCursor);
-            }
-            let next = offset + scan.count;
-            let cursor = if next < fields.len() {
-                stamp | next as u128
-            } else {
-                0
-            };
+            let (offset, cursor) = scan.page(&req.key, state.revision, fields.len())?;
             let mut out = Vec::new();
             for (f, v) in fields.into_iter().skip(offset).take(scan.count) {
                 if scan.matches(&f) {
@@ -138,15 +124,12 @@ impl Store {
                 .map(|f| field_key(req, h.generation, f))
                 .collect();
             if op.enumerate() {
-                let start = prefix(req.slot, &req.key, h.generation);
-                let mut end = start.clone();
-                while end.last() == Some(&255) {
-                    end.pop();
-                }
-                *end.last_mut().unwrap() += 1;
                 values = by_key(
                     snapshot
-                        .scan(start..end, MAX_FIELDS as u32 + 1)
+                        .scan(
+                            field_range(req.slot, &req.key, h.generation),
+                            MAX_FIELDS as u32 + 1,
+                        )
                         .await
                         .map_err(unavailable)?,
                 );

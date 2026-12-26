@@ -6,6 +6,9 @@ pub enum SetOp {
     Remove(Vec<Vec<u8>>),
     Contains(Vec<u8>),
     Card,
+    All,
+    Many(Vec<Vec<u8>>),
+    Scan(Scan),
 }
 
 fn member(raw: &[u8]) -> Result<Vec<u8>> {
@@ -18,6 +21,17 @@ fn member(raw: &[u8]) -> Result<Vec<u8>> {
 impl SetOp {
     pub(super) fn parse(cmd: &[u8], args: &[&[u8]]) -> Result<Self> {
         Ok(match args {
+            [] if cmd.eq_ignore_ascii_case(b"BR.SMEMBERS") => Self::All,
+            a if cmd.eq_ignore_ascii_case(b"BR.SSCAN") => {
+                let scan = Scan::parse(a)?;
+                if scan.names_only {
+                    return Err(Error::Arguments);
+                }
+                Self::Scan(scan)
+            }
+            a if (1..=16).contains(&a.len()) && cmd.eq_ignore_ascii_case(b"BR.SMISMEMBER") => {
+                Self::Many(a.iter().map(|m| member(m)).collect::<Result<_>>()?)
+            }
             [] if cmd.eq_ignore_ascii_case(b"BR.SCARD") => Self::Card,
             [m] if cmd.eq_ignore_ascii_case(b"BR.SISMEMBER") => Self::Contains(member(m)?),
             a if (1..=16).contains(&a.len())
@@ -43,7 +57,7 @@ impl SetOp {
 
     pub(crate) fn members(&self) -> &[Vec<u8>] {
         match self {
-            Self::Add(v) | Self::Remove(v) => v,
+            Self::Add(v) | Self::Remove(v) | Self::Many(v) => v,
             Self::Contains(m) => std::slice::from_ref(m),
             _ => &[],
         }

@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn bf_ok(ctx: Ptr) -> c_int;
     fn bf_type(ctx: Ptr, name: *const c_char) -> c_int;
     fn bf_array(ctx: Ptr, len: i64) -> c_int;
+    fn bf_set(ctx: Ptr, len: i64) -> c_int;
     fn bf_map(ctx: Ptr, len: i64) -> c_int;
     fn bf_null(ctx: Ptr) -> c_int;
     fn bf_number(ctx: Ptr, n: i64) -> c_int;
@@ -353,6 +354,20 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 rc
             }
             Ok(Reply::Number(n)) => bf_number(ctx, *n),
+            Ok(Reply::Set(items)) => {
+                let rc = bf_set(ctx, items.len() as i64);
+                for item in items {
+                    bf_bytes(ctx, item.as_ptr(), item.len());
+                }
+                rc
+            }
+            Ok(Reply::Numbers(items)) => {
+                let rc = bf_array(ctx, items.len() as i64);
+                for n in items {
+                    bf_number(ctx, *n);
+                }
+                rc
+            }
             Ok(Reply::Scan(cursor, page)) => {
                 let rc = bf_array(ctx, 2);
                 bf_bytes(ctx, cursor.as_ptr(), cursor.len());

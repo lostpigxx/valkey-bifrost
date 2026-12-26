@@ -85,7 +85,7 @@ int bf_register(void *ctx, int fd) {
     const char *reads[] = {"br.get", "br.result", "br.exists", "br.ttl", "br.pttl", "br.type",
                            "br.hget", "br.hexists", "br.hlen", "br.hstrlen", "br.hmget",
                            "br.hgetall", "br.hkeys", "br.hvals", "br.hscan",
-                           "br.sismember", "br.scard", NULL};
+                           "br.sismember", "br.scard", "br.smembers", "br.smismember", "br.sscan", NULL};
     const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex",
                             "br.hset", "br.hsetnx", "br.hdel", "br.hincrby",
@@ -114,4 +114,5 @@ int bf_null(void *ctx) { return ValkeyModule_ReplyWithNull(ctx); }
 int bf_number(void *ctx, long long n) { return ValkeyModule_ReplyWithLongLong(ctx, n); }
 int bf_bytes(void *ctx, const char *s, size_t len) { return ValkeyModule_ReplyWithStringBuffer(ctx, s, len); }
 int bf_array(void *ctx, long long len) { return ValkeyModule_ReplyWithArray(ctx, len); }
+int bf_set(void *ctx, long long len) { return ValkeyModule_ReplyWithSet(ctx, len); }
 int bf_map(void *ctx, long long len) { return ValkeyModule_ReplyWithMap(ctx, len); }
