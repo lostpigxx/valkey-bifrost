@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import secrets
 import zlib
 
-from bifrost_inbox import EventKey, Intent, decode, name, match, OperationConflict
+from bifrost_inbox import EventKey, Intent, decode, name, match, OperationConflict, scan
 from bifrost_business import ConditionFailed, InvalidRecord
 from bifrost_queue import InvalidState, LostLease
 
@@ -111,6 +111,8 @@ class Worker:
                 return self._confirm(delivery, previous)
             if previous.phase != b"R":
                 raise InvalidState(delivery.event_id)
+            if not self.inbox.retired(previous.intent, previous.nonce):
+                raise Diverged(intent.key)
         if self.inbox.lookup(intent.key) is not None:
             raise Diverged(intent.key)
         attempt = Attempt(b"S", secrets.token_bytes(16), intent)
@@ -165,3 +167,75 @@ class Worker:
             return self._confirm(delivery, attempt)
         self._write(delivery, snapshot, Attempt(b"R", nonce, attempt.intent))
         return None
+
+    def audit(self, event_id, expected=None):
+        """Bracket the target read with source version checks. No remote writes."""
+        key = self.key(event_id)
+        if expected is not None and expected.key != key:
+            raise ValueError("wrong expected identity")
+        before = self._load(event_id)
+        event = self.box.state(event_id)
+        found = self.inbox.lookup(key)
+        attempt = before[0]
+        missing_fence = (attempt is not None and attempt.phase == b"R"
+                         and not self.inbox.retired(attempt.intent, attempt.nonce))
+        if event != self.box.state(event_id) or before != self._load(event_id):
+            raise ConditionFailed(event_id)
+        if missing_fence:
+            return "missing_fence"
+        if expected is not None:
+            match(expected, found)
+            if attempt is not None:
+                match(expected, attempt.intent)
+        if event is None:
+            if attempt is not None:
+                raise InvalidState(event_id)
+            if found is not None:
+                return "orphan_target"
+            return "lost_both" if expected is not None else "absent"
+        for item in (found, expected, attempt.intent if attempt else None):
+            if item is not None and item.event != event.event:
+                raise OperationConflict(key)
+        if attempt is not None:
+            match(attempt.intent, found)
+        if expected is not None and found is None:
+            return "missing_target"
+        if event.delivered:
+            if attempt is None or attempt.phase != b"D":
+                return "untracked_ack"
+            return "delivered" if found is not None else "missing_target"
+        if attempt is None:
+            return "new" if found is None else "untracked_target"
+        if attempt.phase == b"S":
+            return "pending" if found is None else "confirmable"
+        if attempt.phase == b"R":
+            return "retired" if found is None else "untracked_target"
+        raise InvalidState(event_id)
+
+    def reconcile(self, expected=(), *, page_size=32):
+        """Offline inventory of both sides plus independently retained committed intents."""
+        if type(page_size) is not int or not 1 <= page_size <= 128:
+            raise ValueError("invalid page size")
+        baseline = {}
+        for intent in expected:
+            eid = intent.key.event_id
+            if intent.key != self.key(eid):
+                raise ValueError("foreign checkpoint")
+            match(intent, baseline.get(eid))
+            baseline[eid] = intent
+        names = set(baseline)
+        names.update(self.inbox.events(self.source, self.consumer, self.box.prefix, page_size))
+        for root in (self.box.prefix, self.prefix, self.queue.prefix+b"delivery:"):
+            for k in scan(self.queue.client, root, page_size):
+                names.add(self.box.prefix+k[len(root):])
+        # Also detect missing event and relay keys from the original completion.
+        root = self.queue.prefix+b"op:"
+        for k in scan(self.queue.client, root, page_size):
+            op = bytes.fromhex(k[len(root):].decode("ascii"))
+            if self.queue._operation_key(op) != k:
+                raise InvalidRecord(k)
+            record = self.queue.lookup(op)
+            if record is None:
+                raise ConditionFailed(op)
+            names.update(self.box.event_id(op, i) for i in range(len(record.events)))
+        return {eid: self.audit(eid, baseline.get(eid)) for eid in sorted(names)}

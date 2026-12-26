@@ -146,6 +146,9 @@ class Inbox:
             raise Retired(intent.key)
         raise business.ConditionFailed(intent.key)
 
+    def retired(self, intent, attempt):
+        return self._snapshot(intent, attempt)[1]
+
     def retire(self, intent, attempt):
         """Fence the exact old attempt conditional on no matching receipt."""
         data = intent.encode()
@@ -177,3 +180,34 @@ class Inbox:
         if result is None:
             raise Unresolved(ticket, "confirmed request missing its Inbox record")
         return result
+
+    def events(self, source, consumer, prefix, page_size):
+        group = EventKey(source, consumer, prefix).prefix()
+        root = self.prefix+group
+        # SLOTSCAN patterns are bounded to 1 KiB. Filter the longer suffix here.
+        for marker in scan(self.client, root, page_size):
+            if marker.startswith(root+prefix.hex().encode()):
+                yield event_suffix(marker[len(root):], prefix)
+
+
+def scan(client, prefix, page_size):
+    cursor = b"0"
+    while True:
+        cursor, names = client.read("BR.SLOTSCAN", prefix, cursor, "MATCH", prefix+b"*",
+                                    "COUNT", page_size)
+        for k in names:
+            if not k.startswith(prefix):
+                raise InvalidRecord(k)
+            yield k
+        if cursor == b"0":
+            return
+
+
+def event_suffix(encoded, prefix):
+    try:
+        eid = bytes.fromhex(encoded.decode("ascii"))
+        if not eid.startswith(prefix) or eid.hex().encode() != encoded:
+            raise ValueError()
+        return eid
+    except (UnicodeError, ValueError) as exc:
+        raise InvalidRecord(encoded) from exc

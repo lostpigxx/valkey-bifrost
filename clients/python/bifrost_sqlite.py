@@ -4,7 +4,7 @@ from pathlib import Path
 import sqlite3
 
 import bifrost_business as business
-from bifrost_inbox import name, decode, match, check_attempt, Retired
+from bifrost_inbox import name, decode, match, check_attempt, Retired, EventKey, event_suffix
 
 
 class SQLiteInbox:
@@ -92,5 +92,23 @@ class SQLiteInbox:
     def consume(self, intent, attempt):
         return self._transaction(intent, attempt, False)
 
+    def retired(self, intent, attempt):
+        with closing(self._connect()) as db:
+            row = db.execute("SELECT record FROM relay_retired WHERE ns=? AND k=? AND attempt=?",
+                             (self.namespace, intent.key.encode(), check_attempt(attempt))).fetchone()
+            if row is None:
+                return False
+            match(intent, decode(row[0], intent.key))
+            return True
+
     def retire(self, intent, attempt):
         return self._transaction(intent, attempt, True)
+
+    def events(self, source, consumer, prefix, page_size):
+        group = EventKey(source, consumer, prefix).prefix()
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT k FROM relay_inbox WHERE ns=? ORDER BY k", (self.namespace,))
+            while batch := rows.fetchmany(page_size):
+                for (key,) in batch:
+                    if key.startswith(group+prefix.hex().encode()):
+                        yield event_suffix(key[len(group):], prefix)
