@@ -508,7 +508,7 @@ impl LockResolver {
         // 2.2 Txn Rollbacked -- rollback itself, rollback by others, GC tomb etc.
         // 2.3 No lock -- pessimistic lock rollback, concurrence prewrite.
         let req = new_check_txn_status_request(
-            primary,
+            primary.clone(),
             txn_id,
             caller_start_ts,
             current_ts,
@@ -525,18 +525,28 @@ impl LockResolver {
             .plan();
         let mut status: TransactionStatus = match plan.execute().await {
             Ok(status) => status,
-            Err(Error::ExtractedErrors(mut errors)) => match errors.pop() {
-                Some(Error::KeyError(key_err)) => {
-                    if let Some(txn_not_found) = key_err.txn_not_found {
-                        return Err(Error::TxnNotFound(txn_not_found));
+            Err(err) => {
+                // The shard handler may surface a key error before extract_error.
+                // Only a single, matching TxnNotFound can enter the TTL/recheck path.
+                let errors = match &err {
+                    Error::MultipleKeyErrors(errors) | Error::ExtractedErrors(errors) => errors,
+                    _ => return Err(err),
+                };
+                if let [Error::KeyError(key_err)] = errors.as_slice() {
+                    let missing = kvrpcpb::TxnNotFound {
+                        start_ts: txn_id,
+                        primary_key: primary,
+                    };
+                    let expected = kvrpcpb::KeyError {
+                        txn_not_found: Some(missing.clone()),
+                        ..Default::default()
+                    };
+                    if key_err.as_ref() == &expected {
+                        return Err(Error::TxnNotFound(missing));
                     }
-                    // TODO: handle primary mismatch error.
-                    return Err(Error::KeyError(key_err));
                 }
-                Some(err) => return Err(err),
-                None => unreachable!(),
-            },
-            Err(err) => return Err(err),
+                return Err(err);
+            }
         };
 
         let current = pd_client.clone().get_timestamp().await?;
@@ -621,7 +631,7 @@ impl LockResolver {
                 .await
             {
                 Ok(status) => return Ok(status),
-                Err(Error::TxnNotFound(txn_not_found)) => {
+                Err(Error::TxnNotFound(txn_not_found)) if !rollback_if_not_exist => {
                     let current = pd_client.clone().get_timestamp().await?;
                     if lock_until_expired_ms(lock.lock_version, lock.lock_ttl, current) <= 0 {
                         warn!(

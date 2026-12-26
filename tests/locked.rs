@@ -66,6 +66,40 @@ async fn prewrite_rejects_expired_lock_after_another_writer_commits() {
     check.rollback().await.unwrap();
 }
 
+#[tokio::test]
+#[ignore = "requires isolated TiKV and expiration of a real 20s pessimistic lock"]
+async fn orphan_secondary_after_expired_primary_is_replaced() {
+    let client = connect().await;
+    // tests/stack.py --split puts these on opposite sides of the 02 boundary.
+    let primary = b"\x01\xfforphan".to_vec();
+    let secondary = b"\x02\xfforphan".to_vec();
+    let options = TransactionOptions::new_pessimistic()
+        .heartbeat_option(HeartbeatOption::NoHeartbeat)
+        .drop_check(CheckLevel::Warn);
+    let mut abandoned = client.begin_with_options(options).await.unwrap();
+    abandoned.get_for_update(primary.clone()).await.unwrap();
+    abandoned.get_for_update(secondary.clone()).await.unwrap();
+    drop(abandoned);
+    tokio::time::sleep(Duration::from_secs(21)).await;
+
+    // Clearing the expired primary in its Region can leave a pessimistic
+    // secondary in another Region without a primary or a rollback record.
+    let mut winner = client.begin_pessimistic().await.unwrap();
+    winner.put(primary.clone(), vec![9]).await.unwrap();
+    assert!(winner.commit().await.unwrap().is_some());
+    let mut next = client.begin_pessimistic().await.unwrap();
+    assert_eq!(next.get_for_update(secondary.clone()).await.unwrap(), None);
+    next.put(secondary.clone(), vec![7]).await.unwrap();
+    assert!(next.commit().await.unwrap().is_some());
+    let mut check = client.begin_pessimistic().await.unwrap();
+    assert_eq!(check.get_for_update(primary).await.unwrap(), Some(vec![9]));
+    assert_eq!(
+        check.get_for_update(secondary).await.unwrap(),
+        Some(vec![7])
+    );
+    check.rollback().await.unwrap();
+}
+
 // On a current-thread runtime the spawned secondary commit cannot run
 // before block_on returns. Drop the runtime to leave real secondary locks.
 #[test]
