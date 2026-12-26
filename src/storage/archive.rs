@@ -5,7 +5,8 @@ use super::*;
 use crate::protocol::key_slot;
 use std::collections::BTreeMap;
 
-const MAGIC: &[u8; 8] = b"BFRST001";
+const LEGACY: &[u8; 8] = b"BFRST001";
+const TYPED: &[u8; 8] = b"BFRST002";
 const MAX_RECORDS: usize = 65_536;
 pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const FRAMING: usize = 16; // magic, count, CRC32
@@ -26,12 +27,25 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 }
 
 impl Archive {
+    fn magic(&self) -> &'static [u8; 8] {
+        if self.rows.iter().any(|(k, v)| match k.first() {
+            Some(2) => v == hash::MARKER,
+            Some(3) => v.len() != 16,
+            Some(4 | 5) => true,
+            _ => false,
+        }) {
+            TYPED
+        } else {
+            LEGACY
+        }
+    }
+
     pub fn count(&self) -> usize {
         self.rows.len()
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = MAGIC.to_vec();
+        let mut out = self.magic().to_vec();
         out.extend((self.count() as u32).to_be_bytes());
         for (key, value) in &self.rows {
             out.extend((key.len() as u32).to_be_bytes());
@@ -51,11 +65,10 @@ impl Archive {
             return Err(Error::Corrupt);
         }
         let (mut bytes, checksum) = file.split_at(file.len() - 4);
-        if crc32fast::hash(bytes).to_be_bytes() != checksum
-            || take(&mut bytes, MAGIC.len())? != MAGIC
-        {
+        if crc32fast::hash(bytes).to_be_bytes() != checksum {
             return Err(Error::Corrupt);
         }
+        let magic = take(&mut bytes, LEGACY.len())?;
         let count = length(&mut bytes)?;
         if count > MAX_RECORDS {
             return Err(Error::ArchiveLimit);
@@ -75,15 +88,43 @@ impl Archive {
             }
             archive.rows.insert(key.to_vec(), value.to_vec());
         }
-        if !bytes.is_empty() {
+        if !bytes.is_empty() || archive.magic() != magic {
             return Err(Error::Corrupt);
         }
         archive.validate()?;
         Ok(archive)
     }
 
+    // Header and stripe sort before every field. Exclude retired generations
+    // during export only. Import must reject any such rows in the file.
+    fn current_field(&self, key: &[u8], raw: &[u8]) -> Result<bool> {
+        let (name, generation, _) = hash::field_parts(key)?;
+        let slot = u16::from_be_bytes([key[1], key[2]]);
+        if slot != key_slot(name) || raw.len() > crate::protocol::MAX_VALUE {
+            return Err(Error::Corrupt);
+        }
+        let meta = self
+            .rows
+            .get(&stripe_key(slot, stripe(name)))
+            .ok_or(Error::Corrupt)?;
+        let state = State::decode(Some(meta.clone()))?;
+        let header = self.rows.get(&hash::header_key(slot, name));
+        if let Some(raw) = header {
+            let h = hash::Header::decode(Some(raw), state)?;
+            if generation > h.generation {
+                return Err(Error::Corrupt);
+            }
+            return Ok(generation == h.generation);
+        }
+        if generation >= state.revision {
+            return Err(Error::Corrupt);
+        }
+        Ok(false)
+    }
+
     fn validate(&self) -> Result<()> {
         let mut metadata: BTreeMap<u16, Map> = BTreeMap::new();
+        let mut remaining = BTreeMap::new();
         for (key, raw) in &self.rows {
             let [kind, hi, lo, ..] = key.as_slice() else {
                 return Err(Error::Corrupt);
@@ -102,23 +143,58 @@ impl Archive {
                     .insert(key.clone(), raw.clone());
                 continue;
             }
-            let (name, _) = sweep::entry(key, raw)?;
-            if key_slot(name) != slot {
+            let name = match kind {
+                2 if raw == hash::MARKER => {
+                    let name = &key[3..];
+                    if !self.rows.contains_key(&hash::header_key(slot, name)) {
+                        return Err(Error::Corrupt);
+                    }
+                    name
+                }
+                4 => {
+                    let name = &key[3..];
+                    if self.rows.get(&data_key(slot, name)).map(Vec::as_slice) != Some(hash::MARKER)
+                    {
+                        return Err(Error::Corrupt);
+                    }
+                    let state =
+                        State::decode(self.rows.get(&stripe_key(slot, stripe(name))).cloned())?;
+                    let h = hash::Header::decode(Some(raw), state)?;
+                    remaining.insert(key.clone(), (h.count as usize, h.bytes as usize));
+                    name
+                }
+                5 => {
+                    let (name, _, field) = hash::field_parts(key)?;
+                    if !self.current_field(key, raw)? {
+                        return Err(Error::Corrupt);
+                    }
+                    let (count, bytes) = remaining
+                        .get_mut(&hash::header_key(slot, name))
+                        .ok_or(Error::Corrupt)?;
+                    *count = count.checked_sub(1).ok_or(Error::Corrupt)?;
+                    *bytes = bytes
+                        .checked_sub(field.len() + raw.len())
+                        .ok_or(Error::Corrupt)?;
+                    name
+                }
+                _ => sweep::entry(key, raw)?.0,
+            };
+            if name.len() > crate::protocol::MAX_KEY || key_slot(name) != slot {
                 return Err(Error::Corrupt);
             }
             let root = self.rows.get(&slot_key(slot)).ok_or(Error::Corrupt)?;
             // Legacy data may inherit a v1 revision even after another stripe
             // promotes the root. Receipts always require an explicit stripe.
             if !self.rows.contains_key(&stripe_key(slot, stripe(name)))
-                && (*kind == 3 || State::root(Some(root.clone()))?.revision == 0)
+                && (*kind != 2
+                    || raw == hash::MARKER
+                    || State::root(Some(root.clone()))?.revision == 0)
             {
                 return Err(Error::Corrupt);
             }
-            if *kind == 3 {
-                let delta = i64::from_be_bytes(raw[..8].try_into().unwrap());
-                let result = i64::from_be_bytes(raw[8..].try_into().unwrap());
-                result.checked_sub(delta).ok_or(Error::Corrupt)?;
-            }
+        }
+        if remaining.values().any(|v| *v != (0, 0)) {
+            return Err(Error::Corrupt);
         }
         for (slot, states) in metadata {
             let root = states.get(&slot_key(slot)).ok_or(Error::Corrupt)?;
@@ -141,9 +217,9 @@ impl Store {
         let mut start = vec![1u8];
         let mut bytes = FRAMING;
         loop {
-            let before = archive.count();
+            let mut done = true;
             for KvPair(k, v) in snapshot
-                .scan(start.clone()..vec![4u8], 8)
+                .scan(start.clone()..vec![6u8], 8)
                 .await
                 .map_err(unavailable)?
             {
@@ -151,17 +227,21 @@ impl Store {
                 if key < start {
                     return Err(Error::Corrupt);
                 }
+                done = false;
+                start = key.clone();
+                start.push(0);
+                if key.first() == Some(&5) && !archive.current_field(&key, &v)? {
+                    continue;
+                }
                 bytes += 8 + key.len() + v.len();
                 if archive.count() >= MAX_RECORDS || bytes > MAX_ARCHIVE_BYTES {
                     return Err(Error::ArchiveLimit);
                 }
-                start = key.clone();
-                start.push(0);
                 archive.rows.insert(key, v);
             }
             #[cfg(feature = "fault-injection")]
             tikv_client::test_gate::pause("export_page").await;
-            if before == archive.count() {
+            if done {
                 break;
             }
         }
@@ -190,7 +270,7 @@ impl Store {
             let version = ts.version();
             let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
             if view
-                .scan_keys(vec![1u8]..vec![4u8], 1)
+                .scan_keys(vec![1u8]..vec![6u8], 1)
                 .await
                 .map_err(unavailable)?
                 .next()
