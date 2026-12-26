@@ -8,6 +8,10 @@ pub enum HashOp {
     Set(BTreeMap<Vec<u8>, Vec<u8>>, bool),
     Delete(BTreeSet<Vec<u8>>),
     Get(Vec<u8>),
+    Many(Vec<Vec<u8>>),
+    All,
+    Keys,
+    Values,
     Exists(Vec<u8>),
     Len,
     StrLen(Vec<u8>),
@@ -27,20 +31,35 @@ impl HashOp {
             [f] if cmd.eq_ignore_ascii_case(b"BR.HGET") => Self::Get(field(f)?),
             [f] if cmd.eq_ignore_ascii_case(b"BR.HEXISTS") => Self::Exists(field(f)?),
             [f] if cmd.eq_ignore_ascii_case(b"BR.HSTRLEN") => Self::StrLen(field(f)?),
-            [f] if cmd.eq_ignore_ascii_case(b"BR.HDEL") => {
-                Self::Delete(BTreeSet::from([field(f)?]))
+            [] if cmd.eq_ignore_ascii_case(b"BR.HGETALL") => Self::All,
+            [] if cmd.eq_ignore_ascii_case(b"BR.HKEYS") => Self::Keys,
+            [] if cmd.eq_ignore_ascii_case(b"BR.HVALS") => Self::Values,
+            fields if (1..=16).contains(&fields.len()) && cmd.eq_ignore_ascii_case(b"BR.HMGET") => {
+                Self::Many(fields.iter().map(|f| field(f)).collect::<Result<_>>()?)
             }
-            [f, v]
-                if cmd.eq_ignore_ascii_case(b"BR.HSET")
-                    || cmd.eq_ignore_ascii_case(b"BR.HSETNX") =>
+            fields if (1..=16).contains(&fields.len()) && cmd.eq_ignore_ascii_case(b"BR.HDEL") => {
+                Self::Delete(fields.iter().map(|f| field(f)).collect::<Result<_>>()?)
+            }
+            args if cmd.eq_ignore_ascii_case(b"BR.HSET")
+                || cmd.eq_ignore_ascii_case(b"BR.HSETNX") =>
             {
-                if v.len() > MAX_VALUE {
-                    return Err(Error::TooLarge);
+                let nx = cmd.eq_ignore_ascii_case(b"BR.HSETNX");
+                if !(2..=32).contains(&args.len())
+                    || !args.len().is_multiple_of(2)
+                    || (nx && args.len() != 2)
+                {
+                    return Err(Error::Arguments);
                 }
-                Self::Set(
-                    BTreeMap::from([(field(f)?, v.to_vec())]),
-                    cmd.eq_ignore_ascii_case(b"BR.HSETNX"),
-                )
+                let mut total = 0;
+                let mut pairs = BTreeMap::new();
+                for [f, v] in args.as_chunks::<2>().0 {
+                    total += v.len();
+                    if v.len() > MAX_VALUE || total > 4 * MAX_VALUE {
+                        return Err(Error::TooLarge);
+                    }
+                    pairs.insert(field(f)?, v.to_vec());
+                }
+                Self::Set(pairs, nx)
             }
             _ => return Err(Error::Arguments),
         })
@@ -55,7 +74,12 @@ impl HashOp {
             Self::Set(pairs, _) => pairs.keys().collect(),
             Self::Delete(fields) => fields.iter().collect(),
             Self::Get(f) | Self::Exists(f) | Self::StrLen(f) => vec![f],
-            Self::Len => vec![],
+            Self::Many(fields) => fields.iter().collect(),
+            Self::Len | Self::All | Self::Keys | Self::Values => vec![],
         }
+    }
+
+    pub(crate) fn enumerate(&self) -> bool {
+        matches!(self, Self::All | Self::Keys | Self::Values)
     }
 }

@@ -100,10 +100,42 @@ fn live(data: Option<&Vec<u8>>, h: Option<Header>, now: u64) -> Result<Option<He
     Ok(h.filter(|h| h.live(now)))
 }
 
+fn enumerate(req: &Request, h: Option<Header>, values: &Map) -> Result<BTreeMap<Vec<u8>, Vec<u8>>> {
+    let mut fields = BTreeMap::new();
+    let Some(h) = h else {
+        return Ok(fields);
+    };
+    let start = prefix(req.slot, &req.key, h.generation);
+    let mut bytes = 0;
+    for (k, v) in values {
+        if let Some(f) = k.strip_prefix(start.as_slice()) {
+            if f.len() > crate::protocol::MAX_FIELD || v.len() > MAX_VALUE {
+                return Err(Error::Corrupt);
+            }
+            bytes += f.len() + v.len();
+            fields.insert(f.to_vec(), v.clone());
+        }
+    }
+    if fields.len() != h.count as usize || bytes != h.bytes as usize {
+        return Err(Error::Corrupt);
+    }
+    Ok(fields)
+}
+
 fn read(req: &Request, op: &HashOp, h: Option<Header>, values: &Map) -> Result<Reply> {
     let get = |f: &[u8]| h.and_then(|v| values.get(&field_key(req, v.generation, f)));
     match op {
         HashOp::Get(f) => Ok(Reply::Value(get(f).cloned())),
+        HashOp::Many(fields) => Ok(Reply::Values(
+            fields.iter().map(|f| get(f).cloned()).collect(),
+        )),
+        HashOp::All => Ok(Reply::Map(enumerate(req, h, values)?.into_iter().collect())),
+        HashOp::Keys => Ok(Reply::Values(
+            enumerate(req, h, values)?.into_keys().map(Some).collect(),
+        )),
+        HashOp::Values => Ok(Reply::Values(
+            enumerate(req, h, values)?.into_values().map(Some).collect(),
+        )),
         HashOp::Exists(f) => Ok(Reply::Number(i64::from(get(f).is_some()))),
         HashOp::StrLen(f) => Ok(Reply::Number(get(f).map_or(0, Vec::len) as i64)),
         HashOp::Len => Ok(Reply::Number(h.map_or(0, |h| h.count as i64))),
@@ -128,12 +160,25 @@ impl Store {
         let h = live(data, header(data, raw.as_ref(), state)?, now)?;
         let mut values = Map::new();
         if let Some(h) = h {
-            let keys: Vec<_> = op
+            let keys: std::collections::BTreeSet<_> = op
                 .fields()
                 .into_iter()
                 .map(|f| field_key(req, h.generation, f))
                 .collect();
-            if !keys.is_empty() {
+            if op.enumerate() {
+                let start = prefix(req.slot, &req.key, h.generation);
+                let mut end = start.clone();
+                while end.last() == Some(&255) {
+                    end.pop();
+                }
+                *end.last_mut().unwrap() += 1;
+                values = by_key(
+                    snapshot
+                        .scan(start..end, MAX_FIELDS as u32 + 1)
+                        .await
+                        .map_err(unavailable)?,
+                );
+            } else if !keys.is_empty() {
                 values = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
             }
         }

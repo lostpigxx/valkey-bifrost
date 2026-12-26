@@ -57,6 +57,7 @@ pub enum Reply {
     Value(Option<Vec<u8>>),
     Number(i64),
     Values(Vec<Option<Vec<u8>>>),
+    Map(Vec<(Vec<u8>, Vec<u8>)>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

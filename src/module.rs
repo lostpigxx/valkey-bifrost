@@ -30,6 +30,7 @@ unsafe extern "C" {
     fn bf_ok(ctx: Ptr) -> c_int;
     fn bf_type(ctx: Ptr, name: *const c_char) -> c_int;
     fn bf_array(ctx: Ptr, len: i64) -> c_int;
+    fn bf_map(ctx: Ptr, len: i64) -> c_int;
     fn bf_null(ctx: Ptr) -> c_int;
     fn bf_number(ctx: Ptr, n: i64) -> c_int;
     fn bf_bytes(ctx: Ptr, bytes: *const u8, len: usize) -> c_int;
@@ -352,6 +353,14 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 rc
             }
             Ok(Reply::Number(n)) => bf_number(ctx, *n),
+            Ok(Reply::Map(items)) => {
+                let rc = bf_map(ctx, items.len() as i64);
+                for (field, value) in items {
+                    bf_bytes(ctx, field.as_ptr(), field.len());
+                    bf_bytes(ctx, value.as_ptr(), value.len());
+                }
+                rc
+            }
             Err(e) => error(ctx, e.message()),
         }
     }
