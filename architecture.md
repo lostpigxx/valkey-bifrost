@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md) 和 [Phase 15](phase15.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md) 和 [Phase 16](phase16.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -373,13 +373,19 @@ sequenceDiagram
 
 [键水位](src/storage/stamp.rs)使用 `08 || slot || name`，值为业务键最后一次修改时的分区版本。与业务记录一起加锁和提交。删除保留水位直至离线恢复，旧库首次读取缺省为 0。水位数量会随历史键名数增长。单字节 08 保存恢复代次。两者均在导出时校验，归档内容只含可移植记录。导入在目标分配新代次，防止旧令牌在同一集群空库恢复后复用。
 
-[版本读](src/storage/collection/keys/version.rs)在同一快照检查授权、期限和键版本，跳过值缓存。[条件写](src/storage/collection/keys/compare.rs)在锁齐后优先查原回执，再按当前值重建令牌。过期从活跃类型变为缺失，清理再更新水位。冲突且携带 ID 时只推进分区版本并保存结果 0。含此类请求的备份使用 v7。CRC 仅检查格式，令牌不能作为授权依据。
+[版本读](src/storage/collection/keys/version.rs)在同一快照检查授权、期限和键版本，跳过值缓存。[条件写](src/storage/collection/keys/compare.rs)在锁齐后优先查原回执，再按当前值重建令牌。过期从活跃类型变为缺失，清理再更新水位。冲突且携带 ID 时只推进分区版本并保存结果 0。普通条件请求使用 v7，含 APPLYV 回执时使用 v8。CRC 仅检查格式，令牌不能作为授权依据。
 
 [多类型快照](phase11.md)在单个时间戳下返回类型、期限和版本，Hash 投影也在原快照读取。条件计划先验证所有 token 和动作前提，再执行[续期](phase12.md)、删除和 String 的写入。[APPLY](phase13.md) 在路由和执行阶段共用 Rust 参数分组，Valkey 的键发现只读取组位置，授权及锁定集合包含 CHECK 项。集合续期保留代次。组合请求只写一份回执。
 
 ### 客户端和任务接管
 
 [客户端](clients/python/bifrost.py) 在提交写请求前用 SQLite 保存首键、请求 ID 和应用标签。TiKV 的 03 记录承担结果判定。发送前退出和提交后丢包都可能使本地记录停在未决状态，恢复路径只允许查询。查询不明时由业务对账。[工作队列](clients/python/bifrost_queue.py) 用五个同槽 String 表示载荷、租约、尝试次数、结果和死信。领取同时设置有期限的随机持有者和尝试次数。确认要比较租约在内的完整状态，过期或重新领取后的延迟确认会失败。外部副作用仍可能重复。
+
+### 业务完成与投递
+
+[APPLYV](src/storage/collection/keys/compare.rs) 支持 12 个动作。读写范围仍由同一参数布局确定。计划从已加锁且校验过的版本获取 CHECK 结果，从本次提交的业务变更和键水位生成写目标版本。03 的 FFFA 回执包含动作数、0/1、成功时的逐键版本、规范请求和 CRC。读取时校验版本身份、类型、期限及同分区写入顺序。回执确认时的内容可以和当前状态不同。
+
+[业务层](clients/python/bifrost_business.py) 复用同槽 String。队列内 data 保存应用数据，op 永久保存有序业务意图、任务 ID、结果和事件正文。每个事件对应 event 投递状态和 delivery 租约。生产事务大小为五个任务键、一个 op、业务键和每个事件两个键。首次发布要求两个事件键都不存在。[消费事务](clients/python/bifrost_outbox.py) 核对原始 op、事件状态和投递租约，删除租约并写入 delivered，可在同一槽附带本地业务动作。跨系统副作用由消费端利用稳定的事件 ID 去重。
 
 ### 部署与恢复
 

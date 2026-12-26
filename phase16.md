@@ -58,3 +58,47 @@ queue.audit(operation_id) 先定位目标，再在一个 MGETV 快照中复核�
 [模型](tests/p16_model.py) 在内存与切分 TiKV 分别执行种子 16001～16004，每个种子 6,250 步，共 50,000 步通过。每步用独立连接检查任务、库存、积分、订单、事件和消费计数。首轮每条命令建立连接，测试机耗尽临时端口并报 Errno 49。模型测试改为每条序列持有独立测试连接，完整重跑通过。生产 SDK 的连接方式未变。
 
 [并发历史](tests/p16_history.py) 用两个 Valkey 和四个客户端提交已准备好的协议请求。同 ID 重试、两个订单竞争最后一件库存、释放或续期租约与快照查询相互交错。种子 1661 的 1,024 组、16,384 个事件全部通过线性化搜索，检查器拒绝双卖、释放后提交和不一致积分三个反例。额外核对回执版本和业务终态。
+
+## 使用和恢复边界
+
+先看 [订单示例](README.md#同槽订单处理) 和 [队列生命周期](phase15.md)。Python 3.10+ 使用 `PYTHONPATH=clients/python`。队列、任务、业务键名、操作 ID 与事件主题均为 1～128 字节的 bytes。业务数据可以包含空字节。用 `q.business_key(name)` 取得该队列内业务 String 的真实键名，保留其余内部键给队列使用。
+
+| 业务动作 | 条件和写入 |
+|---|---|
+| `SetValue(name, value, expected=...)` | 省略 expected 时允许任意旧值，None 要求缺失，bytes 要求字节相等。写入后清除 TTL |
+| `Check(name, expected)` | 比较字节或要求缺失，保留原值和期限 |
+| `Adjust(name, delta, minimum=..., maximum=...)` | 结果在闭区间内才能写入，默认采用有符号 64 位范围，保留 TTL |
+| `Event(topic, payload)` | 按传入顺序生成稳定事件 ID，通过 complete 的 events 参数提交 |
+
+用 `q.ack(lease, result, changes=...)` 确认任务并修改业务数据。需要跨请求查询时用 `q.complete(lease, operation_id=op, result=result, changes=changes, events=events)`。每笔最多 12 个不同同槽键，首个动作必须写入。complete 可附带最多 3 个事件，且 `len(changes) + 2 * len(events) <= 6`。业务记录的 1 MiB 限制计入十六进制展开和格式开销。另有写入值合计 4 MiB、含回执和内部键的变更合计 6 MiB 上限。
+
+### 断连和租约恢复
+
+1. 捕获 `Unresolved` 后保留异常携带的 ticket。进程重启时用同一个持久化 SQLite 文件打开 Client，通过 `client.pending()` 找到未决请求。用 `client.reconcile()` 批量查询，逐一处理 Result 或 Unresolved。全过程不重发写入。
+2. 用 `client.resolve(ticket.id, refresh=True)` 复核特定回执。默认请求保留一小时。冲突结果 0 只表示该请求没有应用变更，其他请求仍可能完成同一业务。MISSING、回执过期或查询失败均需保留疑义。用 `q.lookup(op)` 查看永久业务记录，`q.audit(op)` 同时核对任务和事件，`q.recover_complete(ticket)` 用于提交回执与业务事实的联合确认。恢复旧备份后，本地成功历史可能超出目标快照。强制复核失败会抛出 Unresolved，原有终态仍会保留，不会重新进入 pending 列表。恢复者要单独跟踪这些差异。
+3. 领取和续期分别用 `q.recover_claim(job, ticket)`、`q.recover_renew(job, ticket)`。正常续期必须替换为返回的新句柄。遇到 LostLease 立即停止该次处理。备份恢复或槽交接后，旧租约可能仍占用任务，等它过期后才能重新竞争。
+4. 对 `q.outbox.pending()` 扫描出的每个候选，用 `claim(event_id, ms)` 竞争。持有者可用 `renew(delivery, ms)` 续期、`nack(delivery)` 释放或 `ack(delivery, changes=...)` 确认。领取和续期回执均用 `q.outbox.recover(event_id, ticket)` 恢复。每队列有一条逻辑投递流，扫描无顺序保证，可能返回正在投递的候选。领取未成功时跳过候选，重复扫描以处理新事件和到期租约。外部接收方应将完整 event_id 的去重记录和自身业务变更一起持久化，尤其要覆盖外部已成功而本地确认丢失的情形。
+
+SQLite 日志含明文标识、持有者和版本。限定受控本地磁盘、独立后端和可信调用者。示例客户端直连单一端点，无认证或自动路由。业务记录、完成标记、投递终态及本地日志不会自动清理，需一并规划保留和恢复。审计只保证记录与任务、事件状态的快照一致性，业务值之后可能被其他订单修改。跨槽提交、跨系统恰好一次、任意时间长度的故障组合均未保证。
+
+## P16.9 提交故障、三副本恢复与本地合并验收
+
+[故障矩阵](tests/p16_faults.py) 从 SDK 取得发送前的真实命令和日志。任务领取、续期、带业务数据的确认、业务完成、条件冲突、事件发布、投递领取、投递续期、释放和消费确认共 10 类，每类覆盖 one_pc、locked、staged、prewritten、lost_ack、primary 和 partial。70 个断点全部通过。比较故障前后快照、每个回执版本、缓存、库存 TTL、槽检查结果和后续写入。只凭恢复后的回执和一致快照判定结果。
+
+在三投票副本上分别中断发布和消费。暂停两个副本和终止 Leader 的演练均通过。允许实际提交结果随故障时序变化，要求确认成功与查询结果相符，恢复时逐键核对完整提交或未写入状态。本次观察到的结果为发布 COMMITTED、消费 MISSING。后者依旧保留待查请求。
+
+复核中发现 Python SDK 仅按十六进制长度和数量检查回执版本，内容损坏时会错误地将结果记为成功。新增 [SDK 回归](tests/p16_sdk.py) 先复现，再校验 V1、CRC、首键、重复键和存储身份。六类异常回复均保留未决，收到合法回执后恢复。损坏的本地版本分隔符也会被拒绝。
+
+### 本地复现和结果
+
+在仓库根目录按 [测试环境说明](README.md#正确性验收) 准备 Rust、Python、Valkey、PD 和 TiKV。全部在本机临时目录和回环地址执行，未调用 GitHub Actions。
+
+| 入口 | 本次结果 |
+|---|---|
+| [bash tests/phase16.sh](tests/phase16.sh) | 通过。格式、普通及故障配置 Clippy、32 项 Rust 单元测试、双后端、真实 Cluster、版本回执、业务事务、模型、并发、丢确认、恢复和故障矩阵 |
+| [bash tests/conditional.sh](tests/conditional.sh) | P11～P15 通过。校验修复后另行重跑 release 模块的 [服务重启](tests/p15_restart.py) 及 README 订单示例两次，均通过 |
+| [bash tests/correctness.sh](tests/correctness.sh) 和 [python3 tests/leader.py](tests/leader.py) | P3 通过。默认跳过的 18 项 Rust 库集成测试在单 Region 与切分 TiKV 中分别通过 |
+| [bash tests/phase4.sh --seed 460 --rounds 32 --steps 128](tests/phase4.sh) | P4 通过，4,096 次操作及 32 次故障 |
+| 依次运行 `bash tests/phase5.sh` 至 `bash tests/phase10.sh` | P5～P10 全部通过 |
+
+以上是固定输入、有限并发历史与指定断点的实测结果。三副本在同一主机上运行，未覆盖跨机房网络分区、整机掉电及外部服务的真实提交协议。

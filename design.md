@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md) 与 [Phase 15 租约队列](phase15.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md) 与 [Phase 16 业务事务](phase16.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -42,6 +42,10 @@
 | P13 混合原子写 | 先验证所有目标和依赖，任意末项失败时不得部分写入 | [状态模型](tests/p13_apply.py)、[集群](tests/p13_cluster.py) |
 | P14 客户端 | 发送前持久化身份，断连后只查回执 | [进程故障](tests/p14_client.py) |
 | P15 任务投递 | 租约版本约束确认与续期，旧持有者不得删除继任者状态 | [队列](tests/p15_queue.py)、[模型](tests/p15_model.py)、[演练](tests/p15_recovery.py) |
+| P16.0～P16.2 签发版本 | 已提交后的键版本作为结果同事务保存，取回回执不会取得后续签发权限 | [签发](tests/p16_lease.py)、[版本](tests/p16_versions.py) |
+| P16.3～P16.5 业务完成 | 一次比较全部业务约束、任务、业务 ID 与事件，整笔提交 | [原子性](tests/p16_business.py)、[业务身份](tests/p16_idempotency.py)、[发件箱](tests/p16_outbox.py) |
+| P16.6～P16.7 应用恢复 | 重开日志后只查询，旧备份与历史结果分开处理 | [丢确认](tests/p16_sdk.py)、[备份](tests/p16_restore.py) |
+| P16.8～P16.9 验收 | 独立模型、并发历史、提交断点和三副本 | [本地入口](tests/phase16.sh) |
 
 ## 历史原型范围
 
