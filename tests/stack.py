@@ -11,6 +11,7 @@ import time
 import urllib.request
 
 HOST = "127.0.0.1"
+TEST_CONFIG = Path(__file__).resolve().with_name("tikv.toml")
 BENCH_CONFIG = Path(__file__).resolve().with_name("bench-tikv.toml")
 
 
@@ -64,6 +65,17 @@ def healthy(url):
 
 
 @contextlib.contextmanager
+def tikv_server(*options, fixed_layout=False):
+    with tempfile.NamedTemporaryFile(prefix="bifrost-", suffix=".toml", mode="w") as config:
+        config.write(TEST_CONFIG.read_text())
+        if fixed_layout:
+            config.write("\n" + BENCH_CONFIG.read_text())
+        config.flush()
+        with server(["tikv-server", f"--config={config.name}", *options]) as process:
+            yield process
+
+
+@contextlib.contextmanager
 def restartable_tikv(fixed_layout=False):
     pd, peer, kv, status = ports(4)
     addr = f"{HOST}:{pd}"
@@ -74,10 +86,9 @@ def restartable_tikv(fixed_layout=False):
         with tempfile.TemporaryDirectory(prefix="bifrost-kv-") as data:
             @contextlib.contextmanager
             def start():
-                config = [f"--config={BENCH_CONFIG}"] if fixed_layout else []
-                with server(["tikv-server", *config, f"--pd={addr}", f"--addr={HOST}:{kv}",
-                             f"--status-addr={HOST}:{status}", f"--data-dir={data}",
-                             "--log-level=warn"]) as k:
+                with tikv_server(f"--pd={addr}", f"--addr={HOST}:{kv}",
+                                 f"--status-addr={HOST}:{status}", f"--data-dir={data}",
+                                 "--log-level=warn", fixed_layout=fixed_layout) as k:
                     wait(lambda: healthy(f"http://{HOST}:{status}/status"), k)
                     yield k
 

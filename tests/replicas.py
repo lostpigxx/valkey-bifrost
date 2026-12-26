@@ -9,7 +9,7 @@ import matrix
 import module
 from compare import CASES
 from regions import BOUNDARY, local_api, split
-from stack import BENCH_CONFIG, HOST, healthy, ports, server, wait
+from stack import HOST, healthy, ports, server, tikv_server, wait
 
 
 @contextmanager
@@ -26,9 +26,9 @@ def cluster():
         nodes = {}
         for port, status in zip(stores[::2], stores[1::2]):
             endpoint = f"{HOST}:{port}"
-            node = stack.enter_context(server([
-                "tikv-server", f"--config={BENCH_CONFIG}", f"--pd={addr}", f"--addr={endpoint}",
-                f"--status-addr={HOST}:{status}", "--data-dir=data", "--log-level=warn"]))
+            node = stack.enter_context(tikv_server(
+                f"--pd={addr}", f"--addr={endpoint}", f"--status-addr={HOST}:{status}",
+                "--data-dir=data", "--log-level=warn", fixed_layout=True))
             wait(lambda: healthy(f"http://{HOST}:{status}/status"), node)
             nodes[endpoint] = node
         wait(lambda: api("stores")["count"] == 3)

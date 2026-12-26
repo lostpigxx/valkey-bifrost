@@ -1,0 +1,7 @@
+# Disposable stores only. TiKV's default file budget exceeds the Linux
+# runner's 65536-descriptor limit, including for each of the three voters.
+[rocksdb]
+max-open-files = 8192
+
+[raftdb]
+max-open-files = 8192
