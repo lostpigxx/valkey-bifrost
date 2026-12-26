@@ -20,3 +20,4 @@ python3 tests/p4_handoff.py
 python3 tests/p4_expiry.py
 cargo test --locked --profile fault --features fault-injection --test p4_gc -- --ignored
 python3 tests/p4_dr.py
+python3 tests/p4_random.py "$@"

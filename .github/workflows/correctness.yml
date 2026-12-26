@@ -26,3 +26,5 @@ jobs:
         run: bash tests/correctness.sh
       - name: Verify recovery after a TiKV Region leader loss
         run: BIFROST_MODULE="$PWD/target/release/libbifrost.so" python3 tests/leader.py
+      - name: Verify transaction faults, histories, quorum and disaster recovery
+        run: bash tests/phase4.sh --seed 460 --rounds 32 --steps 128

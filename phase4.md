@@ -47,3 +47,19 @@
 - `python3 tests/p4_dr.py` 在导出第一页后并发 MSET。备份完整保留旧快照。分别在 3 个隔离目标上验证预写后导入进程终止、主提交后终止、主提交确认丢失。本机均通过。仅对明确停在预写后的目标，等锁到期并验证仍为空后才重新导入。其余直接核对导入结果。重新导出的字节、授权、版本 24、绝对期限、二进制值和幂等记录一致，续写后版本 25。
 
 本轮没有模拟磁盘扇区损坏、跨机时钟大幅偏移或备份文件达到上限。不能从一次空查询推断正在进行的导入已经回滚。
+
+## P4.6 组合故障
+
+`bash tests/phase4.sh --seed 460 --rounds 32 --steps 128` 先运行 P4.0～P4.5，再跑 32 轮随机回归。省略参数时为 8 轮、每轮 64 步。只跑最后一项可在构建后执行以下命令。
+
+```bash
+case "$(uname -s)" in
+  Darwin) export BIFROST_MODULE="$PWD/target/fault/libbifrost.dylib" ;;
+  Linux) export BIFROST_MODULE="$PWD/target/fault/libbifrost.so" ;;
+esac
+python3 tests/p4_random.py --seed 460 --rounds 32 --steps 128
+```
+
+在同一份临时 TiKV 数据上连续推进模型。每 8 轮随机排列一次主提交确认丢失、主提交后崩溃、部分次级提交、交接失去确认、Valkey 崩溃、TiKV 停止并重启、清理提交崩溃和全量备份比对。故障插入位置、读写实例和命令均由种子决定。每步在另一实例核对原子快照，每轮和故障前后核对双缓存、所有历史结果、owner、epoch、revision。失败日志记录种子、轮次、步数与请求计划，保持相同 Python 版本、种子和步数，从第 0 轮执行到失败轮即可重放计划。实际时钟及底层消息交错不固定，结果记录保留 4 小时，测试应在此期限内结束。
+
+本机种子 460、32 轮、每轮 128 步通过，共 4,096 次操作和 32 次故障或维护事件，最终版本 2,035，40 条结果核对一致。组合测试的常规请求按顺序发送，并发历史见 P4.1，多副本中断见 P4.2。没有穷举并发调度或同时摧毁多数副本的数据目录。最新托管结果见 [main 正确性工作流](https://github.com/lostpigxx/valkey-bifrost/actions/workflows/correctness.yml?query=branch%3Amain)。

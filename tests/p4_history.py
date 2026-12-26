@@ -80,6 +80,17 @@ def fixtures():
     assert not legal(initial, [Event(0, 1, "inc", 1), Event(2, 3, "get", b"0")])
 
 
+def commands_for(rid):
+    return {
+        "read": ("BR.MGET", X, Y), "get": ("BR.GET", X), "other": ("BR.GET", Y),
+        "exists": ("BR.EXISTS", X), "pair": ("BR.MSET", X, 7, Y, 8),
+        "take": ("BR.GETDEL", X), "delete": ("BR.DEL", X),
+        "inc": ("BR.INCR", X), "once": ("BR.INCRBY", X, 2, "ID", rid),
+        "result": ("BR.RESULT", X, rid),
+        "nx": ("BR.SET", X, 3, "NX"), "xx": ("BR.SET", X, 3, "XX"),
+    }
+
+
 def run(clients, seed=410, rounds=48):
     rng = random.Random(seed)
     ticks, mutex = count(), Lock()
@@ -87,14 +98,7 @@ def run(clients, seed=410, rounds=48):
     with ThreadPoolExecutor(4) as pool:
         for index in range(rounds):
             rid = token(300000) + str(index).encode()
-            commands = {
-                "read": ("BR.MGET", X, Y), "get": ("BR.GET", X), "other": ("BR.GET", Y),
-                "exists": ("BR.EXISTS", X), "pair": ("BR.MSET", X, 7, Y, 8),
-                "take": ("BR.GETDEL", X), "delete": ("BR.DEL", X),
-                "inc": ("BR.INCR", X), "once": ("BR.INCRBY", X, 2, "ID", rid),
-                "result": ("BR.RESULT", X, rid),
-                "nx": ("BR.SET", X, 3, "NX"), "xx": ("BR.SET", X, 3, "XX"),
-            }
+            commands = commands_for(rid)
             assert clients[0]("BR.MSET", X, 0, Y, 0) == "OK"
             assert all(c("BR.GET", X) == b"0" for c in clients)
             schedule = ["read", "pair", "once", "once"] + rng.choices(list(commands), k=4)

@@ -13,8 +13,8 @@ BEFORE = ("locked", "staged", "prewritten")
 AFTER = ("lost_ack", "primary", "partial")
 
 
-def inject(pd, point, command, expected):
-    with blocked(pd, point, command) as (gate, proc, c):
+def inject(pd, point, command, expected, *options):
+    with blocked(pd, point, command, *options) as (gate, proc, c):
         if point == "lost_ack":
             gate.resume()
             reply = c.read()

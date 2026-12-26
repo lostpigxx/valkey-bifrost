@@ -2,7 +2,7 @@
 
 一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持单键 String、递增结果查询和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
-**[项目架构与设计思想](architecture.md)** · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
+**[项目架构与设计思想](architecture.md)** · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 
 **升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
 
@@ -99,6 +99,10 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 ## 正确性验收
 
 后续变更以正确性为验收依据，每项记录复现方法、已通过检查、失败与未覆盖风险。准备下列工具后，在仓库根目录执行 `bash tests/correctness.sh`。入口会重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。GitHub Actions 使用同一入口，随后单独执行 `python3 tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。详见 [Phase 3 设计、用法和验收记录](phase3.md)。
+
+[Phase 4](phase4.md) 使用相同依赖，另需支持 SIGSTOP、SIGCONT 的 Linux 或 macOS。运行 `bash tests/phase4.sh` 执行全套故障检查及短版随机回归。与 CI 一致的长版命令为 `bash tests/phase4.sh --seed 460 --rounds 32 --steps 128`。脚本自建可丢弃的三副本及单副本集群，在专用临时库推进 GC，暂停和终止测试子进程。切勿将 `target/fault` 或任何启用 `fault-injection` 的产物部署到实际服务。
+
+维护工具在导出、比对、导入空库检查和过期清理时核对 PD 全局 GC 安全点。遇到 `ERR snapshot expired at PD GC safe point` 时丢弃过期扫描结果，用新快照重新核对。清理可能已提交前面的删除。导入遇到 UNKNOWN 或断连须先核实目标状态和原事务结果。
 
 ## 分项复现
 
