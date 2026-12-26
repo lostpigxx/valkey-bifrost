@@ -371,7 +371,7 @@ impl Store {
         // Replacing a Hash also requires its header lock. Split before staging.
         if group.iter().any(|m| {
             !current.contains_key(&m.meta)
-                || current.get(&m.key).map(Vec::as_slice) == Some(hash::MARKER)
+                || object::is_collection(current.get(&m.key).map(Vec::as_slice))
         }) {
             metrics.rollback(&mut tx).await?;
             metrics.cross_cold_splits.fetch_add(1, Relaxed);

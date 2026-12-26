@@ -29,7 +29,7 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 impl Archive {
     fn magic(&self) -> &'static [u8; 8] {
         if self.rows.iter().any(|(k, v)| match k.first() {
-            Some(2) => v == hash::MARKER,
+            Some(2) => object::is_collection(Some(v)),
             Some(3) => v.len() != 16,
             Some(4 | 5) => true,
             _ => false,
@@ -98,7 +98,7 @@ impl Archive {
     // Header and stripe sort before every field. Exclude retired generations
     // during export only. Import must reject any such rows in the file.
     fn current_field(&self, key: &[u8], raw: &[u8]) -> Result<bool> {
-        let (name, generation, _) = hash::field_parts(key)?;
+        let (name, generation, _) = object::field_parts(key)?;
         let slot = u16::from_be_bytes([key[1], key[2]]);
         if slot != key_slot(name) || raw.len() > crate::protocol::MAX_VALUE {
             return Err(Error::Corrupt);
@@ -108,9 +108,13 @@ impl Archive {
             .get(&stripe_key(slot, stripe(name)))
             .ok_or(Error::Corrupt)?;
         let state = State::decode(Some(meta.clone()))?;
-        let header = self.rows.get(&hash::header_key(slot, name));
+        let header = self.rows.get(&object::header_key(slot, name));
         if let Some(raw) = header {
-            let h = hash::Header::decode(Some(raw), state)?;
+            let h = object::Header::checked(
+                Some(raw),
+                state,
+                self.rows.get(&data_key(slot, name)).map(Vec::as_slice),
+            )?;
             if generation > h.generation {
                 return Err(Error::Corrupt);
             }
@@ -144,32 +148,37 @@ impl Archive {
                 continue;
             }
             let name = match kind {
-                2 if raw == hash::MARKER => {
+                2 if object::is_collection(Some(raw)) => {
                     let name = &key[3..];
-                    if !self.rows.contains_key(&hash::header_key(slot, name)) {
+                    if !self.rows.contains_key(&object::header_key(slot, name)) {
                         return Err(Error::Corrupt);
                     }
                     name
                 }
                 4 => {
                     let name = &key[3..];
-                    if self.rows.get(&data_key(slot, name)).map(Vec::as_slice) != Some(hash::MARKER)
-                    {
+                    if !object::is_collection(
+                        self.rows.get(&data_key(slot, name)).map(Vec::as_slice),
+                    ) {
                         return Err(Error::Corrupt);
                     }
                     let state =
                         State::decode(self.rows.get(&stripe_key(slot, stripe(name))).cloned())?;
-                    let h = hash::Header::decode(Some(raw), state)?;
+                    let h = object::Header::checked(
+                        Some(raw),
+                        state,
+                        self.rows.get(&data_key(slot, name)).map(Vec::as_slice),
+                    )?;
                     remaining.insert(key.clone(), (h.count as usize, h.bytes as usize));
                     name
                 }
                 5 => {
-                    let (name, _, field) = hash::field_parts(key)?;
+                    let (name, _, field) = object::field_parts(key)?;
                     if !self.current_field(key, raw)? {
                         return Err(Error::Corrupt);
                     }
                     let (count, bytes) = remaining
-                        .get_mut(&hash::header_key(slot, name))
+                        .get_mut(&object::header_key(slot, name))
                         .ok_or(Error::Corrupt)?;
                     *count = count.checked_sub(1).ok_or(Error::Corrupt)?;
                     *bytes = bytes
@@ -187,7 +196,7 @@ impl Archive {
             // promotes the root. Receipts always require an explicit stripe.
             if !self.rows.contains_key(&stripe_key(slot, stripe(name)))
                 && (*kind != 2
-                    || raw == hash::MARKER
+                    || object::is_collection(Some(raw))
                     || State::root(Some(root.clone()))?.revision == 0)
             {
                 return Err(Error::Corrupt);

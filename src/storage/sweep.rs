@@ -61,13 +61,13 @@ impl Store {
                     let key: Vec<u8> = k.into();
                     start = key.clone();
                     start.push(0);
-                    if kind == 2 && raw == hash::MARKER {
+                    if kind == 2 && object::is_collection(Some(&raw)) {
                         let name = &key[3..];
                         let bytes = view
-                            .get(hash::header_key(slot, name))
+                            .get(object::header_key(slot, name))
                             .await
                             .map_err(unavailable)?;
-                        let h = hash::Header::parse(bytes.as_deref())?;
+                        let h = object::Header::parse(bytes.as_deref())?;
                         check_snapshot(client, version).await?;
                         if !h.live(cutoff) && self.retire(slot, name, Candidate::Expired(h)).await?
                         {
@@ -76,7 +76,7 @@ impl Store {
                         continue;
                     }
                     if kind == 5 {
-                        let (name, generation, _) = hash::field_parts(&key)?;
+                        let (name, generation, _) = object::field_parts(&key)?;
                         if self
                             .retire(slot, name, Candidate::Field(&key, generation, &raw))
                             .await?
@@ -109,7 +109,7 @@ impl Store {
         tikv_client::test_gate::pause("candidate").await;
         let meta = stripe_key(slot, stripe(name));
         let data = data_key(slot, name);
-        let head = hash::header_key(slot, name);
+        let head = object::header_key(slot, name);
         let client = self.client().await?;
         let (mut tx, current) =
             lock_current(&self.metrics, client, slot, Some((&meta, &data))).await?;
@@ -117,8 +117,12 @@ impl Store {
             let mut state = State::decode(Some(current.get(&meta).ok_or(Error::Corrupt)?.clone()))?;
             state.check(self.owner)?;
             let raw = tx.get_for_update(head.clone()).await.map_err(unavailable)?;
-            let active = if current.get(&data).map(Vec::as_slice) == Some(hash::MARKER) {
-                Some(hash::Header::decode(raw.as_deref(), state)?)
+            let active = if object::is_collection(current.get(&data).map(Vec::as_slice)) {
+                Some(object::Header::checked(
+                    raw.as_deref(),
+                    state,
+                    current.get(&data).map(Vec::as_slice),
+                )?)
             } else {
                 if raw.is_some() {
                     return Err(Error::Corrupt);
@@ -212,7 +216,7 @@ impl Store {
 }
 
 enum Candidate<'a> {
-    Expired(hash::Header),
+    Expired(object::Header),
     Field(&'a [u8], u64, &'a [u8]),
 }
 

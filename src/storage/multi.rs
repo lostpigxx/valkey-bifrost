@@ -23,7 +23,7 @@ impl Store {
             authorized(root, view.get(&stripe_key(slot, stripe(name))), self.owner)?;
             let record = view
                 .get(&data_key(slot, name))
-                .filter(|v| v.as_slice() != hash::MARKER)
+                .filter(|v| !object::is_collection(Some(v)))
                 .cloned()
                 .map(Record::decode)
                 .transpose()?;
@@ -66,9 +66,13 @@ impl Store {
             state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
             let key = data_key(slot, name);
             if let Some(old) = current.get(&key) {
-                if old == hash::MARKER {
-                    let k = hash::header_key(slot, name);
-                    hash::Header::decode(current.get(&k).map(Vec::as_slice), initial)?;
+                if object::is_collection(Some(old)) {
+                    let k = object::header_key(slot, name);
+                    object::Header::checked(
+                        current.get(&k).map(Vec::as_slice),
+                        initial,
+                        Some(old),
+                    )?;
                     removed.push(k);
                 } else {
                     Record::decode(old.clone())?;
@@ -96,7 +100,7 @@ impl Store {
             let (updates, removed) = self.replacements(slot, pairs, &db)?;
             for k in removed {
                 db.remove(&k);
-                hash::discard_fields(&mut db, slot, &k[3..]);
+                object::discard_fields(&mut db, slot, &k[3..]);
             }
             db.extend(updates);
             return Ok(Reply::Ok);
@@ -113,9 +117,9 @@ impl Store {
             let headers: Vec<_> = pairs
                 .keys()
                 .filter(|k| {
-                    current.get(&data_key(slot, k)).map(Vec::as_slice) == Some(hash::MARKER)
+                    object::is_collection(current.get(&data_key(slot, k)).map(Vec::as_slice))
                 })
-                .map(|k| hash::header_key(slot, k))
+                .map(|k| object::header_key(slot, k))
                 .collect();
             if !headers.is_empty() {
                 current.extend(by_key(

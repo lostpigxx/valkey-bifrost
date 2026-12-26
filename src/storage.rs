@@ -13,6 +13,7 @@ mod cross;
 mod hash;
 mod metrics;
 mod multi;
+mod object;
 mod receipt;
 mod string;
 mod sweep;
@@ -269,15 +270,15 @@ impl Store {
             let now = now_ms()?;
             let raw = db.get(&key).cloned();
             if let Operation::Hash(op) = &req.op {
-                if let (Some(cache), crate::protocol::HashOp::Get(f), Some(hash::MARKER)) =
+                if let (Some(cache), crate::protocol::HashOp::Get(f), Some(object::HASH)) =
                     (&self.cache, op, raw.as_deref())
                 {
-                    let bytes = db.get(&hash::header_key(req.slot, &req.key));
-                    let h = hash::Header::decode(bytes.map(Vec::as_slice), state)?;
+                    let bytes = db.get(&object::header_key(req.slot, &req.key));
+                    let h = object::Header::decode(bytes.map(Vec::as_slice), state)?;
                     if !h.live(now) {
                         return Ok(Reply::Value(None));
                     }
-                    let key = hash::field_key(&req, h.generation, f);
+                    let key = object::field_key(&req, h.generation, f);
                     let value = db.get(&key).cloned();
                     drop(db);
                     return cache
@@ -295,10 +296,12 @@ impl Store {
                 return hash::memory(&mut db, &req, op, state, now);
             }
             if req.is_read() {
-                if !matches!(req.op, Operation::Result(_)) && raw.as_deref() == Some(hash::MARKER) {
-                    let raw = db.get(&hash::header_key(req.slot, &req.key));
-                    let h = hash::Header::decode(raw.map(Vec::as_slice), state)?;
-                    return hash::generic_read(&req.op, h, now);
+                if !matches!(req.op, Operation::Result(_)) && object::is_collection(raw.as_deref())
+                {
+                    let bytes = db.get(&object::header_key(req.slot, &req.key));
+                    let h =
+                        object::Header::checked(bytes.map(Vec::as_slice), state, raw.as_deref())?;
+                    return object::generic_read(&req.op, h, now);
                 }
                 drop(db);
                 if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
@@ -312,17 +315,18 @@ impl Store {
                     return Ok(reply);
                 }
             }
-            let header_key = hash::header_key(req.slot, &req.key);
-            let h = if raw.as_deref() == Some(hash::MARKER) {
-                Some(hash::Header::decode(
+            let header_key = object::header_key(req.slot, &req.key);
+            let h = if object::is_collection(raw.as_deref()) {
+                Some(object::Header::checked(
                     db.get(&header_key).map(Vec::as_slice),
                     state,
+                    raw.as_deref(),
                 )?)
             } else {
                 None
             };
             let (mut changes, updated) =
-                hash::apply_any(req.op, std::iter::empty(), &mut state, raw, h, now)?;
+                object::apply_any(req.op, std::iter::empty(), &mut state, raw, h, now)?;
             if !changes.changed {
                 return changes.replies.pop().unwrap();
             }
@@ -334,7 +338,7 @@ impl Store {
                     db.insert(header_key, updated.encode());
                 } else {
                     db.remove(&header_key);
-                    hash::discard_fields(&mut db, req.slot, &req.key);
+                    object::discard_fields(&mut db, req.slot, &req.key);
                 }
             }
             db.insert(meta, state.encode());
@@ -380,11 +384,11 @@ impl Store {
                     .read_hash(&req, op, state, view.values.get(&key), now, snapshot())
                     .await;
             }
-            let is_hash = if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
+            let marker = if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
                 let reply = cache
                     .read(&key, state, now, async {
                         let raw = snapshot().get(key.clone()).await.map_err(unavailable)?;
-                        if raw.as_deref() == Some(hash::MARKER) {
+                        if object::is_collection(raw.as_deref()) {
                             return Err(Error::WrongType);
                         }
                         Ok(raw)
@@ -393,18 +397,22 @@ impl Store {
                 if reply != Err(Error::WrongType) {
                     return reply;
                 }
-                true
+                snapshot().get(key.clone()).await.map_err(unavailable)?
+            } else if !matches!(req.op, Operation::Result(_)) {
+                view.values
+                    .get(&key)
+                    .filter(|v| object::is_collection(Some(v)))
+                    .cloned()
             } else {
-                !matches!(req.op, Operation::Result(_))
-                    && view.values.get(&key).map(Vec::as_slice) == Some(hash::MARKER)
+                None
             };
-            if is_hash {
+            if let Some(marker) = marker {
                 let raw = snapshot()
-                    .get(hash::header_key(req.slot, &req.key))
+                    .get(object::header_key(req.slot, &req.key))
                     .await
                     .map_err(unavailable)?;
-                let h = hash::Header::decode(raw.as_deref(), state)?;
-                return hash::generic_read(&req.op, h, now);
+                let h = object::Header::checked(raw.as_deref(), state, Some(&marker))?;
+                return object::generic_read(&req.op, h, now);
             }
             return visible(&req.op, view.values.get(&key).cloned(), now);
         }
@@ -465,13 +473,17 @@ impl Store {
                 Some((k, _)) => tx.get_for_update(k.clone()).await.map_err(unavailable)?,
                 None => None,
             };
-            let header_key = hash::header_key(req.slot, &req.key);
-            let h = if raw.as_deref() == Some(hash::MARKER) {
+            let header_key = object::header_key(req.slot, &req.key);
+            let h = if object::is_collection(raw.as_deref()) {
                 let bytes = tx
                     .get_for_update(header_key.clone())
                     .await
                     .map_err(unavailable)?;
-                Some(hash::Header::decode(bytes.as_deref(), state)?)
+                Some(object::Header::checked(
+                    bytes.as_deref(),
+                    state,
+                    raw.as_deref(),
+                )?)
             } else {
                 None
             };
@@ -486,7 +498,7 @@ impl Store {
                 return Ok((vec![Ok(reply)], false));
             }
             let (result, updated) =
-                hash::apply_any(req.op, batch.deltas(), &mut state, raw, h, now)?;
+                object::apply_any(req.op, batch.deltas(), &mut state, raw, h, now)?;
             if !result.changed {
                 return Ok((result.replies, false));
             }

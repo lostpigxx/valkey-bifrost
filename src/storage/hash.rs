@@ -1,121 +1,8 @@
-//! A marker outside the legacy String length range. A valid String always
-//! starts with an eight-byte deadline, even when the payload is empty.
+//! Hash commands on the shared collection layout.
+use super::object::*;
 use super::*;
-
-pub(super) const MARKER: &[u8] = b"BFH\x01";
-pub(super) const MAX_FIELDS: usize = 1024;
-pub(super) const MAX_BYTES: usize = 4 * crate::protocol::MAX_VALUE;
-
-pub(super) fn header_key(slot: u16, name: &[u8]) -> Vec<u8> {
-    [&[4][..], &slot.to_be_bytes(), name].concat()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct Header {
-    pub generation: u64,
-    pub expires: u64,
-    pub count: u32,
-    pub bytes: u32,
-}
-
-impl Header {
-    pub fn decode(raw: Option<&[u8]>, state: State) -> Result<Self> {
-        let h = Self::parse(raw)?;
-        if h.generation > state.revision {
-            return Err(Error::Corrupt);
-        }
-        Ok(h)
-    }
-    pub fn parse(raw: Option<&[u8]>) -> Result<Self> {
-        let v: &[u8; 24] = raw
-            .ok_or(Error::Corrupt)?
-            .try_into()
-            .map_err(|_| Error::Corrupt)?;
-        let h = Self {
-            generation: u64::from_be_bytes(v[..8].try_into().unwrap()),
-            expires: u64::from_be_bytes(v[8..16].try_into().unwrap()),
-            count: u32::from_be_bytes(v[16..20].try_into().unwrap()),
-            bytes: u32::from_be_bytes(v[20..].try_into().unwrap()),
-        };
-        if h.generation == 0
-            || !(1..=MAX_FIELDS).contains(&(h.count as usize))
-            || h.bytes as usize > MAX_BYTES
-        {
-            return Err(Error::Corrupt);
-        }
-        Ok(h)
-    }
-
-    pub fn live(self, now: u64) -> bool {
-        self.expires == 0 || self.expires > now
-    }
-}
-
 use crate::protocol::{HashOp, MAX_VALUE};
 use std::collections::BTreeMap;
-
-pub(super) type Updates = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
-
-impl Header {
-    pub fn encode(self) -> Vec<u8> {
-        [
-            &self.generation.to_be_bytes()[..],
-            &self.expires.to_be_bytes(),
-            &self.count.to_be_bytes(),
-            &self.bytes.to_be_bytes(),
-        ]
-        .concat()
-    }
-}
-
-pub(super) fn prefix(slot: u16, name: &[u8], generation: u64) -> Vec<u8> {
-    [
-        &[5][..],
-        &slot.to_be_bytes(),
-        &(name.len() as u16).to_be_bytes(),
-        name,
-        &generation.to_be_bytes(),
-    ]
-    .concat()
-}
-
-pub(super) fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8> {
-    let mut k = prefix(req.slot, &req.key, generation);
-    k.extend_from_slice(field);
-    k
-}
-
-pub(super) fn field_parts(key: &[u8]) -> Result<(&[u8], u64, &[u8])> {
-    let [5, _, _, hi, lo, body @ ..] = key else {
-        return Err(Error::Corrupt);
-    };
-    let len = u16::from_be_bytes([*hi, *lo]) as usize;
-    let (name, rest) = body.split_at_checked(len).ok_or(Error::Corrupt)?;
-    let (version, field) = rest.split_at_checked(8).ok_or(Error::Corrupt)?;
-    let generation = u64::from_be_bytes(version.try_into().unwrap());
-    if len > crate::protocol::MAX_KEY || field.len() > crate::protocol::MAX_FIELD || generation == 0
-    {
-        return Err(Error::Corrupt);
-    }
-    Ok((name, generation, field))
-}
-
-// The memory backend owns the entire map, so retirement is synchronous.
-pub(super) fn discard_fields(db: &mut Map, slot: u16, name: &[u8]) {
-    let mut start = prefix(slot, name, 0);
-    start.truncate(start.len() - 8);
-    db.retain(|k, _| !k.starts_with(&start));
-}
-
-fn header(data: Option<&Vec<u8>>, raw: Option<&Vec<u8>>, state: State) -> Result<Option<Header>> {
-    if data.map(Vec::as_slice) == Some(MARKER) {
-        Ok(Some(Header::decode(raw.map(Vec::as_slice), state)?))
-    } else if raw.is_some() {
-        Err(Error::Corrupt)
-    } else {
-        Ok(None)
-    }
-}
 
 fn live(data: Option<&Vec<u8>>, h: Option<Header>, now: u64) -> Result<Option<Header>> {
     if h.is_none() {
@@ -278,6 +165,7 @@ fn change(
     let mut changes = Updates::new();
     let next = state.revision.checked_add(1).ok_or(Error::Overflow)?;
     let mut h = old.unwrap_or(Header {
+        kind: Kind::Hash,
         generation: next,
         expires: 0,
         count: 0,
@@ -348,7 +236,7 @@ fn change(
     changes.insert(stripe_key(req.slot, stripe(&req.key)), Some(state.encode()));
     changes.insert(
         data_key(req.slot, &req.key),
-        (count > 0).then(|| MARKER.to_vec()),
+        (count > 0).then(|| HASH.to_vec()),
     );
     changes.insert(
         header_key(req.slot, &req.key),
@@ -379,7 +267,7 @@ pub(super) fn memory(
         return read(req, op, h, db, state);
     }
     let (reply, changes) = change(req, op, state, h, db)?;
-    if h.is_none() && !changes.is_empty() && data.map(Vec::as_slice) == Some(MARKER) {
+    if h.is_none() && !changes.is_empty() && data.map(Vec::as_slice) == Some(HASH) {
         discard_fields(db, req.slot, &req.key);
     }
     for (k, value) in changes {
@@ -438,83 +326,4 @@ pub(super) async fn write(
     }
     let h = live(data.as_ref(), h, now)?;
     change(req, op, state, h, &values)
-}
-
-pub(super) fn generic_read(op: &Operation, h: Header, now: u64) -> Result<Reply> {
-    if !h.live(now) {
-        return visible(op, None, now);
-    }
-    match op {
-        Operation::Type => Ok(Reply::Type("hash")),
-        Operation::Exists => Ok(Reply::Number(1)),
-        Operation::Ttl { .. } => visible(op, Some(h.expires.to_be_bytes().to_vec()), now),
-        _ => Err(Error::WrongType),
-    }
-}
-
-// Only generic operations may inspect a live Hash via the String evaluator.
-// Supply its deadline without ever interpreting a field as the String value.
-pub(super) fn apply_any(
-    op: Operation,
-    followers: impl Iterator<Item = i64>,
-    state: &mut State,
-    raw: Option<Vec<u8>>,
-    h: Option<Header>,
-    now: u64,
-) -> Result<(Changes, Option<Header>)> {
-    let Some(mut header) = h else {
-        return Ok((apply(op, followers, state, raw, now)?, None));
-    };
-    let ttl_only = matches!(op, Operation::Expire(_) | Operation::Persist);
-    if header.live(now) && !ttl_only && !matches!(op, Operation::Set(..) | Operation::Del) {
-        return Err(Error::WrongType);
-    }
-    let mut result = apply(
-        op,
-        followers,
-        state,
-        Some(header.expires.to_be_bytes().to_vec()),
-        now,
-    )?;
-    if ttl_only && result.changed {
-        if let Some(v) = result.value.replace(MARKER.to_vec()) {
-            header.expires = Record::decode(v)?.expires;
-            return Ok((result, Some(header)));
-        }
-        result.value = None;
-    }
-    Ok((result, None))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn no_legacy_collision_or_unbound_header() {
-        assert_eq!(Record::decode(MARKER.to_vec()), Err(Error::Corrupt));
-        let record = Record {
-            expires: u64::MAX,
-            value: MARKER.to_vec(),
-        };
-        assert_eq!(Record::decode(record.encode()).unwrap(), record);
-        let state = State {
-            revision: 3,
-            ..State::default()
-        };
-        let mut raw = [0u8; 24];
-        raw[7] = 3;
-        raw[15] = 10;
-        raw[19] = 1;
-        let header = Header::decode(Some(&raw), state).unwrap();
-        assert!(header.live(9));
-        assert!(!header.live(10));
-        assert_eq!(Header::decode(None, state), Err(Error::Corrupt));
-        assert_eq!(
-            Header::decode(Some(&raw), State::default()),
-            Err(Error::Corrupt)
-        );
-        raw[19] = 0;
-        assert_eq!(Header::decode(Some(&raw), state), Err(Error::Corrupt));
-    }
 }
