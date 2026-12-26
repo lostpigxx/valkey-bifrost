@@ -601,6 +601,17 @@ fn lock_failure(e: &tikv_client::Error) -> Option<LockFailure> {
             }
             Some(kind)
         }
+        // The SDK can exhaust lock resolution before a crashed writer's
+        // 20s pessimistic lock expires. This is still the initial current
+        // read, before staging. Never classify prewrite locks this way.
+        ResolveLockError(locks)
+            if !locks.is_empty()
+                && locks
+                    .iter()
+                    .all(|l| l.lock_type().as_str_name() == "PessimisticLock") =>
+        {
+            Some(LockFailure::Conflict)
+        }
         KeyError(e) if e.abort.is_empty() && e.deadlock.is_some() => Some(LockFailure::Deadlock),
         KeyError(e) if e.abort.is_empty() && e.conflict.is_some() => Some(LockFailure::Conflict),
         _ => None,
@@ -776,7 +787,17 @@ mod tests {
         assert_eq!(lock_failure(&key_error(false)), Some(LockFailure::Conflict));
         assert_eq!(lock_failure(&wrapped(vec![])), Some(LockFailure::Deadlock));
         assert_eq!(lock_failure(&wrapped(vec![b"a".to_vec()])), None);
+        let abandoned = tikv_client::ProtoLockInfo {
+            lock_type: 5,
+            ..Default::default()
+        };
+        assert_eq!(
+            lock_failure(&E::ResolveLockError(vec![abandoned.clone()])),
+            Some(LockFailure::Conflict)
+        );
         for err in [
+            E::ResolveLockError(vec![]),
+            E::ResolveLockError(vec![abandoned, Default::default()]),
             E::KeyError(Default::default()),
             E::MultipleKeyErrors(vec![]),
             E::ExtractedErrors(vec![key_error(true), E::OnePcFailure]),

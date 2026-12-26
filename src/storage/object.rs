@@ -2,30 +2,34 @@
 //! starts with an eight-byte deadline, even when the payload is empty.
 use super::*;
 
+pub(super) const ZSET: &[u8] = b"BFZ\x01";
 pub(super) const SET: &[u8] = b"BFS\x01";
 pub(super) const HASH: &[u8] = b"BFH\x01";
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Kind {
     Hash,
     Set,
+    ZSet,
 }
 impl Kind {
     pub fn marker(self) -> &'static [u8] {
         match self {
             Self::Hash => HASH,
             Self::Set => SET,
+            Self::ZSet => ZSET,
         }
     }
     fn name(self) -> &'static str {
         match self {
             Self::Hash => "hash",
             Self::Set => "set",
+            Self::ZSet => "zset",
         }
     }
 }
 
 pub(super) fn is_collection(data: Option<&[u8]>) -> bool {
-    matches!(data, Some(HASH | SET))
+    matches!(data, Some(HASH | SET | ZSET))
 }
 
 pub(super) const MAX_FIELDS: usize = 1024;
@@ -61,6 +65,7 @@ impl Header {
     }
     pub fn parse(raw: Option<&[u8]>) -> Result<Self> {
         let (kind, bytes) = match raw.ok_or(Error::Corrupt)? {
+            [b'Z', bytes @ ..] if bytes.len() == 24 => (Kind::ZSet, bytes),
             [b'S', bytes @ ..] if bytes.len() == 24 => (Kind::Set, bytes),
             bytes => (Kind::Hash, bytes),
         };
@@ -74,6 +79,9 @@ impl Header {
         };
         if h.generation == 0
             || !(1..=MAX_FIELDS).contains(&(h.count as usize))
+            || (h.kind == Kind::ZSet
+                && !(8 * h.count as usize..=(8 + crate::protocol::MAX_FIELD) * h.count as usize)
+                    .contains(&(h.bytes as usize)))
             || (h.kind == Kind::Set
                 && h.bytes as usize > h.count as usize * crate::protocol::MAX_FIELD)
             || h.bytes as usize > MAX_BYTES
@@ -95,7 +103,9 @@ pub(super) type Updates = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 impl Header {
     pub fn encode(self) -> Vec<u8> {
         [
-            if self.kind == Kind::Set {
+            if self.kind == Kind::ZSet {
+                &b"Z"[..]
+            } else if self.kind == Kind::Set {
                 &b"S"[..]
             } else {
                 &[]
@@ -130,6 +140,27 @@ pub(super) fn field_range(slot: u16, name: &[u8], generation: u64) -> std::ops::
     start..end
 }
 
+pub(super) fn order_range(slot: u16, name: &[u8], generation: u64) -> std::ops::Range<Vec<u8>> {
+    let mut range = field_range(slot, name, generation);
+    range.start[0] = 6;
+    range.end[0] = 6;
+    range
+}
+
+pub(super) fn order_key(
+    slot: u16,
+    name: &[u8],
+    generation: u64,
+    score: crate::protocol::Score,
+    member: &[u8],
+) -> Vec<u8> {
+    let mut key = prefix(slot, name, generation);
+    key[0] = 6;
+    key.extend_from_slice(&score.bytes());
+    key.extend_from_slice(member);
+    key
+}
+
 pub(super) fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8> {
     let mut k = prefix(req.slot, &req.key, generation);
     k.extend_from_slice(field);
@@ -155,7 +186,9 @@ pub(super) fn field_parts(key: &[u8]) -> Result<(&[u8], u64, &[u8])> {
 pub(super) fn discard_fields(db: &mut Map, slot: u16, name: &[u8]) {
     let mut start = prefix(slot, name, 0);
     start.truncate(start.len() - 8);
-    db.retain(|k, _| !k.starts_with(&start));
+    let mut order = start.clone();
+    order[0] = 6;
+    db.retain(|k, _| !k.starts_with(&start) && !k.starts_with(&order));
 }
 
 pub(super) fn header(
@@ -225,6 +258,34 @@ pub(super) fn apply_any(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn score_index_is_framed_and_ordered() {
+        let h = Header {
+            kind: Kind::ZSet,
+            generation: u64::MAX,
+            expires: 123,
+            count: 1,
+            bytes: 8,
+        };
+        assert_eq!(Header::parse(Some(&h.encode())), Ok(h));
+        let key = |name: &[u8], m: &[u8]| {
+            order_key(
+                42,
+                name,
+                h.generation,
+                crate::protocol::Score::new(0.).unwrap(),
+                m,
+            )
+        };
+        let range = order_range(42, b"k\0", h.generation);
+        let first = key(b"k\0", b"");
+        assert!(range.contains(&first));
+        assert!(first < key(b"k\0", b"\xff"));
+        assert!(!range.contains(&key(b"k", b"\0")));
+        assert!(!range.contains(&key(b"k\0\0", b"")));
+        assert!(!field_range(42, b"k\0", h.generation).contains(&first));
+    }
 
     #[test]
     fn no_legacy_collision_or_unbound_header() {

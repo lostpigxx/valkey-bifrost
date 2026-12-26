@@ -1,5 +1,7 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
 mod hash;
+mod score;
+pub use score::Score;
 mod set;
 pub use set::{Algebra, SetOp};
 mod scan;
@@ -16,6 +18,7 @@ pub enum Error {
     Arguments,
     CrossSlot,
     TooLarge,
+    Float,
     Integer,
     Overflow,
     Expiration,
@@ -39,6 +42,7 @@ impl Error {
             Self::CrossSlot => "CROSSSLOT keys must belong to one slot",
             Self::Arguments => "ERR wrong number of arguments or syntax error",
             Self::TooLarge => "ERR key or value too large",
+            Self::Float => "ERR value is not a valid float",
             Self::Integer => "ERR value is not an integer or out of range",
             Self::Overflow => "ERR increment or decrement would overflow",
             Self::Expiration => "ERR invalid expire time",
