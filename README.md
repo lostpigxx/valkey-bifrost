@@ -1,10 +1,10 @@
 # Valkey Bifrost
 
-一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持 String、Hash、Set、ZSet、List、请求结果查询和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
+一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持 String、Hash、Set、ZSet、List、请求结果查询、[同槽键空间操作](#同槽键空间操作)和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
-**[项目架构与设计思想](architecture.md)** · [Phase 8 列表与队列](phase8.md) · [Phase 7 有序集合](phase7.md) · [Phase 6 Set 与同槽事务](phase6.md) · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
+**[项目架构与设计思想](architecture.md)** · [Phase 9 同槽键空间](phase9.md) · [Phase 8 列表与队列](phase8.md) · [Phase 7 有序集合](phase7.md) · [Phase 6 Set 与同槽事务](phase6.md) · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 
-**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。从 Phase 4 及以前升级时确认 `04` 和 `05` 前缀空闲。Phase 6 复用 Phase 5 的集合布局，并新增 Set 标记、头部和转移结果。升级到 Phase 7 前还要确认 `06` 前缀空闲，用于有序集合的分数索引。升级到 Phase 8 前确认 `07` 前缀空闲，用于 List 元素。旧版无法识别新记录，禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
+**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。从 Phase 4 及以前升级时确认 `04` 和 `05` 前缀空闲。Phase 6 复用 Phase 5 的集合布局，并新增 Set 标记、头部和转移结果。升级到 Phase 7 前还要确认 `06` 前缀空闲，用于有序集合的分数索引。升级到 Phase 8 前确认 `07` 前缀空闲，用于 List 元素。Phase 9 复用 01～07，新增整键回执和归档 v6，先统一升级模块和工具。旧版无法识别新记录，禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
 
 ## 快速运行
 
@@ -41,6 +41,41 @@ valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
 ```
 
 连接在第一次请求时建立。可先执行 `BR.SET demo 42`，仅重启 Valkey，再用 `BR.GET demo` 验证。原生 GET、FLUSHDB 和 RDB 不管理这些记录。TiKV 不可用时请求失败，不会切换到内存。当前测试使用本机明文 PD/TiKV 连接。
+
+## 同槽键空间操作
+
+以下示例使用独立测试槽中的新键。复制会保留原列表，重命名后用**原始源键**查询结果。在空槽中应依次得到 2、1、OK、带 OK 的 COMMITTED、2 和包含两个列表名的扫描结果。
+
+```sh
+src='{demo}jobs'
+copy='{demo}backup'
+dst='{demo}ready'
+id="$(( ($(date +%s) + 300) * 1000 )):$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+valkey-cli -p 16379 BR.RPUSH "$src" task1 task2
+valkey-cli -p 16379 BR.COPY "$src" "$copy"
+valkey-cli -p 16379 BR.RENAME "$src" "$dst" ID "$id"
+valkey-cli -p 16379 BR.RESULT "$src" "$id" WITHSTATUS
+valkey-cli -p 16379 BR.EXISTS "$src" "$copy" "$dst"
+valkey-cli -p 16379 BR.SLOTSCAN "$src" 0 MATCH '{demo}*' TYPE list COUNT 20
+```
+
+| 命令 | 行为 |
+|---|---|
+| `BR.EXISTS key [key ...]` | 同一快照计数，重复参数重复计数 |
+| `BR.DEL key [key ...]` | 同一事务删除有效键，重复键只计一次 |
+| `BR.MSETNX key value [key value ...]` | 仅当全部键缺失或已过期时写入并返回 1，否则返回 0。重复键取最后一个值 |
+| `BR.RENAME source dest [ID id]` | 覆盖目标，删除源并返回 OK。源缺失时报错，已有源与目标同名则直接返回 OK |
+| `BR.RENAMENX source dest [ID id]` | 源缺失时报错，目标存在返回 0，成功返回 1 |
+| `BR.COPY source dest [REPLACE] [ID id]` | 复制独立副本返回 1。源缺失或未指定 REPLACE 且目标存在返回 0。同名时报错 |
+| `BR.DELID id key [key ...]`、`BR.MSETNXID id key value [key value ...]` | 带回执的删除、条件写入。ID 在第一个键之前，所有键和值仍可为任意二进制 |
+
+仅支持 DB 0 和同槽，跨槽返回 CROSSSLOT。批量命令最多 16 个键或键值对，MSETNX 的值合计最多 4 MiB，单值最多 1 MiB。整键移动和复制保留源的绝对过期时刻，并替换目标原有类型及期限。整键事务计划中编码后的变更键和值合计最多 6 MiB，计入目标的每个物理键、索引和新回执。超限整笔拒绝。长键的集合或携带大值的 MSETNXID 可能先达到这个限制。
+
+**恢复结果**。ID 沿用 `deadline_ms:nonce`，最长 24 小时。使用 `BR.RESULT 原始首键 id WITHSTATUS` 查询，移动和复制使用原始源键。历史回执不随数据移动、复制、覆盖、过期或删除。普通命令不带回执，禁止在断连或 UNKNOWN 后盲目重放。MISSING 仍有可能在途，有效期内仅能用原命令、原参数顺序及原 ID 恢复。条件返回 0 也会保存。IDEXPIRED 需业务对账。
+
+**按槽遍历**。使用 `BR.SLOTSCAN routekey cursor [MATCH pattern] [COUNT n] [TYPE string|hash|set|zset|list]`。路由键无需存在，扫描范围为整个槽，可能含其他标签。该命令要求账号能读全部键名。MATCH 按二进制匹配，模式最多 1024 字节。COUNT 正整数，默认 10，每次最多检查 64 个候选。返回 `[下个游标, 键名数组]`。从 0 开始，原样传递游标，空页仍须继续，直到返回 0。
+
+每页使用独立快照，按原始键的字节顺序前进。静态数据不重不漏。翻页时写入已扫描区间的键不会补发，未扫描区间的增删和过期可影响后页。保持槽号、MATCH 和 TYPE 不变，COUNT 可调整。收到 FENCED 应核实路由及授权，交接后或收到 STALECURSOR 从 0 重新开始。需要全库一致快照时用下方导出工具。
 
 ## 单键 String
 
@@ -214,7 +249,7 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 ## 导出、恢复与校验
 
-`bifrost-ctl export PD FILE` 创建全量快照，`bifrost-ctl verify FILE` 离线检查文件。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。文件限 64 MiB、65,536 条物理记录。含 List 或列表回执时使用 BFRST005，否则含 ZSet 或浮点回执时使用 BFRST004，其次含 Set 或转移结果时使用 BFRST003，其余库沿用纯 String 的 BFRST001 或包含 Hash 及其结果的 BFRST002。新工具可读取五种格式。操作前阅读[恢复步骤及一致性边界](phase3.md#p35-快照离线恢复与核验)和[多类型备份规则](phase5.md#p57-旧版升级与-hash-备份原子恢复)。
+`bifrost-ctl export PD FILE` 创建全量快照，`bifrost-ctl verify FILE` 离线检查文件。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。文件限 64 MiB、65,536 条物理记录。含整键操作回执时使用 BFRST006，否则含 List 或列表回执时使用 BFRST005，否则含 ZSet 或浮点回执时使用 BFRST004，其次含 Set 或转移结果时使用 BFRST003，其余库沿用纯 String 的 BFRST001 或包含 Hash 及其结果的 BFRST002。新工具可读取六种格式。操作前阅读[恢复步骤及一致性边界](phase3.md#p35-快照离线恢复与核验)和[多类型备份规则](phase5.md#p57-旧版升级与-hash-备份原子恢复)。
 
 用 `bifrost-ctl PD SLOT check OWNER EPOCH` 对单槽做只读检查。例如交接前运行 `target/release/bifrost-ctl 127.0.0.1:2379 903 check 1 1`。工具按一个快照校验授权、类型、回执、代次、计数、双向索引及列表位置连续性。records 含当前代物理记录和未清理的过期数据，retired 单列旧代索引数。检查沿用归档上限，遇到损坏或授权不符会失败，不自动修复。详见 [P7 验收记录](phase7.md) 和 [P8 恢复演练](phase8.md)。
 
@@ -230,6 +265,7 @@ bash tests/phase5.sh
 bash tests/phase6.sh
 bash tests/phase7.sh
 bash tests/phase8.sh
+bash tests/phase9.sh
 ```
 
 [Phase 3](phase3.md) 的入口重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。单独运行的 `tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。
@@ -243,6 +279,8 @@ bash tests/phase8.sh
 [Phase 7](phase7.md) 的 `bash tests/phase7.sh` 验证有序集合、混合类型运算、双索引、崩溃续写、回执与完整性检查。
 
 [Phase 8](phase8.md) 的 `bash tests/phase8.sh` 验证列表顺序、队列转移与回执、故障恢复、五类型归档和位置检查。
+
+[Phase 9](phase9.md) 的 `bash tests/phase9.sh` 验证五类型整键操作、分页、回执、交接、并发、归档及提交故障。建议逐套运行，避免多个临时集群争用本地资源。
 
 维护工具在检查、导出、比对、导入空库检查和过期清理时核对 PD 全局 GC 安全点。遇到 `ERR snapshot expired at PD GC safe point` 时丢弃过期扫描结果，用新快照重新核对。清理可能已提交前面的删除。导入遇到 UNKNOWN 或断连须先核实目标状态和原事务结果。
 

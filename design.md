@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md) 与 [Phase 8 列表与队列](phase8.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md) 与 [Phase 9 同槽键空间](phase9.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -30,6 +30,10 @@
 | P8.4～P8.5 队列转移与回执 | 同槽两端一起提交，记录返回值，即使第一次操作没有取到元素也可确定结果 | [并发历史与守恒](tests/p8_history.py)、[版本上限](tests/p8_revision.py) |
 | P8.6～P8.7 生命周期与归档 | 位置复用不读到旧值，回收不越代，检查元素位置连续性与总字节数 | [生命周期](tests/p8_lifecycle.py)、[五类型恢复](tests/p8_restore.py) |
 | P8.8 正确性验收 | 真实跨 Region 提交故障、失去多数派与选主后核对回执和两端序列 | [本地入口](tests/phase8.sh)、[故障注入](tests/p8_faults.py) |
+| P9.0～P9.4 同槽整键 | 统一五类型的可见性、授权和版本规则，同槽多键写入、移动和复制均一次提交 | [整键计划](src/storage/collection/keys.rs)、[五类型矩阵](tests/p9_keys.py) |
+| P9.5～P9.6 遍历与回执 | 每页单一快照，交接拒绝旧游标。按首键持久化请求和结果，历史回执与当前数据独立 | [遍历](tests/p9_scan.py)、[回执](tests/p9_receipts.py) |
+| P9.7 生命周期 | 源和目标到期竞争、旧代回收、共享分区版本上限、v6 恢复 | [控制时序](tests/p9_lifecycle.py)、[容量与版本](tests/p9_limits.py)、[归档](tests/p9_restore.py) |
+| P9.8～P9.9 正确性验收 | 对照原生状态，检查跨进程历史，故障后联合核对数据和回执 | [本地入口](tests/phase9.sh)、[并发](tests/p9_history.py)、[断点](tests/p9_faults.py) |
 
 ## 历史原型范围
 

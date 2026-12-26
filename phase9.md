@@ -2,6 +2,12 @@
 
 基线 `a690af7`。仅用本机临时 Valkey、PD、TiKV，沿用悲观事务、锁后当前读和 PD 时间、owner/epoch 校验、服务端预写检查、同键队列、版本缓存和提交确认。所有命令限定 DB 0、同一槽。
 
+## 本地复现
+
+准备 [README 中的本地工具](README.md#正确性验收)，从仓库根目录运行 `bash tests/phase9.sh`。脚本分别构建正常 release 模块和仅供本地断点测试的 fault 模块。所有 Valkey、PD 和 TiKV 实例均用临时目录和回环端口。每次重新创建集群，禁止将故障脚本指向现有服务。分项执行时先按脚本指定对应的 `BIFROST_MODULE`。
+
+[使用与恢复结果](README.md#同槽键空间操作) · [事务设计](architecture.md#同槽整键读写) · [扫描设计](architecture.md#槽内遍历) · [整键操作](src/storage/collection/keys.rs) · [回执](src/storage/receipt/keys.rs)
+
 ## P9.0 统一五种类型的整键读取、覆盖和版本推进
 
 - MGET 和 MSET 复用集合事务计划。按同一视图核验授权、02、04 和 TTL。按键去重加锁，同分区推进累积，内存同步回收旧代，TiKV 留给带锁清理。保留已有编码。
@@ -46,3 +52,33 @@
 
 - release 模块 `python3 tests/p9_diff.py` 通过。内存和跨 Region TiKV 分别用 RESP2、RESP3 对照原生 Valkey，种子 9902、9903，每组 2500 步。共 10000 步逐次核对响应、三个键的类型、内容和 TTL 状态。随机数覆盖五类型、条件写、重命名、复制、批量读取和删除。
 - `python3 tests/p9_history.py` 在两个 Valkey 进程、四条连接上通过。种子 990，25 种源目标初态循环，256 组共 4096 个事件满足独立状态机的实时先后约束。覆盖同 ID 复制、反向重命名、批量删除、条件写、快照读和查询。两条故意错误的历史被拒绝。
+
+## P9.9 键空间提交断点、集群路由和三副本故障验收
+
+- `python3 tests/stack.py --split python3 tests/p9_cluster.py` 通过。真实三主节点路由验证 MOVED、ASK、多键位置、前置 ID 不参与路由、跨槽拒绝、授权交接、旧游标失效和原 ID 恢复。README 中的新示例也在独立内存实例通过 valkey-cli 核对。
+- `tests/p9_faults.py` 使用 42 个独立槽。DELID、MSETNXID、RENAME、RENAMENX、COPY、COPY REPLACE 各覆盖单 Region 提交和跨 Region 的加锁、暂存、预写、丢失确认、主键提交、部分次级提交，42/42 通过。恢复后从缓存实例和新实例确认源目标完整内容、所见键名、TTL、回执、版本和旧代数量，再核对后续独立写入。
+- 三副本失去多数派时 RENAME 返回 UNKNOWN，恢复后为 COMMITTED 和 OK。切主时 COPY REPLACE 返回 UNKNOWN，恢复后为 MISSING，双端保留原状。两次观察均符合允许的状态。不同故障时序可以得到不同结果。MISSING 只反映当前快照，不能据此认定写入失败。
+
+## 全量本地回归
+
+以下套件最终均以退出码 0 完成。格式检查、全目标 Clippy、30 项库测试通过，18 项依赖真实 TiKV 的库测试在普通和切分 Region 的临时集群各通过一次。P4 覆盖 4096 步和 32 次故障注入。全程未使用 GitHub Actions。
+
+```bash
+bash tests/correctness.sh && python3 tests/leader.py
+bash tests/phase4.sh --seed 460 --rounds 32 --steps 128
+bash tests/phase5.sh
+bash tests/phase6.sh
+bash tests/phase7.sh
+bash tests/phase8.sh
+bash tests/phase9.sh
+```
+
+### 失败与复验
+
+- 同时运行多套临时集群时，P5 空库核验遇到 PD 无响应，P6 主键提交故障后的独立写入超时返回 UNKNOWN，P8 差分遇到存储不可用。多个 PD 日志同期出现长时间未完成的请求。保留原超时和断言，换全新隔离环境逐套重跑 P5、P6、P8 通过。没有重放原集群中的 UNKNOWN 写入。
+- 首次组合执行 P9 时修改了正在运行的脚本，导致后续命令被截断。固定脚本后，单独的 Cluster 测试和完整 P9 从头运行都通过。
+
+### 未覆盖风险
+
+- 本机回环环境不能覆盖真实多机分区、掉电和磁盘损坏。随机种子和有界并发历史不能穷尽所有时序。
+- 仅支持同槽、DB 0、限定大小的一笔事务。SLOTSCAN 在并发写入下只承诺每页独立快照。游标校验用于发现误用，不能当作权限凭证。业务请求 ID 过期后仍须对账。
