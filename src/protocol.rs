@@ -6,6 +6,7 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
     Arguments,
+    CrossSlot,
     TooLarge,
     Integer,
     Overflow,
@@ -22,6 +23,7 @@ pub enum Error {
 impl Error {
     pub fn message(self) -> &'static str {
         match self {
+            Self::CrossSlot => "CROSSSLOT keys must belong to one slot",
             Self::Arguments => "ERR wrong number of arguments or syntax error",
             Self::TooLarge => "ERR key or value too large",
             Self::Integer => "ERR value is not an integer or out of range",
@@ -43,11 +45,14 @@ pub enum Reply {
     Ok,
     Value(Option<Vec<u8>>),
     Number(i64),
+    Values(Vec<Option<Vec<u8>>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Get,
+    MGet(Vec<Vec<u8>>),
+    MSet(std::collections::BTreeMap<Vec<u8>, Vec<u8>>),
     Exists,
     Ttl { millis: bool },
     Set(Vec<u8>, SetOptions),
@@ -218,6 +223,59 @@ pub(crate) fn integer(bytes: &[u8]) -> Result<i64> {
     Ok(n)
 }
 
+// Valkey CRC16/XMODEM. Only the first brace pair can be a hash tag.
+// Also used when validating records outside of the Valkey process.
+pub(crate) fn key_slot(key: &[u8]) -> u16 {
+    let tag = key.iter().position(|&b| b == b'{').and_then(|at| {
+        let tail = &key[at + 1..];
+        let end = tail.iter().position(|&b| b == b'}')?;
+        (end > 0).then_some(&tail[..end])
+    });
+    let mut crc = 0u16;
+    for &b in tag.unwrap_or(key) {
+        crc ^= u16::from(b) << 8;
+        for _ in 0..8 {
+            crc = if crc & 0x8000 != 0 {
+                (crc << 1) ^ 0x1021
+            } else {
+                crc << 1
+            };
+        }
+    }
+    crc & 0x3fff
+}
+
+fn multi(slot: u16, args: &[&[u8]], write: bool) -> Result<Operation> {
+    let step = if write { 2 } else { 1 };
+    if args.len() > 16 * step || !args.len().is_multiple_of(step) {
+        return Err(Error::Arguments);
+    }
+    let mut bytes = 0;
+    for pair in args.chunks_exact(step) {
+        if pair[0].len() > MAX_KEY {
+            return Err(Error::TooLarge);
+        }
+        if key_slot(pair[0]) != slot {
+            return Err(Error::CrossSlot);
+        }
+        if write {
+            bytes += pair[1].len();
+            if pair[1].len() > MAX_VALUE || bytes > 4 * MAX_VALUE {
+                return Err(Error::TooLarge);
+            }
+        }
+    }
+    if write {
+        let mut pairs = std::collections::BTreeMap::new();
+        for pair in args.as_chunks::<2>().0 {
+            pairs.insert(pair[0].to_vec(), pair[1].to_vec());
+        }
+        Ok(Operation::MSet(pairs))
+    } else {
+        Ok(Operation::MGet(args.iter().map(|k| k.to_vec()).collect()))
+    }
+}
+
 impl Request {
     // Valkey supplies the slot. The caller must use the same slot for a given key.
     pub fn parse(slot: u16, args: &[&[u8]]) -> Result<Self> {
@@ -231,6 +289,8 @@ impl Request {
             return Err(Error::TooLarge);
         }
         let op = match tail {
+            _ if cmd.eq_ignore_ascii_case(b"BR.MGET") => multi(slot, &args[1..], false)?,
+            _ if cmd.eq_ignore_ascii_case(b"BR.MSET") => multi(slot, &args[1..], true)?,
             [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,
             [] if cmd.eq_ignore_ascii_case(b"BR.EXISTS") => Operation::Exists,
             [] if cmd.eq_ignore_ascii_case(b"BR.TTL") => Operation::Ttl { millis: false },
@@ -283,7 +343,11 @@ impl Request {
     pub fn is_read(&self) -> bool {
         matches!(
             self.op,
-            Operation::Get | Operation::Exists | Operation::Ttl { .. } | Operation::Result(_)
+            Operation::Get
+                | Operation::MGet(_)
+                | Operation::Exists
+                | Operation::Ttl { .. }
+                | Operation::Result(_)
         )
     }
 }

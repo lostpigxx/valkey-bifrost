@@ -61,3 +61,16 @@ target/release/bifrost-ctl 127.0.0.1:2379 903 sweep 1 1
 SET 与 GETEX 的期限参数必须为正整数。新期限按有符号 64 位毫秒检查溢出，保留旧 SET EX 的无符号存储范围，极长旧期限的 PTTL 若无法表示会报溢出。只读元信息与数据在同一授权快照判断。条件写、取后改和过期操作均在锁齐后判定，不进入独立键合批。条件失败、缺失时的 GETDEL、没有期限的 PERSIST 等无变更分支回滚释放锁，不创建分区、不推进版本。旧 DEL 仍可物理清除已过期项。
 
 验收通过。`cargo test --locked` 覆盖秒取整、恰好到期、旧 EX 范围与条件失败不推进版本。`python3 tests/strings.py` 在内存和切分 TiKV 上验证 RESP2/3、二进制值、冲突选项、期限继承和溢出，12 路 NX、GETDEL 各有且仅有一个成功者。首次合跑跨 Region Rust 测试有 3 项失败，P3.1 和 P3.2 用了原最大批次测试的槽 1301/1302。改为独立槽 3101/3201 后 `python3 tests/stack.py --split cargo test --locked -- --ignored` 的 18 项全部通过，结果查询和双缓存模型也通过。未覆盖所有命令组合的并发历史，EXPIRE/PEXPIRE 仅实现基本形式。
+
+## P3.4 同槽 MGET 与 MSET
+
+```sh
+valkey-cli -p 16379 BR.MSET '{demo}a' 1 '{demo}b' 2 '{demo}a' 3
+valkey-cli -p 16379 BR.MGET '{demo}a' '{demo}b' '{demo}missing' '{demo}a'
+```
+
+MSET 返回 OK，最后一对覆盖同名键，清除旧期限。MGET 按请求顺序返回数组，例中为 3、2、空回复、3。每条允许 1～16 个键（重复也计入），每键 4 KiB，每值 1 MiB，MSET 所有输入值合计至多 4 MiB。Valkey 注册全部路由键，模块也按 CRC16/XMODEM 与首对非空内容的花括号规则复核每个槽。首对括号为空时使用整个键。即使单机运行也会拒绝 CROSSSLOT。
+
+MGET 在一个 PD 时间戳内读取根、分区与数据，按同一时刻判断所有 TTL，绕过单值缓存。MSET 按本地队列编号升序一次登记所有位置，再等待各自队首，取消会释放全部位置。去重后依次悲观锁定有序分区、业务键和根。每一项都检查授权、记录编码和版本溢出，每个不同键推进所在分区版本一次。全部检查成功后一次暂存并提交，任何成员出错都不能拆批。UNKNOWN 或断连后禁止自动重放。
+
+验收通过。`python3 tests/multi.py` 在内存和跨 Region TiKV 上检查重复键、二进制、空值、过期、同分区、跨槽、长度和参数错误。反向键序的 160 笔写与 160 次读没有混合版本。丢弃回包后只读核对两个值。`python3 tests/stack.py --split cargo test --locked multi_ -- --ignored` 验证阻塞时后续单键写不能越位、损坏旧值使整笔失败且版本不变、交接拒绝。`python3 tests/stack.py python3 tests/cluster.py` 验证三主节点路由和交接。未覆盖跨槽事务或在线槽迁移中途切换。

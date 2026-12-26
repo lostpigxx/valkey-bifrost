@@ -52,7 +52,14 @@ impl Lane {
     }
 
     fn enqueue(self: &Arc<Self>, req: &Request) -> (Ticket, Option<oneshot::Receiver<Signal>>) {
-        let mut q = self.queue();
+        self.enqueue_locked(req, &mut self.queue())
+    }
+
+    fn enqueue_locked(
+        self: &Arc<Self>,
+        req: &Request,
+        q: &mut Queue,
+    ) -> (Ticket, Option<oneshot::Receiver<Signal>>) {
         q.next = q.next.wrapping_add(1);
         let id = q.next;
         let ticket = Ticket {
@@ -75,6 +82,34 @@ impl Lane {
             send,
         });
         (ticket, Some(recv))
+    }
+
+    // Lock queues in increasing lane index order, reserve all positions before
+    // awaiting any of them. Overlapping MSETs cannot form a wait cycle or let
+    // later increments join a group across the reservation.
+    pub(crate) async fn enter_all(
+        lanes: &[Arc<Self>],
+        indices: &std::collections::BTreeSet<usize>,
+        req: &Request,
+    ) -> Result<Vec<Ticket>> {
+        let pending = {
+            let mut queues: Vec<_> = indices.iter().map(|&i| lanes[i].queue()).collect();
+            indices
+                .iter()
+                .zip(&mut queues)
+                .map(|(&i, q)| lanes[i].enqueue_locked(req, q))
+                .collect::<Vec<_>>()
+        };
+        let mut tickets = Vec::with_capacity(pending.len());
+        for (ticket, recv) in pending {
+            if let Some(recv) = recv {
+                if !matches!(recv.await, Ok(Signal::Run)) {
+                    return Err(Error::Unknown);
+                }
+            }
+            tickets.push(ticket);
+        }
+        Ok(tickets)
     }
 
     pub async fn enter(self: &Arc<Self>, req: &Request) -> Admission {

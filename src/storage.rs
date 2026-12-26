@@ -9,6 +9,7 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 mod cross;
 mod metrics;
+mod multi;
 mod receipt;
 mod string;
 mod sweep;
@@ -246,6 +247,11 @@ impl Store {
     }
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
+        match &req.op {
+            Operation::MGet(keys) => return self.mget(req.slot, keys).await,
+            Operation::MSet(pairs) => return self.mset(&req, pairs).await,
+            _ => {}
+        }
         let id = stripe(&req.key);
         let meta = stripe_key(req.slot, id);
         let key = match &req.op {
@@ -327,7 +333,7 @@ impl Store {
         }
 
         // Bound local queue memory. Collisions only reduce concurrency.
-        let lane = usize::from(req.slot ^ (u16::from(id) << 6));
+        let lane = lane_index(req.slot, id);
         let waiting = std::time::Instant::now();
         let batch = match self.lanes[lane].enter(&req).await {
             Admission::Finished(reply) => return reply,
@@ -486,19 +492,38 @@ pub(crate) fn by_key(pairs: impl IntoIterator<Item = KvPair>) -> Map {
         .collect()
 }
 
+fn lane_index(slot: u16, id: u8) -> usize {
+    usize::from(slot ^ (u16::from(id) << 6))
+}
+
+enum Targets<'a> {
+    Single(&'a [u8], &'a [u8]),
+    Many(Vec<Vec<u8>>, Vec<Vec<u8>>),
+    Handoff,
+}
+
 async fn lock_current(
     metrics: &Metrics,
     client: &TransactionClient,
     slot: u16,
     target: Option<(&[u8], &[u8])>,
 ) -> Result<(Transaction, Map)> {
-    let keys = match target {
-        Some((stripe, data)) => vec![stripe.to_vec(), data.to_vec()],
-        None => stripes(slot),
+    let targets = match target {
+        Some((meta, key)) => Targets::Single(meta, key),
+        None => Targets::Handoff,
     };
+    lock_set(metrics, client, slot, targets).await
+}
+
+async fn lock_set(
+    metrics: &Metrics,
+    client: &TransactionClient,
+    slot: u16,
+    targets: Targets<'_>,
+) -> Result<(Transaction, Map)> {
     // Another process may commit between fetching for_update_ts and taking the
     // first lock, or concurrent Region requests can form a wait cycle.
-    let retries = if target.is_some() {
+    let retries = if !matches!(targets, Targets::Handoff) {
         WRITE_LOCK_RETRIES
     } else {
         TRANSFER_LOCK_RETRIES
@@ -512,20 +537,29 @@ async fn lock_current(
                 // shard each. After a confirmed rollback, serialize on
                 // authority first, then take a fresh current read of data
                 // while still holding that stripe. Never reuse prior values.
-                let mut values = if let Some((meta, key)) = target.filter(|_| attempt > 0) {
-                    let mut current = Map::new();
-                    for k in [meta, key] {
-                        if let Some(value) = tx.get_for_update(k.to_vec()).await? {
-                            current.insert(k.to_vec(), value);
+                let mut values = match &targets {
+                    Targets::Single(meta, key) if attempt > 0 => {
+                        let mut current = Map::new();
+                        for k in [meta, key] {
+                            if let Some(value) = tx.get_for_update(k.to_vec()).await? {
+                                current.insert(k.to_vec(), value);
+                            }
                         }
+                        current
                     }
-                    current
-                } else {
-                    by_key(tx.batch_get_for_update(keys.clone()).await?)
+                    Targets::Single(meta, key) => by_key(
+                        tx.batch_get_for_update([meta.to_vec(), key.to_vec()])
+                            .await?,
+                    ),
+                    Targets::Handoff => by_key(tx.batch_get_for_update(stripes(slot)).await?),
+                    Targets::Many(metadata, data) => {
+                        let mut current = by_key(tx.batch_get_for_update(metadata.clone()).await?);
+                        current.extend(by_key(tx.batch_get_for_update(data.clone()).await?));
+                        current
+                    }
                 };
-                // Always lock stripes before the root, even during handoff.
-                // An absent stripe must inherit the latest root, never default 1/1.
-                if target.is_none_or(|(stripe, _)| !values.contains_key(stripe)) {
+                // Acquire the root after stripes, including during handoff.
+                if !matches!(targets, Targets::Single(meta,_) if values.contains_key(meta)) {
                     let root = slot_key(slot);
                     if let Some(raw) = tx.get_for_update(root.clone()).await? {
                         values.insert(root, raw);

@@ -10,7 +10,7 @@ extern void bf_metrics(void *);
 static unsigned long long disconnected, timed_out;
 
 static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    if (argc < 2 || argc > 6) return ValkeyModule_WrongArity(ctx);
+    if (argc < 2 || argc > 33) return ValkeyModule_WrongArity(ctx);
     if (ValkeyModule_GetSelectedDb(ctx) != 0)
         return ValkeyModule_ReplyWithError(ctx, "ERR only DB 0 is supported");
     int flags = ValkeyModule_GetContextFlags(ctx);
@@ -91,7 +91,9 @@ int bf_register(void *ctx, int fd) {
     for (int i = 0; writes[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, writes[i], command, write, 1, 1, 1))
             return VALKEYMODULE_ERR;
-    return ValkeyModule_RegisterInfoFunc(ctx, info)
+    return ValkeyModule_CreateCommand(ctx, "br.mget", command, "readonly blocking deny-script", 1, -1, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.mset", command, write, 1, -1, 2)
+        || ValkeyModule_RegisterInfoFunc(ctx, info)
         || ValkeyModule_EventLoopAdd(fd, VALKEYMODULE_EVENTLOOP_READABLE, on_ready, NULL);
 }
 
@@ -105,3 +107,4 @@ int bf_ok(void *ctx) { return ValkeyModule_ReplyWithSimpleString(ctx, "OK"); }
 int bf_null(void *ctx) { return ValkeyModule_ReplyWithNull(ctx); }
 int bf_number(void *ctx, long long n) { return ValkeyModule_ReplyWithLongLong(ctx, n); }
 int bf_bytes(void *ctx, const char *s, size_t len) { return ValkeyModule_ReplyWithStringBuffer(ctx, s, len); }
+int bf_array(void *ctx, long long len) { return ValkeyModule_ReplyWithArray(ctx, len); }

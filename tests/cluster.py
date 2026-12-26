@@ -50,7 +50,11 @@ def verify():
         assert a("CLUSTER", "KEYSLOT", KEY) == SLOT
         assert b("BR.GET", KEY).startswith(f"-MOVED {SLOT} ")
         assert c("BR.INCRBY", KEY, 1).startswith(f"-MOVED {SLOT} ")
+        assert b("BR.MGET", KEY, "{demo}b").startswith(f"-MOVED {SLOT} ")
+        assert a("BR.MSET", KEY, 1, "{other}b", 2).startswith("-CROSSSLOT")
         assert a("BR.SET", KEY, 41) == "OK"
+        assert a("BR.MSET", KEY, 41, "{demo}b", "abc") == "OK"
+        assert a("BR.MGET", "{demo}b", KEY) == [b"abc", b"41"]
         assert a("BR.GET", KEY) == a("BR.GET", KEY) == b"41"
         assert a.stats()["bifrost_cache_hits"] == 1
         assert "owner=1 epoch=1" in ctl()
@@ -63,6 +67,7 @@ def verify():
         # The old client still has a locally cached entry and unchanged routing.
         assert a("BR.GET", KEY).startswith("-FENCED")
         assert a("BR.SET", "{demo}other", 0).startswith("-FENCED")
+        assert a("BR.MSET", KEY, 0, "{demo}b", 1).startswith("-FENCED")
         assert a("CLUSTER", "SETSLOT", SLOT, "MIGRATING", target) == "OK"
         assert a("BR.GET", KEY).startswith(f"-ASK {SLOT} ")
         assert b("ASKING") == "OK"
@@ -70,6 +75,7 @@ def verify():
         for node in (b, a, c):
             assert node("CLUSTER", "SETSLOT", SLOT, "NODE", target) == "OK"
         wait(lambda: a("BR.GET", KEY).startswith(f"-MOVED {SLOT} "))
+        assert b("BR.MGET", KEY, "{demo}b") == [b"41", b"abc"]
         assert b("BR.INCRBY", KEY, 1) == 42
         assert b("BR.GET", KEY) == b"42"
         assert b("BR.DEL", KEY) == 1

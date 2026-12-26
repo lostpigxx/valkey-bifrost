@@ -29,3 +29,4 @@ python3 tests/recovery.py
 python3 tests/receipts.py
 python3 tests/sweep.py
 python3 tests/strings.py
+python3 tests/multi.py

@@ -1,6 +1,6 @@
 # Valkey Bifrost
 
-一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持单键 String 操作与递增结果查询。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
+一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持单键 String、递增结果查询和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
 **[项目架构与设计思想](architecture.md)** · [四命令设计与验收](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 

@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn bf_complete(bc: Ptr, result: Ptr);
     fn bf_error(ctx: Ptr, message: *const c_char) -> c_int;
     fn bf_ok(ctx: Ptr) -> c_int;
+    fn bf_array(ctx: Ptr, len: i64) -> c_int;
     fn bf_null(ctx: Ptr) -> c_int;
     fn bf_number(ctx: Ptr, n: i64) -> c_int;
     fn bf_bytes(ctx: Ptr, bytes: *const u8, len: usize) -> c_int;
@@ -338,6 +339,16 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
             Ok(Reply::Ok) => bf_ok(ctx),
             Ok(Reply::Value(None)) => bf_null(ctx),
             Ok(Reply::Value(Some(v))) => bf_bytes(ctx, v.as_ptr(), v.len()),
+            Ok(Reply::Values(items)) => {
+                let rc = bf_array(ctx, items.len() as i64);
+                for item in items {
+                    match item {
+                        Some(v) => bf_bytes(ctx, v.as_ptr().cast(), v.len()),
+                        None => bf_null(ctx),
+                    };
+                }
+                rc
+            }
             Ok(Reply::Number(n)) => bf_number(ctx, *n),
             Err(e) => error(ctx, e.message()),
         }
