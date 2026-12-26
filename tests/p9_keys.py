@@ -158,5 +158,26 @@ def rename(c, port):
         assert c("BR.DEL", B) == 1
 
 
+def copy(c, port):
+    matrix(c, [("COPY", ()), ("COPY", ("REPLACE",))])
+    for kind in SEED:
+        put(c, A, kind)
+        original = read(c, A)
+        assert c("BR.COPY", A, B) == 1
+        assert c("BR.PTTL", B) == -1
+        cmd, args = {"string": ("SET", (1,)), "hash": ("HSET", (F, "new")),
+                     "set": ("SREM", (F,)), "zset": ("ZINCRBY", (2, F)),
+                     "list": ("LPOP", ())}[kind]
+        c("BR."+cmd, A, *args)
+        assert read(c, A) != original and read(c, B) == original
+        assert c("BR.PEXPIRE", A, 3) == 1
+        wait(lambda: c("BR.EXISTS", A) == 0)
+        assert read(c, B) == original
+        assert c("BR.COPY", B, A) == 1
+        assert c("BR.DEL", B) == 1 and read(c, A) == original
+    assert c("BR.COPY", A, B, "DB", 0).startswith("-ERR")
+    assert c("BR.DEL", A) == 1
+
+
 if __name__ == "__main__":
-    run(overwrite, bulk, conditional, rename)
+    run(overwrite, bulk, conditional, rename, copy)

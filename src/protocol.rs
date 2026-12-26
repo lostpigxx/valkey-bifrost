@@ -20,6 +20,7 @@ pub enum Error {
     StaleCursor,
     WrongType,
     NoKey,
+    SameKey,
     BadIndex,
     Arguments,
     CrossSlot,
@@ -44,6 +45,7 @@ impl Error {
     pub fn message(self) -> &'static str {
         match self {
             Self::StaleCursor => "STALECURSOR collection changed, restart from 0",
+            Self::SameKey => "ERR source and destination objects are the same",
             Self::NoKey => "ERR no such key",
             Self::BadIndex => "ERR index out of range",
             Self::WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
@@ -88,9 +90,17 @@ pub enum Reply {
     Scan(Vec<u8>, Vec<Vec<u8>>),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferMode {
+    Rename,
+    RenameNx,
+    Copy,
+    Replace,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyOp {
-    Rename { dest: Vec<u8>, nx: bool },
+    Transfer { dest: Vec<u8>, mode: TransferMode },
     Delete(Vec<Vec<u8>>),
     SetAbsent(Vec<(Vec<u8>, Vec<u8>)>),
 }
@@ -386,15 +396,37 @@ impl Request {
                 Operation::Hash(HashOp::parse(cmd, tail)?)
             }
             _ if cmd.eq_ignore_ascii_case(b"BR.MGET") => multi(slot, &args[1..], false)?,
+            [dest, opts @ ..] if cmd.eq_ignore_ascii_case(b"BR.COPY") => {
+                validate_keys(slot, &args[1..3], false)?;
+                if key == dest {
+                    return Err(Error::SameKey);
+                }
+                let mode = match opts {
+                    [] => TransferMode::Copy,
+                    [opt] if opt.eq_ignore_ascii_case(b"REPLACE") => TransferMode::Replace,
+                    _ => return Err(Error::Arguments),
+                };
+                Operation::Keys(
+                    KeyOp::Transfer {
+                        dest: dest.to_vec(),
+                        mode,
+                    },
+                    None,
+                )
+            }
             [dest]
                 if cmd.eq_ignore_ascii_case(b"BR.RENAME")
                     || cmd.eq_ignore_ascii_case(b"BR.RENAMENX") =>
             {
                 validate_keys(slot, &args[1..], false)?;
                 Operation::Keys(
-                    KeyOp::Rename {
+                    KeyOp::Transfer {
                         dest: dest.to_vec(),
-                        nx: cmd.eq_ignore_ascii_case(b"BR.RENAMENX"),
+                        mode: if cmd.eq_ignore_ascii_case(b"BR.RENAMENX") {
+                            TransferMode::RenameNx
+                        } else {
+                            TransferMode::Rename
+                        },
                     },
                     None,
                 )

@@ -275,7 +275,7 @@ impl Store {
                 }
             } else if matches!(
                 &req.op,
-                Operation::Keys(crate::protocol::KeyOp::Rename { .. }, _)
+                Operation::Keys(crate::protocol::KeyOp::Transfer { .. }, _)
             ) {
                 lock_sources(
                     client,

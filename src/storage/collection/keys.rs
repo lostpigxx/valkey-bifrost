@@ -1,6 +1,6 @@
 //! Whole-key operations share authority, TTL and generation rules across types.
 use super::*;
-use crate::protocol::KeyOp;
+use crate::protocol::{KeyOp, TransferMode};
 
 enum Live {
     String(Record),
@@ -91,26 +91,40 @@ impl Plan<'_> {
         self.publish(dest, h)
     }
 
-    fn transfer_key(&mut self, source: &[u8], dest: &[u8], nx: bool) -> Result<Reply> {
-        let input = self.live_key(source)?.ok_or(Error::NoKey)?;
+    fn transfer_key(&mut self, source: &[u8], dest: &[u8], mode: TransferMode) -> Result<Reply> {
+        let copy = matches!(mode, TransferMode::Copy | TransferMode::Replace);
+        let input = self.live_key(source)?;
         let occupied = self.live_key(dest)?.is_some();
-        if nx && occupied {
+        let Some(input) = input else {
+            return if copy {
+                Ok(Reply::Number(0))
+            } else {
+                Err(Error::NoKey)
+            };
+        };
+        if matches!(mode, TransferMode::RenameNx | TransferMode::Copy) && occupied {
             return Ok(Reply::Number(0));
         }
         if source != dest {
-            self.erase(source)?;
+            if !copy {
+                self.erase(source)?;
+            }
             match input {
                 Live::String(record) => self.replace_string(dest, record)?,
                 Live::Collection(h) => self.clone_collection(source, dest, h)?,
             }
         }
-        Ok(if nx { Reply::Number(1) } else { Reply::Ok })
+        Ok(if mode == TransferMode::Rename {
+            Reply::Ok
+        } else {
+            Reply::Number(1)
+        })
     }
 
     pub(super) fn whole(mut self, req: &Request) -> Result<(Reply, Updates)> {
         let reply = match &req.op {
-            Operation::Keys(KeyOp::Rename { dest, nx }, _) => {
-                self.transfer_key(&req.key, dest, *nx)?
+            Operation::Keys(KeyOp::Transfer { dest, mode }, _) => {
+                self.transfer_key(&req.key, dest, *mode)?
             }
             Operation::ExistsMany(names) => {
                 let mut count = 0;
@@ -190,7 +204,7 @@ impl Plan<'_> {
 impl Store {
     pub(in crate::storage) async fn whole(&self, req: &Request) -> Result<Reply> {
         let names: BTreeSet<_> = match &req.op {
-            Operation::Keys(KeyOp::Rename { dest, .. }, _) => {
+            Operation::Keys(KeyOp::Transfer { dest, .. }, _) => {
                 BTreeSet::from([req.key.as_slice(), dest.as_slice()])
             }
             Operation::MGet(keys)
