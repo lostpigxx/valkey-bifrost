@@ -6,6 +6,7 @@ use crate::protocol::key_slot;
 use std::collections::BTreeMap;
 
 const LEGACY: &[u8; 8] = b"BFRST001";
+const LISTS: &[u8; 8] = b"BFRST005";
 const SORTED: &[u8; 8] = b"BFRST004";
 const SETS: &[u8; 8] = b"BFRST003";
 const TYPED: &[u8; 8] = b"BFRST002";
@@ -30,6 +31,13 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 
 impl Archive {
     fn magic(&self) -> &'static [u8; 8] {
+        if self.rows.iter().any(|(k, v)| {
+            matches!(k.first(), Some(7))
+                || (k.first() == Some(&2) && v == object::LIST)
+                || (k.first() == Some(&3) && receipt::is_list(v))
+        }) {
+            return LISTS;
+        }
         if self.rows.iter().any(|(k, v)| {
             matches!(k.first(), Some(6))
                 || (k.first() == Some(&2) && v == object::ZSET)
@@ -113,12 +121,12 @@ impl Archive {
     // Header and stripe sort before every field. Exclude retired generations
     // during export only. Import must reject any such rows in the file.
     fn current_field(&self, key: &[u8], raw: &[u8]) -> Result<bool> {
-        let (name, generation, _) = object::field_parts(key)?;
+        let (name, generation, field) = object::field_parts(key)?;
         let slot = u16::from_be_bytes([key[1], key[2]]);
         if slot != key_slot(name) || raw.len() > crate::protocol::MAX_VALUE {
             return Err(Error::Corrupt);
         }
-        if key[0] == 6 && !raw.is_empty() {
+        if key[0] == 6 && !raw.is_empty() || key[0] == 7 && raw.len() > crate::protocol::MAX_FIELD {
             return Err(Error::Corrupt);
         }
         let meta = self
@@ -135,6 +143,10 @@ impl Archive {
             )?;
             if generation == h.generation {
                 match (h.kind, key[0]) {
+                    // Keys are unique. Exactly count records with positions
+                    // in 0..count imply a dense list with no gaps.
+                    (object::Kind::List, 7) if object::position(field)? < h.count as usize => {}
+                    (object::Kind::List, _) | (_, 7) => return Err(Error::Corrupt),
                     (object::Kind::ZSet, 5) => {
                         crate::protocol::Score::decode(raw)?;
                     }
@@ -214,7 +226,7 @@ impl Archive {
                     }
                     name
                 }
-                5 => {
+                5 | 7 => {
                     let (name, generation, field) = object::field_parts(key)?;
                     if !self.current_field(key, raw)? {
                         return Err(Error::Corrupt);
@@ -237,7 +249,11 @@ impl Archive {
                         .ok_or(Error::Corrupt)?;
                     *count = count.checked_sub(1).ok_or(Error::Corrupt)?;
                     *bytes = bytes
-                        .checked_sub(field.len() + raw.len())
+                        .checked_sub(if *kind == 7 {
+                            raw.len()
+                        } else {
+                            field.len() + raw.len()
+                        })
                         .ok_or(Error::Corrupt)?;
                     name
                 }
@@ -292,10 +308,10 @@ impl Store {
         let mut bytes = FRAMING;
         let mut retired = 0;
         let ranges = match slot {
-            Some(slot) => (1..=6)
+            Some(slot) => (1..=7)
                 .map(|kind| (sweep::prefix(kind, slot), sweep::prefix(kind, slot + 1)))
                 .collect::<Vec<_>>(),
-            None => vec![(vec![1], vec![7])],
+            None => vec![(vec![1], vec![8])],
         };
         for (mut start, end) in ranges {
             loop {
@@ -312,7 +328,7 @@ impl Store {
                     done = false;
                     start = key.clone();
                     start.push(0);
-                    if matches!(key.first(), Some(5 | 6)) && !archive.current_field(&key, &v)? {
+                    if matches!(key.first(), Some(5..=7)) && !archive.current_field(&key, &v)? {
                         retired += 1;
                         continue;
                     }
@@ -357,7 +373,7 @@ impl Store {
             let version = ts.version();
             let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
             if view
-                .scan_keys(vec![1u8]..vec![7u8], 1)
+                .scan_keys(vec![1u8]..vec![8u8], 1)
                 .await
                 .map_err(unavailable)?
                 .next()
@@ -445,6 +461,46 @@ mod tests {
             assert_eq!(store.check(slot).await, expected);
             assert_eq!(store.check(slot).await, expected);
             assert_eq!(store.status(slot).await.unwrap(), state);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn audit_list_gap_is_read_only() {
+        let pd = std::env::var("BIFROST_TEST_PD").unwrap();
+        let store = Store::tikv(vec![pd], Owner::default());
+        let name = b"{p8-corrupt}l";
+        let slot = key_slot(name);
+        assert_eq!(store.check(slot).await, Ok((0, 0)));
+        store
+            .execute(Request::parse(slot, &[b"BR.RPUSH", name, b"a", b"", b"a"]).unwrap())
+            .await
+            .unwrap();
+        let baseline = store.check(slot).await.unwrap();
+        let state = store.status(slot).await.unwrap();
+        let client = store.client().await.unwrap();
+        for (from, to, valid) in [(1, 3, false), (3, 1, true)] {
+            // Move an empty element without changing total bytes or row count.
+            let src = object::position_key(slot, name, 1, from);
+            let dst = object::position_key(slot, name, 1, to);
+            let mut tx = begin(client).await.unwrap();
+            assert_eq!(tx.get_for_update(src.clone()).await.unwrap(), Some(vec![]));
+            assert_eq!(tx.get_for_update(dst.clone()).await.unwrap(), None);
+            tx.delete(src).await.unwrap();
+            tx.put(dst, vec![]).await.unwrap();
+            confirmed(tx.commit().await).unwrap();
+            let expected = if valid {
+                Ok(baseline)
+            } else {
+                Err(Error::Corrupt)
+            };
+            assert_eq!(store.check(slot).await, expected);
+            assert_eq!(store.check(slot).await, expected);
+            assert_eq!(store.status(slot).await.unwrap(), state);
+            let read = store
+                .execute(Request::parse(slot, &[b"BR.LRANGE", name, b"0", b"-1"]).unwrap())
+                .await;
+            assert_eq!(read.is_ok(), valid);
         }
     }
 

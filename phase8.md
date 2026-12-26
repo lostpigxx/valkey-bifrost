@@ -35,3 +35,8 @@
 
 - fault 模块 `tests/p8_list.py` 的 lifetime 和 `python3 tests/p8_lifecycle.py` 通过。按快照头部解析负索引，每次授权并按代次、版本和 TTL 复核缓存。旧填充晚于出队后位置复用，不遮蔽新值。
 - 锁前插入、补锁期间源或目标到期、清理候选被同名 ZSet 覆盖、过期回执回收、跨类型读写和旧 owner 拒绝均符合预期。LPOP 暂存后断开连接，确认前读到 MISSING，随后查到原值。交接后新 owner 用原 ID 恢复且下一项未被弹出。
+
+## P8.7 混合归档 v5 与 List 连续性只读检查
+
+- `python3 tests/stack.py --split cargo test --locked --lib audit_list_gap_is_read_only -- --ignored` 通过。在真实 TiKV 移动一条空元素，行数和字节数均不变，制造中间缺口。两次检查和 LRANGE 均拒绝，检查不改版本。还原位置后检查恢复。
+- fault 模块 `python3 tests/p8_restore.py` 从 v4 升级到 v5。五种类型同库，验证二进制、重复元素、绝对 TTL、授权、版本、整数、单值、批量、空值和空数组回执。39 份重算 CRC 的损坏文件均被 verify 和 import 拒绝，目标仍为空。丢失导入确认后直接核对目标，再导出逐字节一致。仅剩 List 回执仍使用 v5。
