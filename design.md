@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md) 与 [Phase 10 条件事务](phase10.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md) 与 [Phase 13 混合事务](phase13.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |

@@ -18,12 +18,120 @@ pub struct Term {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CompareForm {
+    Single,
+    Multi,
+    Apply,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Compare {
     pub terms: Vec<Term>,
-    pub multi: bool,
+    pub form: CompareForm,
 }
 
 impl Compare {
+    // Both Valkey key discovery and execution use this grammar. Return only
+    // positions and widths so discovery never copies values or parses tokens.
+    pub(crate) fn layout(args: &[&[u8]]) -> Result<Vec<(usize, usize)>> {
+        let count = integer(args.get(1).ok_or(Error::Arguments)?).map_err(|_| Error::Arguments)?;
+        if !(1..=8).contains(&count) {
+            return Err(Error::Arguments);
+        }
+        let mut index = 2;
+        let mut groups = Vec::new();
+        for _ in 0..count {
+            let verb = args.get(index + 2).ok_or(Error::Arguments)?;
+            let width = if verb.eq_ignore_ascii_case(b"PX") {
+                5
+            } else if [b"SET".as_slice(), b"KEEP", b"PEXPIRE"]
+                .iter()
+                .any(|v| verb.eq_ignore_ascii_case(v))
+            {
+                4
+            } else if [b"DEL".as_slice(), b"CHECK", b"PERSIST"]
+                .iter()
+                .any(|v| verb.eq_ignore_ascii_case(v))
+            {
+                3
+            } else {
+                return Err(Error::Arguments);
+            };
+            groups.push((index, width));
+            index += width;
+        }
+        match args.get(index..) {
+            Some([]) => Ok(groups),
+            Some([id, _]) if id.eq_ignore_ascii_case(b"ID") => Ok(groups),
+            _ => Err(Error::Arguments),
+        }
+    }
+
+    pub(super) fn apply(slot: u16, args: &[&[u8]]) -> Result<Request> {
+        let groups = Self::layout(args)?;
+        let mut terms = Vec::new();
+        let mut bytes = 0;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut end = 2;
+        for (pos, width) in groups {
+            end = pos + width;
+            let (name, token, verb) = (args[pos], args[pos + 1], args[pos + 2]);
+            if name.len() > MAX_KEY {
+                return Err(Error::TooLarge);
+            }
+            if key_slot(name) != slot {
+                return Err(Error::CrossSlot);
+            }
+            if !seen.insert(name) {
+                return Err(Error::Arguments);
+            }
+            let version = Version::parse(name, token)?;
+            let action = if verb.eq_ignore_ascii_case(b"DEL") {
+                Action::Delete
+            } else if verb.eq_ignore_ascii_case(b"CHECK") {
+                if terms.is_empty() {
+                    return Err(Error::Arguments);
+                }
+                Action::Check
+            } else if verb.eq_ignore_ascii_case(b"PERSIST") {
+                Action::Deadline(None)
+            } else if verb.eq_ignore_ascii_case(b"PEXPIRE") {
+                Action::Deadline(Some(duration(args[pos + 3], false, false)?))
+            } else {
+                let value = args[end - 1];
+                bytes += value.len();
+                if value.len() > MAX_VALUE || bytes > 4 * MAX_VALUE {
+                    return Err(Error::TooLarge);
+                }
+                let expiry = if verb.eq_ignore_ascii_case(b"PX") {
+                    Expiry::After(duration(args[pos + 3], false, false)?)
+                } else if verb.eq_ignore_ascii_case(b"KEEP") {
+                    Expiry::Keep
+                } else {
+                    Expiry::Permanent
+                };
+                Action::Put(value.to_vec(), expiry)
+            };
+            terms.push(Term {
+                name: name.to_vec(),
+                version,
+                action,
+            });
+        }
+        let id = args.get(end + 1).map(|v| RequestId::parse(v)).transpose()?;
+        Ok(Request {
+            key: terms[0].name.clone(),
+            slot,
+            op: Operation::Compare(
+                Self {
+                    terms,
+                    form: CompareForm::Apply,
+                },
+                id,
+            ),
+        })
+    }
+
     pub(super) fn multi(slot: u16, count: &[u8], args: &[&[u8]]) -> Result<Request> {
         let count = integer(count).map_err(|_| Error::Arguments)?;
         if !(1..=12).contains(&count) {
@@ -82,7 +190,13 @@ impl Compare {
         Ok(Request {
             key: terms[0].name.clone(),
             slot,
-            op: Operation::Compare(Self { terms, multi: true }, id),
+            op: Operation::Compare(
+                Self {
+                    terms,
+                    form: CompareForm::Multi,
+                },
+                id,
+            ),
         })
     }
 
@@ -150,7 +264,7 @@ impl Compare {
                     version,
                     action,
                 }],
-                multi: false,
+                form: CompareForm::Single,
             },
             id,
         ))

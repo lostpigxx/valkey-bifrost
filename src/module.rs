@@ -322,6 +322,19 @@ extern "C" fn ValkeyModule_OnUnload(_: Ptr) -> c_int {
 }
 
 #[no_mangle]
+unsafe extern "C" fn bf_apply_positions(argv: *const Ptr, argc: c_int) -> u64 {
+    if !(5..=48).contains(&argc) {
+        return 0;
+    }
+    let args = unsafe { arguments(argv, argc) };
+    crate::protocol::Compare::layout(&args).map_or(0, |groups| {
+        groups
+            .iter()
+            .fold(0, |mask, (index, _)| mask | (1u64 << index))
+    })
+}
+
+#[no_mangle]
 unsafe extern "C" fn bf_submit(ctx: Ptr, slot: u32, argv: *const Ptr, argc: c_int) -> c_int {
     MODULE.with(|m| match m.borrow_mut().as_mut() {
         Some(s) => s.submit(ctx, slot as u16, &unsafe { arguments(argv, argc) }),

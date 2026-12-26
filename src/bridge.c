@@ -2,6 +2,7 @@
 #include "valkeymodule.h"
 #include <strings.h>
 
+extern unsigned long long bf_apply_positions(void **, int);
 extern int bf_submit(void *, unsigned, void **, int);
 extern int bf_reply(void *, void *);
 extern void bf_free(void *);
@@ -42,6 +43,19 @@ static int slot_scan(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) 
     if (user) ValkeyModule_FreeModuleUser(user);
     if (denied) return ValkeyModule_ReplyWithError(ctx, "NOPERM SLOTSCAN requires read access to all keys");
     return command(ctx, argv, argc);
+}
+
+// Keep ACL key discovery and variable-width APPLY parsing in one grammar.
+static int apply(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    if (ValkeyModule_IsKeysPositionRequest(ctx)) {
+        if (argc > 48) return VALKEYMODULE_OK;
+        unsigned long long keys = bf_apply_positions((void **)argv, argc);
+        for (int i = 2; i < argc; ++i)
+            if (keys & (1ULL << i)) ValkeyModule_KeyAtPos(ctx, i);
+        return VALKEYMODULE_OK;
+    }
+    if (argc < 5) return ValkeyModule_WrongArity(ctx);
+    return submit(ctx, argv, argc, 2);
 }
 
 // n (key token value)* [CHECK m (key token)*] [ID request-id]
@@ -204,6 +218,7 @@ int bf_register(void *ctx, int fd) {
         || ValkeyModule_CreateCommand(ctx, "br.renamenx", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.lmove", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.rpoplpush", command, write, 1, 2, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.apply", apply, "write blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.mcas", mcas, "write blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.sintercard", intercard,
                                        "readonly blocking deny-script getkeys-api", 0, 0, 0)

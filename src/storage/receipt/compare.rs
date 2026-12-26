@@ -1,7 +1,7 @@
 //! An ordered canonical request without its ID. Reuse protocol validation
 //! for archived tokens, lengths, duplicate dependencies and slot checks.
 use super::*;
-use crate::protocol::{Action, Expiry, MAX_VALUE};
+use crate::protocol::{Action, CompareForm, Expiry, MAX_VALUE};
 
 pub(in crate::storage) fn is_compare(raw: &[u8]) -> bool {
     raw.get(16..18) == Some(&[255, 251])
@@ -18,12 +18,43 @@ pub(in crate::storage) fn encode_compare(op: &Compare, reply: &Reply) -> Result<
         bytes.extend((v.len() as u32).to_be_bytes());
         bytes.extend(v);
     };
+    if op.form == CompareForm::Apply {
+        arg(b"BR.APPLY");
+        arg(op.terms.len().to_string().as_bytes());
+        for term in &op.terms {
+            arg(&term.name);
+            arg(&term.version.encode(&term.name));
+            match &term.action {
+                Action::Check => arg(b"CHECK"),
+                Action::Delete => arg(b"DEL"),
+                Action::Deadline(None) => arg(b"PERSIST"),
+                Action::Deadline(Some(ms)) => {
+                    arg(b"PEXPIRE");
+                    arg(ms.to_string().as_bytes());
+                }
+                Action::Put(v, expiry) => {
+                    match expiry {
+                        Expiry::Permanent => arg(b"SET"),
+                        Expiry::Keep => arg(b"KEEP"),
+                        Expiry::After(ms) => {
+                            arg(b"PX");
+                            arg(ms.to_string().as_bytes());
+                        }
+                        _ => return Err(Error::Corrupt),
+                    }
+                    arg(v);
+                }
+                Action::Field(..) => return Err(Error::Corrupt),
+            }
+        }
+        return Ok(bytes);
+    }
     let writes = op
         .terms
         .iter()
         .take_while(|t| t.action != Action::Check)
         .count();
-    if op.multi {
+    if op.form == CompareForm::Multi {
         arg(b"BR.MCAS");
         arg(writes.to_string().as_bytes());
     } else {
@@ -45,7 +76,7 @@ pub(in crate::storage) fn encode_compare(op: &Compare, reply: &Reply) -> Result<
         match &t.action {
             Action::Put(v, expiry) => {
                 arg(v);
-                if !op.multi {
+                if op.form == CompareForm::Single {
                     match expiry {
                         Expiry::Permanent => {}
                         Expiry::After(ms) => {
@@ -90,7 +121,7 @@ pub(super) fn decode<'a>(pair: &[u8], mut body: &'a [u8]) -> Result<(Binding<'a>
         body = tail;
     }
     let idx = match args.first().copied() {
-        Some(b"BR.MCAS") => 2,
+        Some(b"BR.MCAS" | b"BR.APPLY") => 2,
         Some(b"BR.CAS" | b"BR.HCAS" | b"BR.CASDEL" | b"BR.CASTTL") => 1,
         _ => return Err(Error::Corrupt),
     };

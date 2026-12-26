@@ -1,6 +1,6 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
 mod compare;
-pub use compare::{Action, Compare, Term};
+pub use compare::{Action, Compare, CompareForm, Term};
 mod version;
 pub use version::Version;
 mod hash;
@@ -383,6 +383,9 @@ impl Request {
         };
         if slot >= 16384 {
             return Err(Error::Arguments);
+        }
+        if cmd.eq_ignore_ascii_case(b"BR.APPLY") {
+            return Compare::apply(slot, args);
         }
         if cmd.eq_ignore_ascii_case(b"BR.MCAS") {
             return Compare::multi(slot, key, tail);
