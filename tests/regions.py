@@ -7,9 +7,11 @@ from module import Client, valkey
 from stack import tikv, wait
 
 
-def split(pd):
-    # The split is local to this throwaway PD. Prefix 02 separates metadata
-    # from data. TiKV region boundaries use memcomparable key encoding.
+# Prefix 02 separates metadata from data, in memcomparable encoding.
+BOUNDARY = "0200000000000000F8"
+
+
+def local_api(pd):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
     def api(path, body=None):
@@ -19,20 +21,25 @@ def split(pd):
         with opener.open(req, timeout=30) as response:
             return json.load(response)
 
-    boundary = "0200000000000000F8"
+    return api
+
+
+def split(pd, replicas=1):
+    api = local_api(pd)
 
     def cuts():
         return [r["start_key"].upper() for r in api("regions")["regions"]
                 if "01" < r["start_key"].upper() < "0440"]
 
     def separated():
-        return cuts() == [boundary]
+        return cuts() == [BOUNDARY]
 
     # PD may already have split unrelated system key ranges.
     wait(lambda: api("regions")["count"] >= 1)
     assert not cuts(), cuts()
-    api("config", {"max-replicas": 1})
-    api("regions/split", {"split_keys": [boundary]})
+    # Small test Regions are eligible for automatic merge during long trials.
+    api("config", {"max-replicas": replicas, "merge-schedule-limit": 0})
+    api("regions/split", {"split_keys": [BOUNDARY]})
     wait(separated)
     return separated
 

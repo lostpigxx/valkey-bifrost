@@ -1,0 +1,4 @@
+# Hold the explicitly split benchmark layout during short paired trials.
+# No transaction, durability or replication parameters are changed.
+[split]
+detect-times = 3600

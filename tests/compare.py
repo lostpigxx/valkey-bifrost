@@ -45,7 +45,7 @@ def paired(args, rounds):
     # case on the same temporary database, never drive both at once.
     assert args.cache == 0, "paired trials require cache_entries=0"
     with ExitStack() as stack:
-        pd = stack.enter_context(tikv())
+        pd = stack.enter_context(tikv(fixed_layout=args.split))
         builds = []
         for path in args.modules:
             module.MODULE = path.resolve(strict=True)

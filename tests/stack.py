@@ -11,6 +11,7 @@ import time
 import urllib.request
 
 HOST = "127.0.0.1"
+BENCH_CONFIG = Path(__file__).resolve().with_name("bench-tikv.toml")
 
 
 def ports(n):
@@ -63,7 +64,7 @@ def healthy(url):
 
 
 @contextlib.contextmanager
-def restartable_tikv():
+def restartable_tikv(fixed_layout=False):
     pd, peer, kv, status = ports(4)
     addr = f"{HOST}:{pd}"
     with server(["pd-server", f"--client-urls=http://{addr}",
@@ -73,7 +74,8 @@ def restartable_tikv():
         with tempfile.TemporaryDirectory(prefix="bifrost-kv-") as data:
             @contextlib.contextmanager
             def start():
-                with server(["tikv-server", f"--pd={addr}", f"--addr={HOST}:{kv}",
+                config = [f"--config={BENCH_CONFIG}"] if fixed_layout else []
+                with server(["tikv-server", *config, f"--pd={addr}", f"--addr={HOST}:{kv}",
                              f"--status-addr={HOST}:{status}", f"--data-dir={data}",
                              "--log-level=warn"]) as k:
                     wait(lambda: healthy(f"http://{HOST}:{status}/status"), k)
@@ -83,12 +85,22 @@ def restartable_tikv():
 
 
 @contextlib.contextmanager
-def tikv():
-    with restartable_tikv() as (addr, start), start():
+def tikv(fixed_layout=False):
+    with restartable_tikv(fixed_layout) as (addr, start), start():
         yield addr
 
 
 if __name__ == "__main__":
     with tikv() as endpoint:
         print("Temporary PD and TiKV are ready", flush=True)
-        subprocess.run(sys.argv[1:], env=dict(os.environ, BIFROST_TEST_PD=endpoint), check=True)
+        command = sys.argv[1:]
+        if command[:1] == ["--split"]:
+            # Import only after starting this throwaway database.
+            from regions import split
+            separated = split(endpoint)
+            command = command[1:]
+        else:
+            separated = None
+        subprocess.run(command, env=dict(os.environ, BIFROST_TEST_PD=endpoint), check=True)
+        if separated:
+            assert separated()
