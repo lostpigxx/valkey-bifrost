@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md) 和 [Phase 10](phase10.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md) 和 [Phase 15](phase15.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -126,6 +126,8 @@ sequenceDiagram
 | Hash 字段、Set 或 ZSet 成员 | `05 || slot:u16 || len:u16 || key || generation:u64 || field` | 字段或成员允许为空 | Hash 存原始值，Set 存空值，ZSet 存 8 字节有序分数 |
 | ZSet 分数索引 | `06 || slot:u16 || len:u16 || key || generation:u64 || score || member` | 同分时按成员字节序 | 空值 |
 | List 元素 | `07 || slot:u16 || len:u16 || key || generation:u64 || position:u32` | 从零连续编号，位置允许复用 | 元素原始字节 |
+| 整键水位 | `08 || slot:u16 || key` | `08 03 87 || {demo}counter` | 最近业务写的 `revision:u64` |
+| 本地恢复代次 | `08` | 仅 1 个字节 | `incarnation:u64`，首次离线导入前缺省为 0 |
 
 - **owner** 是允许服务该槽的持有者编号。**epoch** 是交接代数，防止旧进程在槽位转回同一持有者后重新获得权限。模块启动时固定一对 `(owner, epoch)`，普通读写都要比对两者。
 - **revision** 是分区的逻辑写版本。每次更改推进一次，旧 DEL 返回 0 时也推进。条件不满足或重复 ID 命中不推进。MSET 对每个不同键推进一次。交接改变授权并保留写版本。这样能区分“数据变了”和“服务者变了”。
@@ -374,6 +376,10 @@ sequenceDiagram
 [版本读](src/storage/collection/keys/version.rs)在同一快照检查授权、期限和键版本，跳过值缓存。[条件写](src/storage/collection/keys/compare.rs)在锁齐后优先查原回执，再按当前值重建令牌。过期从活跃类型变为缺失，清理再更新水位。冲突且携带 ID 时只推进分区版本并保存结果 0。含此类请求的备份使用 v7。CRC 仅检查格式，令牌不能作为授权依据。
 
 [多类型快照](phase11.md)在单个时间戳下返回类型、期限和版本，Hash 投影也在原快照读取。条件计划先验证所有 token 和动作前提，再执行[续期](phase12.md)、删除和 String 的写入。[APPLY](phase13.md) 在路由和执行阶段共用 Rust 参数分组，Valkey 的键发现只读取组位置，授权及锁定集合包含 CHECK 项。集合续期保留代次。组合请求只写一份回执。
+
+### 客户端和任务接管
+
+[客户端](clients/python/bifrost.py) 在提交写请求前用 SQLite 保存首键、请求 ID 和应用标签。TiKV 的 03 记录承担结果判定。发送前退出和提交后丢包都可能使本地记录停在未决状态，恢复路径只允许查询。查询不明时由业务对账。[工作队列](clients/python/bifrost_queue.py) 用五个同槽 String 表示载荷、租约、尝试次数、结果和死信。领取同时设置有期限的随机持有者和尝试次数。确认要比较租约在内的完整状态，过期或重新领取后的延迟确认会失败。外部副作用仍可能重复。
 
 ### 部署与恢复
 

@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md) 与 [Phase 13 混合事务](phase13.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md) 与 [Phase 15 租约队列](phase15.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -37,6 +37,11 @@
 | P10.0～P10.2 键版本 | 整键水位与所有业务写同事务，字段和值必须与令牌同一快照 | [版本矩阵](tests/p10_version.py) |
 | P10.3～P10.6 条件写 | 全部条件锁后验证，成功和冲突都可以原子记录回执 | [条件写](tests/p10_cas.py)、[回执](tests/p10_receipts.py) |
 | P10.7～P10.9 恢复与一致性 | 导入切换代次，断点检查版本、值、期限与回执，状态模型核对可串行顺序 | [本地入口](tests/phase10.sh) |
+| P11 多类型快照 | 同一时间判断类型、期限与代次，Hash 多字段禁止拼接不同快照 | [并发重建](tests/p11_snapshot.py) |
+| P12 条件期限 | 锁后过期不能续期，恢复原响应不延长租约 | [续期断点](tests/p12_lease.py) |
+| P13 混合原子写 | 先验证所有目标和依赖，任意末项失败时不得部分写入 | [状态模型](tests/p13_apply.py)、[集群](tests/p13_cluster.py) |
+| P14 客户端 | 发送前持久化身份，断连后只查回执 | [进程故障](tests/p14_client.py) |
+| P15 任务投递 | 租约版本约束确认与续期，旧持有者不得删除继任者状态 | [队列](tests/p15_queue.py)、[模型](tests/p15_model.py)、[演练](tests/p15_recovery.py) |
 
 ## 历史原型范围
 

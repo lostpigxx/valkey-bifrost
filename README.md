@@ -58,6 +58,8 @@ valkey-cli -p 16379 BR.RESULT "$k" "$id" WITHSTATUS
 
 示例按行提取令牌只适用于这里的简单值。应用请读取 RESP 数组。见[完整命令](phase10.md)，包括整键版本、Hash、同槽快照与 MCAS 的只读条件。冲突可重新读取、计算并使用新 ID。断连或 UNKNOWN 时用原始首键和 ID 查结果。MISSING、过期及授权失败均无法证明写入失败，禁止盲目重放。恢复或交接后请重新读取令牌，已提交的回执按原 ID 查询。
 
+需原子更新多个不同类型的键时，见 [APPLY 的语法与限制](phase13.md)。[Python 示例](phase14.md)会先把请求 ID 写入本地日志，调用进程崩溃后只查结果。[任务队列](phase15.md)演示用条件写领取、续期、确认、转死信和重投，业务侧需要自行处理重复投递。
+
 ## 同槽键空间操作
 
 以下示例使用独立测试槽中的新键。复制会保留原列表，重命名后用**原始源键**查询结果。在空槽中应依次得到 2、1、OK、带 OK 的 COMMITTED、2 和包含两个列表名的扫描结果。
@@ -298,7 +300,9 @@ bash tests/conditional.sh
 
 [Phase 8](phase8.md) 的 `bash tests/phase8.sh` 验证列表顺序、队列转移与回执、故障恢复、五类型归档和位置检查。
 
-[Phase 9](phase9.md) 的 `bash tests/phase9.sh` 验证五类型整键操作、分页、回执、交接、并发、归档及提交故障。建议逐套运行，避免多个临时集群争用本地资源。
+[Phase 9](phase9.md) 的 `bash tests/phase9.sh` 验证五类型整键操作、分页、回执、交接、并发、归档及提交故障。
+
+[Phase 10](phase10.md) 的 `bash tests/phase10.sh` 验证条件事务、历史线性一致性、提交断点、三副本故障和恢复。`bash tests/conditional.sh` 验证 [P11 快照](phase11.md)、[P12 续期](phase12.md)、[P13 混合动作](phase13.md)、[P14 调用进程恢复](phase14.md)与 [P15 任务接管](phase15.md)，需要包含 sqlite3 的 Python 3.10+。建议逐套运行，避免多个临时集群争用本地资源。
 
 维护工具在检查、导出、比对、导入空库检查和过期清理时核对 PD 全局 GC 安全点。遇到 `ERR snapshot expired at PD GC safe point` 时丢弃过期扫描结果，用新快照重新核对。清理可能已提交前面的删除。导入遇到 UNKNOWN 或断连须先核实目标状态和原事务结果。
 
