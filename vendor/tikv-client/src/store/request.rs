@@ -37,6 +37,23 @@ macro_rules! impl_request {
             ) -> Result<Box<dyn Any>> {
                 let mut req = self.clone().into_request();
                 req.set_timeout(timeout);
+                #[cfg(feature = "fault-injection")]
+                if $label == "kv_commit" && crate::test_gate::selected("prewritten") {
+                    let mut client = client.clone();
+                    let rpc = client.$fun(req);
+                    futures::pin_mut!(rpc);
+                    let response = match futures::poll!(&mut rpc) {
+                        std::task::Poll::Ready(result) => result,
+                        std::task::Poll::Pending => {
+                            let peer = self.context.as_ref().unwrap().peer.as_ref().unwrap();
+                            crate::test_gate::pending(peer.store_id);
+                            rpc.await
+                        }
+                    };
+                    return response
+                        .map(|r| Box::new(r.into_inner()) as Box<dyn Any>)
+                        .map_err(Error::GrpcAPI);
+                }
                 client
                     .clone()
                     .$fun(req)
