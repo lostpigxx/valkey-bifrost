@@ -11,6 +11,31 @@ fn member_key(slot: u16, name: &[u8], generation: u64, member: &[u8]) -> Vec<u8>
     key
 }
 
+// The cache stores a validated empty payload for present members, and
+// None for absence. Readers must authorize the header at their own timestamp.
+async fn cached_member(
+    cache: &Cache,
+    key: &[u8],
+    state: State,
+    now: u64,
+    expires: u64,
+    fetch: impl std::future::Future<Output = Result<Option<Vec<u8>>>>,
+) -> Result<Reply> {
+    let reply = cache
+        .read(key, state, now, async {
+            match fetch.await? {
+                None => Ok(None),
+                Some(value) if value.is_empty() => Ok(Some(Record { expires, value }.encode())),
+                Some(_) => Err(Error::Corrupt),
+            }
+        })
+        .await?;
+    match reply {
+        Reply::Value(v) => Ok(Reply::Number(i64::from(v.is_some()))),
+        _ => Err(Error::Corrupt),
+    }
+}
+
 fn present(view: &Map, key: &[u8]) -> Result<bool> {
     match view.get(key).map(Vec::as_slice) {
         Some([]) => Ok(true),
@@ -433,7 +458,20 @@ impl Store {
         let slot = req.slot;
         if let Backend::Memory(db) = &self.backend {
             let mut db = db.lock().await;
-            let (reply, changes) = Plan::new(req, self.owner, &db, now_ms()?).evaluate(req, op)?;
+            let now = now_ms()?;
+            let plan = Plan::new(req, self.owner, &db, now);
+            if let (Some(cache), SetOp::Contains(m)) = (&self.cache, op) {
+                let Some(h) = plan.live(&req.key)? else {
+                    return Ok(Reply::Number(0));
+                };
+                let key = member_key(slot, &req.key, h.generation, m);
+                let state = plan.state(&req.key)?;
+                let value = db.get(&key).cloned();
+                drop(db);
+                return cached_member(cache, &key, state, now, h.expires, async { Ok(value) })
+                    .await;
+            }
+            let (reply, changes) = plan.evaluate(req, op)?;
             apply_memory(&mut db, slot, changes)?;
             return Ok(reply);
         }
@@ -459,6 +497,16 @@ impl Store {
                 let Some(h) = Plan::new(req, self.owner, &view, now).live(name)? else {
                     continue;
                 };
+                if let (Some(cache), SetOp::Contains(m)) = (&self.cache, op) {
+                    let key = member_key(slot, name, h.generation, m);
+                    let state = Plan::new(req, self.owner, &view, now).state(name)?;
+                    return cached_member(cache, &key, state, now, h.expires, async {
+                        #[cfg(feature = "fault-injection")]
+                        tikv_client::test_gate::pause("set_fill").await;
+                        snapshot.get(key.clone()).await.map_err(unavailable)
+                    })
+                    .await;
+                }
                 if matches!(op, SetOp::All | SetOp::Scan(_) | SetOp::Calculate(..)) {
                     let range = object::field_range(slot, name, h.generation);
                     view.extend(by_key(

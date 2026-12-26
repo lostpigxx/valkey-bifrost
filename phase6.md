@@ -37,3 +37,9 @@ BR.SMOVE source destination member 同时占位两个本地队列并锁定全部
 BR.SUNIONSTORE、BR.SINTERSTORE、BR.SDIFFSTORE 的首个键是目标，后接 1～16 个同槽源键。先锁全部分区、键、槽根和头部，再用锁后新快照定位源成员，逐批悲观当前读并校验安全点。每次补锁输出键后重取 PD 时间、重新求值，所有写键锁齐后才暂存。只替换目标代次，清除目标期限，空结果删除目标。目标可与任一源重叠。
 
 本机 `python3 tests/p6_set.py` 通过，包括满容量 1024 个成员、超限原子拒绝、重叠源、类型错误、跨槽和并发读取。故障构建 `python3 tests/p6_lifecycle.py` 通过，确认事务开始后才加入的成员可见，锁住输出后排除集合到期时差集正确新增成员。
+
+## P6.6 成员缓存、跨类型期限与旧代回收
+
+SISMEMBER 在新快照校验授权、代次、版本、类型和 TTL 后复用缓存，可缓存成员缺失。其他集合运算直接读快照。TTL 和 DEL 作用到整键。过期回收在锁后核对类型、头部和期限。历史成员按共享的 fields_deleted 计数，清除历史行不会推进逻辑版本。
+
+本机 `python3 tests/p6_set.py` 双后端与故障构建 `python3 tests/p6_lifecycle.py` 均通过。验证缓存命中、缺失变新增、迟到回填、NX/XX、KEEPTTL、PERSIST、MSET 和三种类型相互替换。过期候选产生后将 Set 重建为 Hash，同名字段、续期和版本均保留，旧代两条成员被清除，重复清理为 0。

@@ -211,6 +211,45 @@ def store(c, port):
         assert c("BR.DEL", name) == 1
 
 
+def lifetime(c):
+    assert c("BR.SET", K, b"BFS\x01") == "OK"
+    assert c("BR.TYPE", K) == "string" and c("BR.GET", K) == b"BFS\x01"
+    for action in ("BR.SADD", "BR.SREM", "BR.SISMEMBER"):
+        assert c(action, K, "").startswith("-WRONGTYPE")
+    assert c("BR.DEL", K) == 1
+    assert c("BR.SADD", K, F, "") == 2
+    for m, exists in ((F, 1), ("neg", 0)):
+        assert c("BR.SISMEMBER", K, m) == c("BR.SISMEMBER", K, m) == exists
+    assert c.stats()["bifrost_cache_hits"] >= 2
+    assert c("BR.SADD", K, "neg") == c("BR.SISMEMBER", K, "neg") == 1
+    assert c("BR.SREM", K, F) == 1 and c("BR.SISMEMBER", K, F) == 0
+    assert c("BR.SADD", K, F) == 1
+    for args in [("GET",), ("INCR",), ("HGET", F), ("HSET", F, 1), ("HGETALL",),
+                 ("HINCRBY", F, 1), ("GETDEL",), ("GETEX", "PX", 10)]:
+        assert c("BR."+args[0], K, *args[1:]).startswith("-WRONGTYPE")
+    assert c("BR.MGET", K, K) == [None, None]
+    assert c("BR.SET", K, 2, "NX") is None
+    assert c("BR.EXPIRE", K, 300) == 1 and c("BR.TTL", K) > 0
+    assert c("BR.SREM", K, "neg") == 1 and c("BR.PTTL", K) > 0
+    assert c("BR.PERSIST", K) == 1 and c("BR.PTTL", K) == -1
+    assert c("BR.PEXPIRE", K, 500) == 1
+    wait(lambda: c("BR.SISMEMBER", K, F) == 0)
+    assert c("BR.TYPE", K) == "none" and c("BR.EXISTS", K) == 0
+    assert c("BR.HSET", K, F, "new") == 1 and c("BR.HGETALL", K) == [F, b"new"]
+    assert c("BR.SADD", K, F).startswith("-WRONGTYPE")
+    assert c("BR.PEXPIRE", K, 500) == 1
+    wait(lambda: c("BR.TYPE", K) == "none")
+    assert c("BR.SADD", K, F) == 1 and c("BR.SMEMBERS", K) == [F]
+    assert c("BR.PTTL", K) == -1 and c("BR.EXPIRE", K, 60) == 1
+    assert c("BR.SET", K, 42, "XX", "KEEPTTL") == "OK"
+    assert c("BR.PTTL", K) > 0 and c("BR.GET", K) == b"42"
+    assert c("BR.DEL", K) == c("BR.SADD", K, "") == 1
+    assert c("BR.EXPIRE", K, 0) == 1 and c("BR.EXISTS", K) == 0
+    assert c("BR.SADD", K, F) == 1 and c("BR.MSET", K, "s", A, 1) == "OK"
+    assert c("BR.MGET", A, K) == [b"1", b"s"]
+    assert c("BR.DEL", A) == c("BR.DEL", K) == 1
+
+
 def check(backend):
     with valkey(backend, "cache_entries=32") as port, Client(port) as c:
         basic(c, port)
@@ -218,6 +257,7 @@ def check(backend):
         algebra(c, port)
         move(c, port)
         store(c, port)
+        lifetime(c)
         print("Set checks passed", backend, flush=True)
 
 

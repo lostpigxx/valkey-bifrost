@@ -68,6 +68,9 @@ impl Store {
                             .await
                             .map_err(unavailable)?;
                         let h = object::Header::parse(bytes.as_deref())?;
+                        if h.kind.marker() != raw {
+                            return Err(Error::Corrupt);
+                        }
                         check_snapshot(client, version).await?;
                         if !h.live(cutoff) && self.retire(slot, name, Candidate::Expired(h)).await?
                         {
