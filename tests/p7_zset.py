@@ -125,5 +125,34 @@ def increments(c, port):
     assert c("BR.ZINCRBY", K, 0, "", "ID", short).startswith("-IDEXPIRED")
     assert c("BR.DEL", K) == 1
 
+def scan_trim(c, port):
+    assert c("BR.ZSCAN", K, 0) == [b"0", []]
+    pairs = {b"": b"-inf", F: b"0", b"a": b"1.25", b"a\0": b"1.25", b"a\xff": b"inf"}
+    for m, s in pairs.items():
+        assert c("BR.ZADD", K, s, m) == 1
+    for version in (2, 3):
+        c("HELLO", version)
+        offset, seen = 0, {}
+        for _ in range(5):
+            offset, page = c("BR.ZSCAN", K, offset, "COUNT", 2)
+            assert len(page) <= 4 and len(page) % 2 == 0
+            for m, s in zip(page[::2], page[1::2]):
+                assert m not in seen
+                seen[m] = s
+            if offset == b"0":
+                break
+        assert offset == b"0" and seen == pairs, (offset, seen)
+        _, page = c("BR.ZSCAN", K, 0, "MATCH", "a?")
+        assert page == [b"a\0", b"1.25", b"a\xff", b"inf"]
+    c("HELLO", 2)
+    cursor = c("BR.ZSCAN", K, 0, "COUNT", 1)[0]
+    assert c("BR.ZREMRANGEBYSCORE", K, "(1.25", "+inf") == 1
+    assert c("BR.ZSCAN", K, cursor).startswith("-STALECURSOR")
+    assert c("BR.ZREMRANGEBYRANK", K, -2, -1) == 2
+    assert c("BR.ZRANGE", K, 0, -1) == [b"", F]
+    assert c("BR.ZREMRANGEBYRANK", K, 1, 0) == 0
+    assert c("BR.ZREMRANGEBYSCORE", K, "-inf", 0) == 2
+    assert c("BR.TYPE", K) == "none"
+
 if __name__ == "__main__":
-    run(basic, options, ranges, increments)
+    run(basic, options, ranges, increments, scan_trim)

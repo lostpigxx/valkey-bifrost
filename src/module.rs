@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn bf_null(ctx: Ptr) -> c_int;
     fn bf_null_array(ctx: Ptr) -> c_int;
     fn bf_resp3(ctx: Ptr) -> c_int;
+    fn bf_scan_score(ctx: Ptr, n: f64) -> c_int;
     fn bf_score(ctx: Ptr, n: f64) -> c_int;
     fn bf_number(ctx: Ptr, n: i64) -> c_int;
     fn bf_bytes(ctx: Ptr, bytes: *const u8, len: usize) -> c_int;
@@ -402,6 +403,16 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 let rc = bf_array(ctx, items.len() as i64);
                 for n in items {
                     bf_number(ctx, *n);
+                }
+                rc
+            }
+            Ok(Reply::ZScan(cursor, page)) => {
+                let rc = bf_array(ctx, 2);
+                bf_bytes(ctx, cursor.as_ptr(), cursor.len());
+                bf_array(ctx, (page.len() * 2) as i64);
+                for (m, s) in page {
+                    bf_bytes(ctx, m.as_ptr(), m.len());
+                    bf_scan_score(ctx, s.value());
                 }
                 rc
             }

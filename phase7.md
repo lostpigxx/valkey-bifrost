@@ -23,3 +23,7 @@
 ## P7.4 ZINCRBY 原子浮点回执与 BR.RESULT
 
 - `tests/p7_zset.py` 的 increments 与 `python3 tests/receipts.py` 均在两后端通过。12 路相同 ID 只计一次，等价分数文本命中，换命令、成员、增量冲突，过期拒绝，覆盖成 String 仍可查询，NaN 不留回执。旧整数回执并发和断连回归通过。ZINCRBY 的断点及选主在 P7.9 执行。
+
+## P7.5 ZSCAN 版本游标与原子范围删除
+
+- `tests/p7_zset.py` 的 scan_trim 通过内存和跨 Region TiKV。RESP2/3 的游标、成员和分数字符串均验证。覆盖 MATCH、分页无重漏、更新后拒绝旧游标、开闭区间、负排名、空范围和删空后类型消失。

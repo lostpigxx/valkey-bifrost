@@ -129,6 +129,24 @@ impl Plan<'_> {
                     None => Reply::Value(None),
                 }
             }
+            ZOp::Scan(scan) => {
+                let (start, cursor) = scan.page(name, self.state(name)?.revision, scores.len())?;
+                let page = scores
+                    .into_iter()
+                    .skip(start)
+                    .take(scan.count)
+                    .filter(|(m, _)| scan.matches(m))
+                    .collect();
+                Reply::ZScan(cursor.to_string().into_bytes(), page)
+            }
+            ZOp::Trim(window) => {
+                let mut after = scores.clone();
+                for (m, _) in window.select(ordered(scores.clone())) {
+                    after.remove(&m);
+                }
+                self.update_scores(name, header, &scores, &after)?;
+                Reply::Number((scores.len() - after.len()) as i64)
+            }
             ZOp::Card => Reply::Number(scores.len() as i64),
             ZOp::Score(m) => Reply::Score(scores.get(m).copied()),
             ZOp::Many(list) => Reply::Scores(list.iter().map(|m| scores.get(m).copied()).collect()),

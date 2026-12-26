@@ -8,6 +8,8 @@ pub enum ZOp {
     Count(Window),
     Rank(Vec<u8>, bool, bool),
     Increment(Score, Vec<u8>, Option<RequestId>),
+    Scan(Scan),
+    Trim(Window),
     Card,
     Score(Vec<u8>),
     Many(Vec<Vec<u8>>),
@@ -16,6 +18,19 @@ pub enum ZOp {
 impl ZOp {
     pub(super) fn parse(cmd: &[u8], args: &[&[u8]]) -> Result<Self> {
         Ok(match args {
+            [a, b] if cmd.eq_ignore_ascii_case(b"BR.ZREMRANGEBYRANK") => {
+                Self::Trim(Window::parse(a, b, &[])?.0)
+            }
+            [a, b] if cmd.eq_ignore_ascii_case(b"BR.ZREMRANGEBYSCORE") => {
+                Self::Trim(Window::score(a, b)?)
+            }
+            a if cmd.eq_ignore_ascii_case(b"BR.ZSCAN") => {
+                let scan = Scan::parse(a)?;
+                if scan.names_only {
+                    return Err(Error::Arguments);
+                }
+                Self::Scan(scan)
+            }
             [delta, m, options @ ..] if cmd.eq_ignore_ascii_case(b"BR.ZINCRBY") => {
                 let id = match options {
                     [] => None,
@@ -69,7 +84,10 @@ impl ZOp {
         })
     }
     pub(crate) fn is_read(&self) -> bool {
-        !matches!(self, Self::Add(..) | Self::Remove(_) | Self::Increment(..))
+        !matches!(
+            self,
+            Self::Add(..) | Self::Trim(_) | Self::Remove(_) | Self::Increment(..)
+        )
     }
 }
 

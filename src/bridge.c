@@ -105,11 +105,12 @@ int bf_register(void *ctx, int fd) {
                            "br.hgetall", "br.hkeys", "br.hvals", "br.hscan",
                            "br.sismember", "br.scard", "br.smembers", "br.smismember", "br.sscan",
                            "br.zcard", "br.zscore", "br.zmscore", "br.zrange", "br.zrank",
-                           "br.zrevrank", "br.zcount", NULL};
+                           "br.zrevrank", "br.zcount", "br.zscan", NULL};
     const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex",
                             "br.hset", "br.hsetnx", "br.hdel", "br.hincrby",
-                            "br.sadd", "br.srem", "br.zadd", "br.zrem", "br.zincrby", NULL};
+                            "br.sadd", "br.srem", "br.zadd", "br.zrem", "br.zincrby",
+                            "br.zremrangebyrank", "br.zremrangebyscore", NULL};
     for (int i = 0; reads[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, reads[i], command, "readonly blocking deny-script", 1, 1, 1))
             return VALKEYMODULE_ERR;
@@ -144,6 +145,12 @@ int bf_type(void *ctx, const char *s) { return ValkeyModule_ReplyWithSimpleStrin
 int bf_null(void *ctx) { return ValkeyModule_ReplyWithNull(ctx); }
 int bf_null_array(void *ctx) { return ValkeyModule_ReplyWithNullArray(ctx); }
 int bf_resp3(void *ctx) { return (ValkeyModule_GetContextFlags(ctx) & VALKEYMODULE_CTX_FLAGS_RESP3) != 0; }
+int bf_scan_score(void *ctx, double n) {
+    ValkeyModuleString *s = ValkeyModule_CreateStringFromDouble(ctx, n);
+    int rc = ValkeyModule_ReplyWithString(ctx, s);
+    ValkeyModule_FreeString(ctx, s);
+    return rc;
+}
 int bf_score(void *ctx, double n) { return ValkeyModule_ReplyWithDouble(ctx, n); }
 int bf_number(void *ctx, long long n) { return ValkeyModule_ReplyWithLongLong(ctx, n); }
 int bf_bytes(void *ctx, const char *s, size_t len) { return ValkeyModule_ReplyWithStringBuffer(ctx, s, len); }

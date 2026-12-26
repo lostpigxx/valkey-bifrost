@@ -65,6 +65,7 @@ impl Error {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
     Scored(Vec<(Vec<u8>, Score)>, bool),
+    ZScan(Vec<u8>, Vec<(Vec<u8>, Score)>),
     NullArray,
     Rank(i64, Score),
     Score(Option<Score>),
