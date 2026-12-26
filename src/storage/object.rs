@@ -2,6 +2,7 @@
 //! starts with an eight-byte deadline, even when the payload is empty.
 use super::*;
 
+pub(super) const LIST: &[u8] = b"BFL\x01";
 pub(super) const ZSET: &[u8] = b"BFZ\x01";
 pub(super) const SET: &[u8] = b"BFS\x01";
 pub(super) const HASH: &[u8] = b"BFH\x01";
@@ -10,6 +11,7 @@ pub(super) enum Kind {
     Hash,
     Set,
     ZSet,
+    List,
 }
 impl Kind {
     pub fn marker(self) -> &'static [u8] {
@@ -17,6 +19,7 @@ impl Kind {
             Self::Hash => HASH,
             Self::Set => SET,
             Self::ZSet => ZSET,
+            Self::List => LIST,
         }
     }
     fn name(self) -> &'static str {
@@ -24,12 +27,13 @@ impl Kind {
             Self::Hash => "hash",
             Self::Set => "set",
             Self::ZSet => "zset",
+            Self::List => "list",
         }
     }
 }
 
 pub(super) fn is_collection(data: Option<&[u8]>) -> bool {
-    matches!(data, Some(HASH | SET | ZSET))
+    matches!(data, Some(HASH | SET | ZSET | LIST))
 }
 
 pub(super) const MAX_FIELDS: usize = 1024;
@@ -65,6 +69,7 @@ impl Header {
     }
     pub fn parse(raw: Option<&[u8]>) -> Result<Self> {
         let (kind, bytes) = match raw.ok_or(Error::Corrupt)? {
+            [b'L', bytes @ ..] if bytes.len() == 24 => (Kind::List, bytes),
             [b'Z', bytes @ ..] if bytes.len() == 24 => (Kind::ZSet, bytes),
             [b'S', bytes @ ..] if bytes.len() == 24 => (Kind::Set, bytes),
             bytes => (Kind::Hash, bytes),
@@ -82,7 +87,7 @@ impl Header {
             || (h.kind == Kind::ZSet
                 && !(8 * h.count as usize..=(8 + crate::protocol::MAX_FIELD) * h.count as usize)
                     .contains(&(h.bytes as usize)))
-            || (h.kind == Kind::Set
+            || (matches!(h.kind, Kind::Set | Kind::List)
                 && h.bytes as usize > h.count as usize * crate::protocol::MAX_FIELD)
             || h.bytes as usize > MAX_BYTES
         {
@@ -103,7 +108,9 @@ pub(super) type Updates = BTreeMap<Vec<u8>, Option<Vec<u8>>>;
 impl Header {
     pub fn encode(self) -> Vec<u8> {
         [
-            if self.kind == Kind::ZSet {
+            if self.kind == Kind::List {
+                &b"L"[..]
+            } else if self.kind == Kind::ZSet {
                 &b"Z"[..]
             } else if self.kind == Kind::Set {
                 &b"S"[..]
@@ -140,6 +147,30 @@ pub(super) fn field_range(slot: u16, name: &[u8], generation: u64) -> std::ops::
     start..end
 }
 
+// Dense positions are exactly 0..count. Two equal values at different
+// positions are distinct records, including two empty values.
+pub(super) fn list_range(slot: u16, name: &[u8], generation: u64) -> std::ops::Range<Vec<u8>> {
+    let mut range = field_range(slot, name, generation);
+    range.start[0] = 7;
+    range.end[0] = 7;
+    range
+}
+
+pub(super) fn position_key(slot: u16, name: &[u8], generation: u64, index: usize) -> Vec<u8> {
+    let mut k = prefix(slot, name, generation);
+    k[0] = 7;
+    k.extend_from_slice(&(index as u32).to_be_bytes());
+    k
+}
+
+pub(super) fn position(raw: &[u8]) -> Result<usize> {
+    let i = u32::from_be_bytes(raw.try_into().map_err(|_| Error::Corrupt)?) as usize;
+    if i >= MAX_FIELDS {
+        return Err(Error::Corrupt);
+    }
+    Ok(i)
+}
+
 pub(super) fn order_range(slot: u16, name: &[u8], generation: u64) -> std::ops::Range<Vec<u8>> {
     let mut range = field_range(slot, name, generation);
     range.start[0] = 6;
@@ -168,13 +199,16 @@ pub(super) fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8>
 }
 
 pub(super) fn field_parts(key: &[u8]) -> Result<(&[u8], u64, &[u8])> {
-    let [5 | 6, _, _, hi, lo, body @ ..] = key else {
+    let [5..=7, _, _, hi, lo, body @ ..] = key else {
         return Err(Error::Corrupt);
     };
     let len = u16::from_be_bytes([*hi, *lo]) as usize;
     let (name, rest) = body.split_at_checked(len).ok_or(Error::Corrupt)?;
     let (version, field) = rest.split_at_checked(8).ok_or(Error::Corrupt)?;
     let generation = u64::from_be_bytes(version.try_into().unwrap());
+    if key[0] == 7 {
+        position(field)?;
+    }
     let field = if key[0] == 6 {
         let (score, m) = field.split_at_checked(8).ok_or(Error::Corrupt)?;
         crate::protocol::Score::decode(score)?;
@@ -195,7 +229,9 @@ pub(super) fn discard_fields(db: &mut Map, slot: u16, name: &[u8]) {
     start.truncate(start.len() - 8);
     let mut order = start.clone();
     order[0] = 6;
-    db.retain(|k, _| !k.starts_with(&start) && !k.starts_with(&order));
+    let mut list = start.clone();
+    list[0] = 7;
+    db.retain(|k, _| !k.starts_with(&start) && !k.starts_with(&order) && !k.starts_with(&list));
 }
 
 pub(super) fn header(
@@ -265,6 +301,55 @@ pub(super) fn apply_any(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn list_positions_are_dense_and_framed() {
+        let h = Header {
+            kind: Kind::List,
+            generation: u64::MAX,
+            expires: 0,
+            count: 1024,
+            bytes: 1024,
+        };
+        assert_eq!(
+            Header::checked(
+                Some(&h.encode()),
+                State {
+                    revision: u64::MAX,
+                    ..State::default()
+                },
+                Some(LIST)
+            ),
+            Ok(h)
+        );
+        assert!(Record::decode(LIST.to_vec()).is_err());
+        assert_eq!(
+            Header::parse(Some(
+                &Header {
+                    count: 1,
+                    bytes: 1025,
+                    ..h
+                }
+                .encode()
+            )),
+            Err(Error::Corrupt)
+        );
+        let name = b"l\0\xff";
+        let range = list_range(9, name, h.generation);
+        let mut last = range.start.clone();
+        for i in 0..MAX_FIELDS {
+            let k = position_key(9, name, h.generation, i);
+            assert!(range.contains(&k) && k > last);
+            assert!(!field_range(9, name, h.generation).contains(&k));
+            let (n, g, raw) = field_parts(&k).unwrap();
+            assert_eq!((n, g, position(raw).unwrap()), (&name[..], h.generation, i));
+            last = k;
+        }
+        assert!(field_parts(&position_key(9, name, h.generation, 1024)).is_err());
+        last.pop();
+        assert!(field_parts(&last).is_err());
+        assert!(!range.contains(&position_key(9, b"l\0", h.generation, 0)));
+    }
 
     #[test]
     fn score_index_is_framed_and_ordered() {
