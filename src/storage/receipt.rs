@@ -56,7 +56,7 @@ mod tests {
     async fn receipt_recovers_unknown_across_handoff() {
         let pd = std::env::var("BIFROST_TEST_PD").unwrap();
         let db = Store::tikv(vec![pd.clone()], Owner::default());
-        let slot = 1301;
+        let slot = 3101;
         let id = format!("{}:lost", now_ms().unwrap() + 60_000);
         let inc =
             || Request::parse(slot, &[b"BR.INCRBY", b"k", b"3", b"ID", id.as_bytes()]).unwrap();

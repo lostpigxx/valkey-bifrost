@@ -115,7 +115,7 @@ mod tests {
     async fn stale_cleanup_waits_for_overwrite_and_checks_authority() {
         let pd = std::env::var("BIFROST_TEST_PD").unwrap();
         let db = Store::tikv(vec![pd], Owner::default()).with_cache(4);
-        let slot = 1302;
+        let slot = 3201;
         let key = data_key(slot, b"k");
         let meta = stripe_key(slot, stripe(b"k"));
         let get = || Request::parse(slot, &[b"BR.GET", b"k"]).unwrap();
