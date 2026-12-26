@@ -24,3 +24,5 @@ jobs:
           echo "$PWD/servers/bin" >> "$GITHUB_PATH"
       - name: Run correctness suite
         run: bash tests/correctness.sh
+      - name: Verify recovery after a TiKV Region leader loss
+        run: BIFROST_MODULE="$PWD/target/release/libbifrost.so" python3 tests/leader.py

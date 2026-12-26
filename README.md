@@ -98,7 +98,7 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 ## 正确性验收
 
-后续变更以正确性为验收依据，每项记录复现方法、已通过检查、失败与未覆盖风险。准备下列工具后，在仓库根目录执行 `bash tests/correctness.sh`。入口会重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。GitHub Actions 使用同一入口。详见 [Phase 3 设计、用法和验收记录](phase3.md)。
+后续变更以正确性为验收依据，每项记录复现方法、已通过检查、失败与未覆盖风险。准备下列工具后，在仓库根目录执行 `bash tests/correctness.sh`。入口会重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。GitHub Actions 使用同一入口，随后单独执行 `python3 tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。详见 [Phase 3 设计、用法和验收记录](phase3.md)。
 
 ## 分项复现
 
@@ -123,6 +123,7 @@ python3 tests/sweep.py
 python3 tests/strings.py
 python3 tests/multi.py
 python3 tests/restore.py
+python3 tests/leader.py
 ```
 
 `tests/stack.py` 启动绑定回环地址的临时 PD 和 TiKV，测试完成后自动关闭并清理数据。`regions.py` 和 `recovery.py` 自建临时栈，分别测试 Region 切分和终止临时 TiKV 后的恢复。不要把 `BIFROST_TEST_PD` 手动指向已有环境，测试会写入数据并修改槽位归属。
