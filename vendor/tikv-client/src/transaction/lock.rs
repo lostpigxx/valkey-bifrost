@@ -117,12 +117,10 @@ pub async fn resolve_locks(
         let pessimistic = lock.lock_type == kvrpcpb::Op::PessimisticLock as i32
             && !lock.is_txn_file
             && !lock.use_async_commit;
-        if !pessimistic
-            && clean_regions
-                .get(&lock.lock_version)
-                .map(|regions| regions.contains(&region_ver_id))
-                .unwrap_or(false)
-        {
+        let scanned = clean_regions
+            .get(&lock.lock_version)
+            .is_some_and(|regions| regions.contains(&region_ver_id));
+        if scanned && !pessimistic {
             continue;
         }
 
@@ -187,6 +185,11 @@ pub async fn resolve_locks(
                 if let Some(stats) = reads {
                     stats.resolves.fetch_add(1, Relaxed);
                 }
+            }
+            // Retain the Region rollback for other persisted keys of this
+            // transaction, including metadata, headers and field locks that
+            // a subsequent pessimistic request has not yet encountered.
+            if scanned {
                 continue;
             }
             // The lock key is already keyspace-encoded.
