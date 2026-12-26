@@ -532,6 +532,8 @@ async fn lock_set(
     };
     for attempt in 0..=retries {
         let mut tx = metrics.txn_begin.time(begin(client)).await?;
+        #[cfg(feature = "fault-injection")]
+        tikv_client::test_gate::pause("locking").await;
         let locked = metrics
             .txn_lock
             .time(async {

@@ -16,3 +16,4 @@ cargo build --locked --profile fault --features fault-injection
 python3 tests/p4_commit.py
 python3 tests/p4_history.py
 python3 tests/p4_quorum.py
+python3 tests/p4_handoff.py
