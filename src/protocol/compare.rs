@@ -5,6 +5,7 @@ use super::*;
 pub enum Action {
     Put(Vec<u8>, Expiry),
     Delete,
+    Deadline(Option<u64>),
     Check,
     Field(Vec<u8>, Vec<u8>),
 }
@@ -104,7 +105,15 @@ impl Compare {
             return Err(Error::Arguments);
         };
         let version = Version::parse(key, raw)?;
-        let action = if cmd.eq_ignore_ascii_case(b"BR.CASDEL") {
+        let action = if cmd.eq_ignore_ascii_case(b"BR.CASTTL") {
+            match rest {
+                [opt] if opt.eq_ignore_ascii_case(b"PERSIST") => Action::Deadline(None),
+                [opt, ms] if opt.eq_ignore_ascii_case(b"PX") => {
+                    Action::Deadline(Some(duration(ms, false, false)?))
+                }
+                _ => return Err(Error::Arguments),
+            }
+        } else if cmd.eq_ignore_ascii_case(b"BR.CASDEL") {
             if !rest.is_empty() {
                 return Err(Error::Arguments);
             }

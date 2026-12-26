@@ -46,6 +46,11 @@ impl Plan<'_> {
         for term in &op.terms {
             let live = self.live_key(&term.name)?;
             matches &= term.version == self.version(&term.name, &live, cluster)?;
+            match term.action {
+                Action::Deadline(_) | Action::Delete if live.is_none() => matches = false,
+                Action::Deadline(None) if term.version.expires == 0 => matches = false,
+                _ => {}
+            }
             inputs.push(live);
         }
         if !matches {
@@ -84,11 +89,25 @@ impl Plan<'_> {
                     self.seal_root()?;
                 }
                 Action::Check => {}
-                Action::Delete => {
-                    if live.is_none() {
-                        return Ok(0);
+                Action::Delete => self.erase(name)?,
+                Action::Deadline(after) => {
+                    let expires = match after {
+                        None => 0,
+                        Some(ms) => {
+                            string::deadline(crate::protocol::Expiry::After(*ms), None, self.now)?
+                        }
+                    };
+                    match live.ok_or(Error::Corrupt)? {
+                        Live::String(mut record) => {
+                            record.expires = expires;
+                            self.replace_string(name, record)?;
+                        }
+                        Live::Collection(mut header) => {
+                            header.expires = expires;
+                            self.advance(name)?;
+                            self.publish(name, header)?;
+                        }
                     }
-                    self.erase(name)?;
                 }
             }
         }

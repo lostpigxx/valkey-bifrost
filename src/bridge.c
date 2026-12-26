@@ -164,7 +164,7 @@ int bf_register(void *ctx, int fd) {
                            "br.zcard", "br.zscore", "br.zmscore", "br.zrange", "br.zrank",
                            "br.zrevrank", "br.zcount", "br.zscan",
                            "br.llen", "br.lindex", "br.lrange", "br.lpos", NULL};
-    const char *writes[] = {"br.cas", "br.casdel", "br.hcas", "br.set", "br.incrby", "br.incr", "br.decr",
+    const char *writes[] = {"br.cas", "br.casdel", "br.casttl", "br.hcas", "br.set", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex",
                             "br.hset", "br.hsetnx", "br.hdel", "br.hincrby",
                             "br.sadd", "br.srem", "br.zadd", "br.zrem", "br.zincrby",

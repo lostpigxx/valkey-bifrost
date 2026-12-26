@@ -16,3 +16,4 @@ cargo test --locked --lib
 cargo build --locked --profile fault --features fault-injection
 export BIFROST_MODULE="$PWD/target/fault/libbifrost.$ext"
 python3 tests/p11_snapshot.py
+python3 tests/p12_lease.py

@@ -31,6 +31,7 @@ pub(in crate::storage) fn encode_compare(op: &Compare, reply: &Reply) -> Result<
             Action::Put(..) => b"BR.CAS",
             Action::Field(..) => b"BR.HCAS",
             Action::Delete => b"BR.CASDEL",
+            Action::Deadline(_) => b"BR.CASTTL",
             Action::Check => return Err(Error::Corrupt),
         });
     }
@@ -60,6 +61,11 @@ pub(in crate::storage) fn encode_compare(op: &Compare, reply: &Reply) -> Result<
                 arg(field);
                 arg(v);
             }
+            Action::Deadline(None) => arg(b"PERSIST"),
+            Action::Deadline(Some(ms)) => {
+                arg(b"PX");
+                arg(ms.to_string().as_bytes());
+            }
             Action::Delete | Action::Check => {}
         }
     }
@@ -85,7 +91,7 @@ pub(super) fn decode<'a>(pair: &[u8], mut body: &'a [u8]) -> Result<(Binding<'a>
     }
     let idx = match args.first().copied() {
         Some(b"BR.MCAS") => 2,
-        Some(b"BR.CAS" | b"BR.HCAS" | b"BR.CASDEL") => 1,
+        Some(b"BR.CAS" | b"BR.HCAS" | b"BR.CASDEL" | b"BR.CASTTL") => 1,
         _ => return Err(Error::Corrupt),
     };
     let slot = key_slot(args.get(idx).ok_or(Error::Corrupt)?);
@@ -98,7 +104,8 @@ pub(super) fn decode<'a>(pair: &[u8], mut body: &'a [u8]) -> Result<(Binding<'a>
     }
     if result == 1
         && op.terms.iter().any(|t| match t.action {
-            Action::Delete => t.version.kind == 0,
+            Action::Delete | Action::Deadline(Some(_)) => t.version.kind == 0,
+            Action::Deadline(None) => t.version.kind == 0 || t.version.expires == 0,
             Action::Put(..) => t.version.kind > 1,
             Action::Field(..) => !matches!(t.version.kind, 0 | 2),
             Action::Check => false,
