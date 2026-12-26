@@ -43,6 +43,7 @@ struct Config {
     write_batch: usize,
     point_cleanup: bool,
     write_adaptive: bool,
+    write_wait: Duration,
     limit: usize,
     deadline: Duration,
 }
@@ -62,6 +63,7 @@ impl Config {
             write_batch: MAX_BATCH,
             point_cleanup: true,
             write_adaptive: true,
+            write_wait: Duration::from_millis(1),
             limit: 256,
             deadline: Duration::from_secs(5),
         };
@@ -85,6 +87,9 @@ impl Config {
                 "owner" => cfg.owner.id = bounded(v, 1, u64::MAX)?,
                 "epoch" => cfg.owner.epoch = bounded(v, 1, u64::MAX)?,
                 "point_cleanup" => cfg.point_cleanup = bounded(v, 0, 1)? == 1,
+                "write_wait_us" => {
+                    cfg.write_wait = Duration::from_micros(bounded(v, 0, 120_000_000)?)
+                }
                 "write_adaptive" => cfg.write_adaptive = bounded(v, 0, 1)? == 1,
                 "write_batch" => cfg.write_batch = bounded(v, 1, MAX_BATCH)?,
                 "cache_entries" => cfg.cache_entries = bounded(v, 0, 4096)?,
@@ -170,7 +175,8 @@ impl Service {
                     .with_cache(cfg.cache_entries)
                     .with_point_cleanup(cfg.point_cleanup)
                     .with_write_batch(cfg.write_batch)
-                    .with_adaptive_writes(cfg.write_adaptive),
+                    .with_adaptive_writes(cfg.write_adaptive)
+                    .with_write_wait(cfg.write_wait),
             ),
             runtime,
             send: Sender {
@@ -384,6 +390,15 @@ mod tests {
         assert!(Config::parse(&[]).unwrap().point_cleanup);
         assert!(!Config::parse(&[b"point_cleanup=0"]).unwrap().point_cleanup);
         assert!(Config::parse(&[b"point_cleanup=2"]).is_none());
+        assert_eq!(
+            Config::parse(&[]).unwrap().write_wait,
+            Duration::from_millis(1)
+        );
+        assert!(Config::parse(&[b"write_wait_us=0"])
+            .unwrap()
+            .write_wait
+            .is_zero());
+        assert!(Config::parse(&[b"write_wait_us=120000001"]).is_none());
         assert!(Config::parse(&[]).unwrap().write_adaptive);
         assert!(
             !Config::parse(&[b"write_adaptive=0"])

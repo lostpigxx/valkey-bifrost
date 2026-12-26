@@ -1,20 +1,20 @@
-//! Cross-key group commit. Only lane heads can join. There is no timer or
-//! background worker: the first request drives the transaction to completion.
+//! Only lane heads can join. The first request drives the transaction.
+//! An admission deadline can relax the weight, never the hard concurrency cap.
 use super::*;
 use crate::group::Ticket;
 use std::sync::{
     atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     Mutex as StdMutex, Weak,
 };
-use std::time::Instant;
-use tokio::sync::{oneshot, Semaphore};
+use std::time::{Duration, Instant};
+use tokio::sync::{oneshot, Semaphore, SemaphorePermit};
 
 // The client can decode 16 previous 1 MiB values plus metadata and framing.
 // Limit new SET payloads to 64 KiB per batch.
 pub const MAX_BATCH: usize = 16;
 const MAX_SET: usize = 4096;
-// 24 units divide evenly into 4, 6 or 8 concurrent transactions. Acquire
-// all units atomically through the same FIFO semaphore, never in stages.
+// 24 units divide evenly into 4, 6 or 8 concurrent transactions.
+// Always reserve a hard slot before trying to acquire the full weight.
 const UNITS: u32 = 24;
 const MAX_PARALLEL: usize = 8;
 const INPUT_BYTES: usize = 64 * 1024;
@@ -63,11 +63,19 @@ struct Group {
 
 type Window = StdMutex<Option<Group>>;
 
+struct AdmissionPermits<'a> {
+    _hard: SemaphorePermit<'a>,
+    _weight: Option<SemaphorePermit<'a>>,
+}
+
 pub(super) struct Pool {
     limit: usize,
     adaptive: bool,
     active: AtomicUsize,
     wait_us: AtomicU64,
+    budget: Duration,
+    hard: Semaphore,
+    pub(super) relaxed: AtomicU64,
     slots: Semaphore,
     tail: StdMutex<Weak<Window>>,
     batches: AtomicU64,
@@ -85,6 +93,9 @@ impl Pool {
             adaptive: true,
             active: 0.into(),
             wait_us: 0.into(),
+            budget: Duration::from_millis(1),
+            hard: Semaphore::new(MAX_PARALLEL),
+            relaxed: 0.into(),
             slots: Semaphore::new(UNITS as usize),
             tail: StdMutex::default(),
             batches: 0.into(),
@@ -120,6 +131,37 @@ impl Pool {
                 }
             };
         (guard, plan)
+    }
+
+    fn try_admit(&self, units: u32) -> Option<AdmissionPermits<'_>> {
+        let hard = self.hard.try_acquire().ok()?;
+        let weight = self.slots.try_acquire_many(units).ok()?;
+        Some(AdmissionPermits {
+            _hard: hard,
+            _weight: Some(weight),
+        })
+    }
+
+    async fn admit(&self, units: u32, start: Instant) -> AdmissionPermits<'_> {
+        // Keep FIFO order at the hard limit, including after budget expiry.
+        // Only the weighted wait is cancellable. No transaction exists yet.
+        let hard = self.hard.acquire().await.unwrap();
+        let acquire = self.slots.acquire_many(units);
+        let weight = if self.adaptive && !self.budget.is_zero() {
+            match tokio::time::timeout_at((start + self.budget).into(), acquire).await {
+                Ok(permit) => Some(permit.unwrap()),
+                Err(_) => {
+                    self.relaxed.fetch_add(1, Relaxed);
+                    None
+                }
+            }
+        } else {
+            Some(acquire.await.unwrap())
+        };
+        AdmissionPermits {
+            _hard: hard,
+            _weight: weight,
+        }
     }
 
     fn observe_wait(&self, us: u64) {
@@ -172,6 +214,11 @@ impl Store {
         self
     }
 
+    pub(crate) fn with_write_wait(mut self, budget: Duration) -> Self {
+        self.cross.budget = budget;
+        self
+    }
+
     pub fn cross_stats(&self) -> (u64, u64, u64, u64) {
         let pool = &self.cross;
         (
@@ -201,7 +248,7 @@ impl Store {
         }
         // No backlog: spend a permit on a normal single-key transaction.
         let (_demand, plan) = pool.enter();
-        if let Ok(_permit) = pool.slots.try_acquire_many(plan.units) {
+        if let Some(_permit) = pool.try_admit(plan.units) {
             return self.write(client, req, meta, key, batch).await;
         }
 
@@ -215,7 +262,7 @@ impl Store {
         };
         if let Some(window) = pool.register(member, plan.cap) {
             let start = Instant::now();
-            let _permit = pool.slots.acquire_many(plan.units).await.unwrap();
+            let _permit = pool.admit(plan.units, start).await;
             let mut group = window.lock().unwrap().take().unwrap().members;
             let elapsed = start.elapsed();
             self.metrics.cross_wait.record(elapsed);
@@ -362,7 +409,6 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn request(slot: u16, op: Operation) -> Request {
         Request {
@@ -386,6 +432,51 @@ mod tests {
             Owner::default(),
         )
         .with_cache(32)
+    }
+
+    #[tokio::test]
+    async fn expired_weights_never_exceed_the_hard_limit() {
+        let pool = Pool::new(MAX_BATCH);
+        let mut active = Vec::new();
+        for _ in 0..4 {
+            active.push(pool.try_admit(6).unwrap());
+        }
+        let expired = Instant::now() - Duration::from_secs(1);
+        for _ in 4..MAX_PARALLEL {
+            assert!(pool.try_admit(6).is_none());
+            active.push(pool.admit(6, expired).await);
+        }
+        assert_eq!(pool.relaxed.load(Relaxed), 4);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), pool.admit(6, expired))
+                .await
+                .is_err()
+        );
+        assert!(pool.try_admit(3).is_none());
+        drop(active);
+        assert_eq!(pool.hard.available_permits(), MAX_PARALLEL);
+        assert_eq!(pool.slots.available_permits(), UNITS as usize);
+    }
+
+    #[tokio::test]
+    async fn cancellation_returns_reservations_and_disabled_budget_never_bypasses() {
+        for adaptive in [true, false] {
+            let mut pool = Pool::new(MAX_BATCH);
+            pool.adaptive = adaptive;
+            if adaptive {
+                pool.budget = Duration::ZERO;
+            }
+            let held = pool.slots.acquire_many(UNITS).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(5), pool.admit(3, Instant::now()))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(pool.hard.available_permits(), MAX_PARALLEL);
+            assert_eq!(pool.relaxed.load(Relaxed), 0);
+            drop(held);
+            assert!(pool.try_admit(3).is_some());
+        }
     }
 
     #[test]
