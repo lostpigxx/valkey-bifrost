@@ -10,6 +10,7 @@ pub enum Algebra {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetOp {
+    Move { dest: Vec<u8>, member: Vec<u8> },
     Calculate(Algebra, Vec<Vec<u8>>),
     Add(Vec<Vec<u8>>),
     Remove(Vec<Vec<u8>>),
@@ -44,6 +45,16 @@ fn source_keys(slot: u16, keys: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
 
 impl SetOp {
     pub(super) fn algebra(cmd: &[u8], slot: u16, args: &[&[u8]]) -> Result<Option<Self>> {
+        if cmd.eq_ignore_ascii_case(b"BR.SMOVE") {
+            let [_, dest, m] = args else {
+                return Err(Error::Arguments);
+            };
+            source_keys(slot, &args[..2])?;
+            return Ok(Some(Self::Move {
+                dest: dest.to_vec(),
+                member: member(m)?,
+            }));
+        }
         let op = if cmd.eq_ignore_ascii_case(b"BR.SUNION") {
             Algebra::Union
         } else if cmd.eq_ignore_ascii_case(b"BR.SINTER") {
@@ -75,6 +86,7 @@ impl SetOp {
 
     pub(crate) fn keys<'a>(&'a self, first: &'a [u8]) -> std::collections::BTreeSet<&'a [u8]> {
         match self {
+            Self::Move { dest, .. } => [first, dest.as_slice()].into_iter().collect(),
             Self::Calculate(_, keys) => keys.iter().map(Vec::as_slice).collect(),
             _ => [first].into_iter().collect(),
         }
@@ -113,13 +125,13 @@ impl SetOp {
     }
 
     pub(crate) fn is_read(&self) -> bool {
-        !matches!(self, Self::Add(_) | Self::Remove(_))
+        !matches!(self, Self::Add(_) | Self::Remove(_) | Self::Move { .. })
     }
 
     pub(crate) fn members(&self) -> &[Vec<u8>] {
         match self {
             Self::Add(v) | Self::Remove(v) | Self::Many(v) => v,
-            Self::Contains(m) => std::slice::from_ref(m),
+            Self::Contains(m) | Self::Move { member: m, .. } => std::slice::from_ref(m),
             _ => &[],
         }
     }

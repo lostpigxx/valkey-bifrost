@@ -25,3 +25,9 @@ BR.SMEMBERS 在 RESP2 返回数组，在 RESP3 返回集合。BR.SMISMEMBER 接�
 BR.SUNION、BR.SINTER、BR.SDIFF 接受 1～16 个同槽键。BR.SINTERCARD numkeys key ... [LIMIT n] 将实际键位置告知 Valkey，0 为不限制。单快照校验授权、整键期限和所有源对象的类型、计数、大小。按参数顺序计算差集，重复键不会在运算前丢失。只读并集最多包含 16 × 1024 个成员。
 
 本机 `python3 tests/p6_set.py` 双后端通过，包括 COMMAND GETKEYS、跨槽拒绝、缺失与错误类型、重复键、自身相减、LIMIT 和 60 次双成员修改期间的并集快照。
+
+## P6.4 同槽 SMOVE 原子转移与冲突隔离
+
+BR.SMOVE source destination member 同时占位两个本地队列并锁定全部相关记录。源不存在返回 0，源存在则校验目标类型。源有成员时返回 1，目标已含成员时只修改源，源与目标相同则只查询。两键同分区时累积 revision 以确定新代次。已有集合保留各自 TTL，新目标永久有效。
+
+本机 `python3 tests/p6_set.py` 双后端通过。12 路竞争只成功一次，48 次往返移动期间并集始终只有目标成员、交集始终为空。覆盖同分区碰撞、同键、满目标、错误类型和跨槽，拒绝转移后源成员仍存在。

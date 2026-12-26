@@ -35,6 +35,10 @@ def basic(c, port):
         assert c("BR.SADD", K, *range(i, i+16)) == 16
     assert c("BR.SADD", K, 1, "extra").startswith("-ERR")
     assert c("BR.SCARD", K) == 1024 and c("BR.SISMEMBER", K, "extra") == 0
+    assert c("BR.SADD", A, F) == 1
+    assert c("BR.SMOVE", A, K, F).startswith("-ERR")
+    assert c("BR.SISMEMBER", A, F) == 1 and c("BR.SISMEMBER", K, F) == 0
+    assert c("BR.DEL", A) == 1
     assert c("BR.SREM", K, 1) == c("BR.SADD", K, b"x"*1024) == 1
     assert c("BR.DEL", K) == 1
 
@@ -110,11 +114,65 @@ def algebra(c, port):
         list(pool.map(race, [True, False]))
 
 
+def collision():
+    def stripe(k):
+        n = 0xc5
+        for b in k:
+            n = ((n ^ b) * 0x93) & 255
+        return n
+    return next(k for i in range(5000) if stripe(k := A+str(i).encode()) == stripe(A))
+
+
+def move(c, port):
+    assert c("COMMAND", "GETKEYS", "BR.SMOVE", A, B, F) == [A, B]
+    assert c("BR.SMOVE", A, "other", F).startswith("-CROSSSLOT")
+    assert c("BR.SET", B, 9) == "OK" and c("BR.SMOVE", A, B, F) == 0
+    assert c("BR.SADD", A, F, "") == 2
+    assert c("BR.SMOVE", A, A, F) == 1 and c("BR.SMOVE", A, A, 8) == 0
+    assert c("BR.SMOVE", A, B, 8).startswith("-WRONGTYPE")
+    assert c("BR.SMOVE", A, B, F).startswith("-WRONGTYPE")
+    assert c("BR.DEL", B) == c("BR.SADD", B, F) == 1
+    assert c("BR.EXPIRE", B, 300) == 1
+    assert c("BR.SMOVE", A, B, F) == 1 and c("BR.SCARD", B) == 1
+    assert c("BR.SMOVE", A, B, "") == 1 and c("BR.TYPE", A) == "none"
+    assert c("BR.PTTL", B) > 0 and c("BR.DEL", B) == 1
+    assert c("BR.SADD", A, F) == 1
+    colliding = collision()
+    assert c("BR.SMOVE", A, colliding, F) == c("BR.SMOVE", colliding, A, F) == 1
+    start = Barrier(12, timeout=15)
+
+    def compete(i):
+        with Client(port) as peer:
+            start.wait()
+            return peer("BR.SMOVE", A, B, F)
+
+    with ThreadPoolExecutor(12) as pool:
+        assert sorted(pool.map(compete, range(12))) == [0]*11 + [1]
+    start = Barrier(2, timeout=15)
+
+    def race(write):
+        with Client(port) as peer:
+            start.wait()
+            for i in range(48):
+                if write:
+                    src, dst = (A, B) if i % 2 else (B, A)
+                    assert peer("BR.SMOVE", src, dst, F) == 1
+                else:
+                    assert peer("BR.SUNION", A, B) == [F]
+                    assert peer("BR.SINTERCARD", 2, A, B) == 0
+
+    with ThreadPoolExecutor(2) as pool:
+        list(pool.map(race, (True, False)))
+    assert c("BR.SCARD", A) == 0 and c("BR.SMEMBERS", B) == [F]
+    assert c("BR.DEL", B) == 1
+
+
 def check(backend):
     with valkey(backend, "cache_entries=32") as port, Client(port) as c:
         basic(c, port)
         enumeration(c, port)
         algebra(c, port)
+        move(c, port)
         print("Set checks passed", backend, flush=True)
 
 

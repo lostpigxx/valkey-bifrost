@@ -118,7 +118,8 @@ int bf_register(void *ctx, int fd) {
     for (int i = 0; algebra[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, algebra[i], command, "readonly blocking deny-script", 1, -1, 1))
             return VALKEYMODULE_ERR;
-    return ValkeyModule_CreateCommand(ctx, "br.sintercard", intercard,
+    return ValkeyModule_CreateCommand(ctx, "br.smove", command, write, 1, 2, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.sintercard", intercard,
                                        "readonly blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.mget", command, "readonly blocking deny-script", 1, -1, 1)
         || ValkeyModule_CreateCommand(ctx, "br.mset", command, write, 1, -1, 2)

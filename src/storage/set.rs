@@ -192,9 +192,26 @@ impl<'a> Plan<'a> {
         Ok(result)
     }
 
+    fn move_member(&mut self, src: &[u8], dest: &[u8], member: &Vec<u8>) -> Result<i64> {
+        let Some(h) = self.live(src)? else {
+            return Ok(0);
+        };
+        self.live(dest)?;
+        if !present(self.view, &member_key(self.slot, src, h.generation, member))? {
+            return Ok(0);
+        }
+        if src != dest {
+            let one = std::slice::from_ref(member);
+            self.edit(src, one, false)?;
+            self.edit(dest, one, true)?;
+        }
+        Ok(1)
+    }
+
     fn evaluate(mut self, req: &Request, op: &SetOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
         let reply = match op {
+            SetOp::Move { dest, member } => Reply::Number(self.move_member(name, dest, member)?),
             SetOp::Calculate(op, keys) => {
                 let members = self.calculate(op, keys)?;
                 if let Algebra::Count(limit) = op {
@@ -355,6 +372,11 @@ impl Store {
                             .checked_add(1)
                             .ok_or(Error::Overflow)?;
                         keys.insert(member_key(slot, name, next, m));
+                        // Removing the source can advance the destination's
+                        // stripe before creating a new destination.
+                        if matches!(op,SetOp::Move{dest,..} if name==dest && name!=req.key && stripe(name)==stripe(&req.key)) {
+                            keys.insert(member_key(slot,name,next.checked_add(1).ok_or(Error::Overflow)?,m));
+                        }
                     }
                 }
             }
