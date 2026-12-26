@@ -23,6 +23,10 @@ def basic(c, port):
         assert c("BR.ZADD", K, *(n for m in range(i, i+16) for n in (i, m))) == 16
     assert c("BR.ZADD", K, 2, 0, 1, "new").startswith("-ERR")
     assert c("BR.ZCARD", K) == 1024 and c("BR.ZMSCORE", K, 0, "new") == [b"0", None]
+    assert c("BR.ZADD", B, 2, "new") == 1 and c("BR.PEXPIRE", B, 60000) == 1
+    assert c("BR.ZUNIONSTORE", B, 2, K, B).startswith("-ERR")
+    assert c("BR.ZRANGE", B, 0, -1, "WITHSCORES") == [b"new", b"2"] and c("BR.PTTL", B) > 0
+    assert c("BR.DEL", B) == 1
     assert c("BR.DEL", K) == 1
 
 
@@ -57,6 +61,8 @@ def options(c, port):
     assert c("BR.ZSCORE", K, F) == b"1"
     assert add("+inf", F) == 0 and add("INCR", "-inf", F).startswith("-ERR")
     assert c("BR.ZSCORE", K, F) == b"inf"
+    assert c("BR.ZUNION", 1, K, "WEIGHTS", 0, "WITHSCORES") == [b"", b"0", F, b"0"]
+    assert c("BR.ZUNION", 2, K, K, "WEIGHTS", -1, 1, "WITHSCORES") == [b"", b"0", F, b"0"]
     assert c("BR.DEL", K) == 1
 
 def ranges(c, port):
@@ -215,5 +221,13 @@ def lifetime(c, port):
     assert c("BR.MGET", K, A) == [b"s", b"t"]
     assert c("BR.DEL", K) == c("BR.DEL", A) == 1
 
+def pipeline(c, port):
+    from module import encode
+    ops = (("ZADD", K, 1, F), ("ZINCRBY", K, 1, F), ("ZSCORE", K, F),
+           ("ZUNIONSTORE", K, 2, K, K), ("ZRANGE", K, 0, -1, "WITHSCORES"),
+           ("ZREM", K, F), ("ZCARD", K))
+    c.conn.sendall(b"".join(encode("BR."+cmd, *args) for cmd, *args in ops * 10))
+    assert [c.read() for _ in ops * 10] == [1, b"2", b"2", 1, [F, b"4"], 1, 0] * 10
+
 if __name__ == "__main__":
-    run(basic, options, ranges, increments, scan_trim, algebra, lifetime)
+    run(basic, options, ranges, increments, scan_trim, algebra, lifetime, pipeline)

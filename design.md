@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md) 与 [Phase 6 Set 与同槽事务](phase6.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md) 与 [Phase 7 有序集合](phase7.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -22,6 +22,10 @@
 | P6.3～P6.5 集合事务 | 同一快照计算，原子转移和覆盖，输出补锁后重新判定 TTL | [并发历史](tests/p6_history.py)、[锁后复查](tests/p6_lifecycle.py) |
 | P6.6～P6.7 生命周期 | 清理不能误删新代，转移结果可跨交接和恢复查询 | [恢复演练](tests/p6_restore.py) |
 | P6.8 正确性回归 | 对照原生 Valkey，在真实故障下检查成员守恒与结果一致 | [本地入口](tests/phase6.sh)、[故障测试](tests/p6_faults.py) |
+| P7.0～P7.3 有序集合 | 分数编码单调，同分成员按原始字节排序，条件和批量更新保持两种索引一致 | [编码](src/protocol/score.rs)、[命令与原生对照](tests/p7_zset.py) |
+| P7.4～P7.6 回执与集合运算 | 原子保存 ZINCRBY 结果，区间删除和同槽 STORE 在锁后当前读上计算 | [并发历史](tests/p7_history.py)、[故障矩阵](tests/p7_faults.py) |
+| P7.7～P7.8 生命周期和检查 | 迟到填充不覆盖新值，回收不越代，单槽只读检查与混合归档共用校验器 | [过期与缓存](tests/p7_lifecycle.py)、[恢复演练](tests/p7_restore.py) |
+| P7.9 正确性回归 | 原生差分、崩溃后独立写入、真实跨 Region 与选主 | [本地入口](tests/phase7.sh)、[差分](tests/p7_diff.py)、[崩溃续写](tests/p7_recovery.py) |
 
 ## 历史原型范围
 

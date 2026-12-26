@@ -43,6 +43,18 @@ def check(pd, c):
     assert ctl(*args) == "slot=903 data_deleted=1 receipts_deleted=0 fields_deleted=4"
     assert ctl(*args) == "slot=903 data_deleted=0 receipts_deleted=0"
     assert c("BR.ZADD", A, 8, F) == 1 and c("BR.ZSCORE", A, F) == b"8"
+    # Disconnect at a confirmed admission point. Query independently,
+    # without replaying the command while its outcome is still unknown.
+    from receipts import token
+    rid = token(120000)
+    cmd = ("BR.ZINCRBY", A, ".25", F, "ID", rid)
+    with blocked(pd, "staged", cmd) as (gate, _, lost):
+        lost.file.close()
+        lost.conn.close()
+        assert c("BR.RESULT", A, rid) is None
+        gate.resume()
+        wait(lambda: c("BR.RESULT", A, rid) == b"8.25")
+    assert c(*cmd) == c("BR.ZSCORE", A, F) == b"8.25"
     ctl(pd, 903, 1, 1, 7)
     assert c("BR.ZSCORE", A, F).startswith("-FENCED")
     assert c("BR.ZADD", A, 9, F).startswith("-FENCED")
