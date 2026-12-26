@@ -2,7 +2,7 @@
 use bifrost::{storage::Store, Owner};
 use std::{env, process::ExitCode, time::Duration};
 
-const USAGE: &str = "usage: bifrost-ctl PD[,PD...] SLOT [EXPECTED_OWNER EXPECTED_EPOCH NEW_OWNER]";
+const USAGE: &str = "usage: bifrost-ctl PD[,PD...] SLOT [EXPECTED_OWNER EXPECTED_EPOCH NEW_OWNER | sweep OWNER EPOCH]";
 
 fn owner_number(s: &str) -> Result<u64, &'static str> {
     s.parse().ok().filter(|n| *n > 0).ok_or(USAGE)
@@ -21,6 +21,18 @@ async fn run() -> Result<(), &'static str> {
     let endpoints = pd.split(',').map(str::to_owned).collect();
     let state = match rest {
         [] => Store::tikv(endpoints, Owner::default()).status(slot).await,
+        [action, id, epoch] if action == "sweep" => {
+            let store = Store::tikv(
+                endpoints,
+                Owner {
+                    id: owner_number(id)?,
+                    epoch: owner_number(epoch)?,
+                },
+            );
+            let (data, receipts) = store.sweep(slot).await.map_err(|e| e.message())?;
+            println!("slot={slot} data_deleted={data} receipts_deleted={receipts}");
+            return Ok(());
+        }
         [id, epoch, next] => {
             let owner = Owner {
                 id: owner_number(id)?,
@@ -42,10 +54,19 @@ async fn run() -> Result<(), &'static str> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match tokio::time::timeout(Duration::from_secs(10), run()).await {
+    match tokio::time::timeout(
+        Duration::from_secs(if env::args().nth(3).as_deref() == Some("sweep") {
+            300
+        } else {
+            10
+        }),
+        run(),
+    )
+    .await
+    {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(e)) => eprintln!("{e}"),
-        Err(_) => eprintln!("UNKNOWN handoff outcome, inspect the slot before retrying"),
+        Err(_) => eprintln!("UNKNOWN control operation outcome, inspect the slot before retrying"),
     }
     ExitCode::FAILURE
 }

@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod cross;
 mod metrics;
 mod receipt;
+mod sweep;
 pub use cross::MAX_BATCH;
 use metrics::Metrics;
 use std::sync::atomic::Ordering::Relaxed;
@@ -399,15 +400,7 @@ impl Store {
         let staged = async {
             // A snapshot get here could predate the transaction that just released the slot.
             let mut changes = Vec::with_capacity(3);
-            let mut state = match values.remove(&meta) {
-                Some(raw) => State::decode(Some(raw))?,
-                None => {
-                    let root = slot_key(req.slot);
-                    let state = State::root(values.remove(&root))?;
-                    changes.push(Mutation::Put(root.into(), state.encode_root()));
-                    state
-                }
-            };
+            let mut state = locked_state(req.slot, &meta, &mut values, &mut changes)?;
             state.check(self.owner)?;
             let raw = values.remove(&key);
             let receipt = receipt::write_key(&req);
@@ -453,6 +446,21 @@ impl Store {
         }
         result
     }
+}
+
+fn locked_state(
+    slot: u16,
+    meta: &[u8],
+    values: &mut Map,
+    changes: &mut Vec<Mutation>,
+) -> Result<State> {
+    if let Some(raw) = values.remove(meta) {
+        return State::decode(Some(raw));
+    }
+    let root = slot_key(slot);
+    let state = State::root(values.remove(&root))?;
+    changes.push(Mutation::Put(root.into(), state.encode_root()));
+    Ok(state)
 }
 
 async fn begin(client: &TransactionClient) -> Result<Transaction> {

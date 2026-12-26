@@ -30,3 +30,15 @@ valkey-cli -p 16379 BR.RESULT '{demo}counter' "$id"
 记录键为 `03 | slot:u16 | key_len:u16 | key | deadline_ms:u64 | nonce`，值为大端 `delta:i64 | result:i64`。带 ID 的递增独占本地队首，按分区、数据、必要的根、结果记录加悲观锁。新结果和数据、版本同事务写入，预写检查与提交确认沿用原路径。重复命中回滚只释放锁，不推进版本。查询绕过业务缓存。内存后端在进程退出时丢失结果。
 
 验收通过。执行 `python3 tests/receipts.py`（内存与切分 TiKV）验证 16 路同 ID 竞争、参数冲突、空查询、时限、断连和 Valkey 重启。执行 `python3 tests/stack.py --split cargo test --locked receipt_recovers -- --ignored`，真实提交后测试钩子丢弃确认，得到 UNKNOWN；查询和交接后重复请求均返回 3，版本仍为 1。未模拟真实 RPC 丢包和超过一天的时钟漂移。
+
+## P3.2 到期与按槽回收
+
+数据到期时间为 0 表示永久，`now >= expires` 时逻辑不可见。物理回收由运维方按需或定期调用。例如清理 1/1 持有的 903 槽
+
+```sh
+target/release/bifrost-ctl 127.0.0.1:2379 903 sweep 1 1
+```
+
+工具用同一个 PD 快照分页扫描 02、03 两个前缀，每页最多 8 条。逐条对过期候选的分区与目标做悲观当前读，必要时锁根，校验 owner/epoch、原始字节完全相同及锁后 PD 时间。续期、覆盖、已删除均跳过。清除数据和推进分区版本原子提交，过期结果记录独立删除，无须改变业务缓存版本。每条单独确认，输出 data_deleted 和 receipts_deleted。中止、超时或失权时可能部分完成，先检查授权和现状，下一次扫描重新判定。没有后台常驻线程，未运行清理的槽会持续占用存储，内存后端只做逻辑过期。
+
+验收通过。`python3 tests/sweep.py` 切分 Region，20 个相互前缀重叠的键中删除 18 个和 1 个过期结果，续期值、永久空值及未过期结果都在，第二遍删除 0 条。过期 ID 仍拒绝重发。`python3 tests/stack.py --split cargo test --locked stale_cleanup -- --ignored` 验证清理等锁期间发生覆盖，锁释放后保留新值及其版本，交接后拒绝旧进程清理。相等边界见 `cargo test --locked layout_and_deadlines`。未模拟长扫描跨 TiKV GC 安全点或进程恰在清理提交时崩溃。
