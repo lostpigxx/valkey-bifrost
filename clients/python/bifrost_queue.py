@@ -239,10 +239,15 @@ class Queue:
         raw, _ = self.client.read("BR.GETV", self._operation_key(operation_id))
         return None if raw is None else business.decode(operation_id, raw)
 
-    def complete(self, lease, *, operation_id, changes=(), result=b""):
+    @property
+    def outbox(self):
+        from bifrost_outbox import Outbox
+        return Outbox(self)
+
+    def complete(self, lease, *, operation_id, changes=(), result=b"", events=()):
         if lease.queue != self.name:
             raise LostLease(lease.job)
-        outcome = business.Completion(operation_id, lease.job, result, tuple(changes))
+        outcome = business.Completion(operation_id, lease.job, result, tuple(changes), tuple(events))
         data = business.encode(outcome)
         key = self._operation_key(operation_id)
 
@@ -258,6 +263,8 @@ class Queue:
         try:
             terms = self._finish_terms(lease, result, outcome.changes)
             terms.append((key, version, "SET", data))
+            if outcome.events:
+                terms.extend(self.outbox.stage(outcome))
             applied = self.client.applyv(*terms, label=b"complete:"+operation_id)
             if applied.applied:
                 return outcome

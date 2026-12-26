@@ -106,11 +106,18 @@ class InvalidRecord(Exception):
 
 
 @dataclass(frozen=True)
+class Event:
+    topic: bytes
+    payload: bytes
+
+
+@dataclass(frozen=True)
 class Completion:
     operation_id: bytes
     job: bytes
     result: bytes
     changes: tuple
+    events: tuple[Event, ...] = ()
 
 
 def _wire(change):
@@ -141,19 +148,28 @@ def _change(row):
 
 def encode(completion):
     c = completion
-    if not binary(c.operation_id, 128) or not binary(c.job, 128) or len(c.changes) > 6:
+    if not binary(c.operation_id, 128) or not binary(c.job, 128) or len(c.changes)+2*len(c.events) > 6:
         raise ValueError("invalid identity or too many actions")
     validate(c.changes)
     row = ["B16", c.operation_id.hex(), c.job.hex(), binary(c.result).hex(),
            [_wire(change) for change in c.changes]]
+    if c.events:
+        events = []
+        for event in c.events:
+            if type(event) is not Event or not binary(event.topic, 128):
+                raise ValueError("invalid event")
+            events.append([event.topic.hex(), binary(event.payload).hex()])
+        row.append(events)
     return binary(json.dumps(row, separators=(",", ":")).encode("ascii"))
 
 
 def decode(operation_id, raw):
     try:
-        _, name, job, result, rows = json.loads(raw)
+        _, name, job, result, rows, *rest = json.loads(raw)
+        events = tuple(Event(bytes.fromhex(t), bytes.fromhex(p))
+                       for t, p in (rest[0] if rest else []))
         c = Completion(bytes.fromhex(name), bytes.fromhex(job), bytes.fromhex(result),
-                       tuple(map(_change, rows)))
+                       tuple(map(_change, rows)), events)
         if operation_id != c.operation_id or encode(c) != raw:
             raise ValueError("noncanonical record")
         return c
