@@ -224,6 +224,10 @@ fn change(
     h.count = count as u32;
     h.bytes = bytes as u32;
     state.revision = next.ok_or(Error::Overflow)?;
+    changes.insert(
+        stamp::key(&data_key(req.slot, &req.key)),
+        Some(state.revision.to_be_bytes().to_vec()),
+    );
     changes.insert(stripe_key(req.slot, stripe(&req.key)), Some(state.encode()));
     changes.insert(
         data_key(req.slot, &req.key),

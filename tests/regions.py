@@ -53,7 +53,7 @@ def check(pd):
         before = c.stats()
         assert before["bifrost_commit_1pc"] == 2
         assert before["bifrost_commit_2pc"] == 0
-        assert before["bifrost_reused_locks"] == 5
+        assert before["bifrost_reused_locks"] == 7  # root + 2 * (stripe, data, per-key stamp)
         separated = split(pd)
         for i in range(2, 52):
             assert c("BR.INCRBY", key, 1) == i

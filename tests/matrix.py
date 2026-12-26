@@ -83,7 +83,7 @@ def trial(ctrl, port, case, backend, index, scale, split=False):
         assert diff["txn_stage_calls"] == diff["txn_commit_calls"] == committed, diff
         assert diff["txn_prewrite_calls"] == committed, diff
         assert diff["commit_unconfirmed"] == diff["unknown"] == diff["rollback_failed"] == 0, diff
-        assert diff["reused_locks"] == 2 * (result["write"]["n"] - diff["grouped"]), diff
+        assert diff["reused_locks"] == 3 * (result["write"]["n"] - diff["grouped"]), diff
         if split:
             assert diff["commit_2pc"] == committed, diff
             assert diff["prewrite_responses"] >= 2 * committed, diff

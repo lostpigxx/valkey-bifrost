@@ -344,11 +344,11 @@ impl Store {
     async fn commit_group(&self, client: &TransactionClient, group: &[Member]) -> Result<Decision> {
         let mut keys: Vec<_> = group
             .iter()
-            .flat_map(|m| [m.meta.clone(), m.key.clone()])
+            .flat_map(|m| [m.meta.clone(), m.key.clone(), stamp::key(&m.key)])
             .collect();
         keys.sort_unstable();
         keys.dedup();
-        if keys.len() != 2 * group.len() {
+        if keys.len() != 3 * group.len() {
             return Ok(Decision::Split);
         }
         let metrics = &self.metrics;
@@ -381,7 +381,7 @@ impl Store {
             Ok(ts) => ts.physical as u64,
             Err(e) => return finish(metrics, tx, Err(unavailable(e))).await,
         };
-        let mut mutations = Vec::with_capacity(group.len() * 2);
+        let mut mutations = Vec::with_capacity(group.len() * 3);
         let mut replies = Vec::with_capacity(group.len());
         for m in group {
             // All stripes and data keys are distinct and already locked.
@@ -391,11 +391,12 @@ impl Store {
                 .map(|(state, value, reply)| {
                     mutations.push(Mutation::Put(m.meta.clone().into(), state.encode()));
                     mutations.push(Mutation::Put(m.key.clone().into(), value));
+                    mutations.push(stamp::put(&m.key, state));
                     reply
                 });
             replies.push(reply);
         }
-        let valid = mutations.len() / 2;
+        let valid = mutations.len() / 3;
         self.cross
             .isolated
             .fetch_add((group.len() - valid) as u64, Relaxed);
@@ -438,6 +439,7 @@ impl Store {
     ) -> Result<(State, Vec<u8>, Reply)> {
         let raw = current.remove(&member.meta).ok_or(Error::Unavailable)?;
         let mut state = State::decode(Some(raw))?;
+        stamp::revision(current.get(&stamp::key(&member.key)), state)?;
         state.check(self.owner)?;
         let old = current
             .remove(&member.key)

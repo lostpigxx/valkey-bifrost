@@ -203,7 +203,7 @@ impl Plan<'_> {
         };
         if let Some((key, op)) = save {
             if !self.changes.contains_key(&data_key(req.slot, &req.key)) {
-                self.advance(&req.key)?;
+                self.advance_meta(&req.key)?;
             }
             self.changes
                 .insert(key, Some(receipt::encode_keys(op, &reply)?));

@@ -237,7 +237,7 @@ impl Plan<'_> {
                     // Even a zero result must be durable: a later retry must
                     // not move a member added after the first request.
                     if self.changes.is_empty() {
-                        self.advance(name)?;
+                        self.advance_meta(name)?;
                     }
                     self.changes
                         .insert(key, Some(receipt::encode_move(dest, member, result)));

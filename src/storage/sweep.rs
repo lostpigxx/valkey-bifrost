@@ -153,6 +153,7 @@ impl Store {
                     state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
                     vec![
                         Mutation::Put(meta.into(), state.encode()),
+                        stamp::put(&data, state),
                         Mutation::Delete(data.into()),
                         Mutation::Delete(head.into()),
                     ]
@@ -208,6 +209,7 @@ impl Store {
             }
             if key[0] == 2 {
                 state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
+                changes.push(stamp::put(&key, state));
                 changes.push(Mutation::Put(meta.into(), state.encode()));
             }
             changes.push(Mutation::Delete(key.into()));

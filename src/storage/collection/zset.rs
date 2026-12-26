@@ -223,7 +223,7 @@ impl Plan<'_> {
                     // A new receipt is a durable change even when rounding
                     // or a zero delta leaves both index rows unchanged.
                     if self.changes.is_empty() {
-                        self.advance(name)?;
+                        self.advance_meta(name)?;
                     }
                     self.changes.insert(
                         receipt::key(req.slot, name, id),

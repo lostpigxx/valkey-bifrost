@@ -15,6 +15,7 @@ mod hash;
 mod metrics;
 mod object;
 mod receipt;
+mod stamp;
 mod string;
 mod sweep;
 pub use cross::MAX_BATCH;
@@ -351,6 +352,7 @@ impl Store {
                     object::discard_fields(&mut db, req.slot, &req.key);
                 }
             }
+            db.insert(stamp::key(&key), state.revision.to_be_bytes().to_vec());
             db.insert(meta, state.encode());
             match changes.value {
                 Some(v) => {
@@ -465,6 +467,7 @@ impl Store {
             let mut changes = Vec::with_capacity(3);
             let mut state = locked_state(req.slot, &meta, &mut values, &mut changes)?;
             state.check(self.owner)?;
+            stamp::revision(values.get(&stamp::key(&key)), state)?;
             let raw = values.remove(&key);
             if let Operation::Hash(op) = &req.op {
                 let (reply, updates) = hash::write(client, &mut tx, &req, op, state, raw).await?;
@@ -524,6 +527,7 @@ impl Store {
                     receipt::encode(delta, &result.replies[0])?,
                 ));
             }
+            changes.push(stamp::put(&key, state));
             let data = match result.value {
                 Some(v) => Mutation::Put(key.into(), v),
                 None => Mutation::Delete(key.into()),
@@ -707,6 +711,14 @@ async fn lock_set(
                         current
                     }
                 };
+                let versions: Vec<_> = match &targets {
+                    Targets::Single(_, key) if key.first() == Some(&2) => vec![stamp::key(key)],
+                    Targets::Many(_, keys) => keys.iter().map(|k| stamp::key(k)).collect(),
+                    _ => vec![],
+                };
+                if !versions.is_empty() {
+                    values.extend(by_key(tx.batch_get_for_update(versions).await?));
+                }
                 // Acquire the root after stripes, including during handoff.
                 if !matches!(targets, Targets::Single(meta,_) if values.contains_key(meta)) {
                     let root = slot_key(slot);

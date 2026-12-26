@@ -56,6 +56,16 @@ impl<'a> Plan<'a> {
     // Two distinct keys can share a stripe. Never overwrite a previous
     // advance in this plan with the revision from the original view.
     fn advance(&mut self, name: &[u8]) -> Result<u64> {
+        let data = data_key(self.slot, name);
+        let k = stamp::key(&data);
+        stamp::revision(self.view.get(&k), self.state(name)?)?;
+        let revision = self.advance_meta(name)?;
+        self.changes
+            .insert(k, Some(revision.to_be_bytes().to_vec()));
+        Ok(revision)
+    }
+
+    fn advance_meta(&mut self, name: &[u8]) -> Result<u64> {
         let meta = stripe_key(self.slot, stripe(name));
         let mut state = match self.changes.get(&meta) {
             Some(bytes) => State::decode(bytes.clone())?,

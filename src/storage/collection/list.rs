@@ -258,7 +258,7 @@ impl Plan<'_> {
         self.save_list(name, header, &old, &items)?;
         if let Some(k) = receipt_key {
             if self.changes.is_empty() {
-                self.advance(name)?;
+                self.advance_meta(name)?;
             }
             self.changes
                 .insert(k, Some(receipt::encode_list(op, &reply)?));
