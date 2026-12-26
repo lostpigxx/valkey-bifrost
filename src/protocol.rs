@@ -3,7 +3,9 @@ mod hash;
 mod score;
 pub use score::Score;
 mod set;
+mod zset;
 pub use set::{Algebra, SetOp};
+pub use zset::ZOp;
 mod scan;
 pub use hash::{HashOp, MAX_FIELD};
 pub use scan::Scan;
@@ -62,6 +64,8 @@ impl Error {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
+    Score(Option<Score>),
+    Scores(Vec<Option<Score>>),
     Type(&'static str),
     Ok,
     Value(Option<Vec<u8>>),
@@ -77,6 +81,7 @@ pub enum Reply {
 pub enum Operation {
     Hash(HashOp),
     Members(SetOp),
+    Sorted(ZOp),
     Type,
     Get,
     MGet(Vec<Vec<u8>>),
@@ -331,6 +336,12 @@ impl Request {
         let op = match tail {
             _ if cmd
                 .get(..4)
+                .is_some_and(|s| s.eq_ignore_ascii_case(b"BR.Z")) =>
+            {
+                Operation::Sorted(ZOp::parse(cmd, tail)?)
+            }
+            _ if cmd
+                .get(..4)
                 .is_some_and(|s| s.eq_ignore_ascii_case(b"BR.H")) =>
             {
                 Operation::Hash(HashOp::parse(cmd, tail)?)
@@ -394,6 +405,9 @@ impl Request {
     }
 
     pub fn is_read(&self) -> bool {
+        if let Operation::Sorted(op) = &self.op {
+            return op.is_read();
+        }
         if let Operation::Members(op) = &self.op {
             return op.is_read();
         }

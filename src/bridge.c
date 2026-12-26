@@ -10,7 +10,7 @@ extern void bf_metrics(void *);
 static unsigned long long disconnected, timed_out;
 
 static int submit(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc, int first) {
-    if (argc < 2 || argc > 34) return ValkeyModule_WrongArity(ctx);
+    if (argc < 2 || argc > 48) return ValkeyModule_WrongArity(ctx);
     if (ValkeyModule_GetSelectedDb(ctx) != 0)
         return ValkeyModule_ReplyWithError(ctx, "ERR only DB 0 is supported");
     int flags = ValkeyModule_GetContextFlags(ctx);
@@ -103,11 +103,12 @@ int bf_register(void *ctx, int fd) {
     const char *reads[] = {"br.get", "br.result", "br.exists", "br.ttl", "br.pttl", "br.type",
                            "br.hget", "br.hexists", "br.hlen", "br.hstrlen", "br.hmget",
                            "br.hgetall", "br.hkeys", "br.hvals", "br.hscan",
-                           "br.sismember", "br.scard", "br.smembers", "br.smismember", "br.sscan", NULL};
+                           "br.sismember", "br.scard", "br.smembers", "br.smismember", "br.sscan",
+                           "br.zcard", "br.zscore", "br.zmscore", NULL};
     const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex",
                             "br.hset", "br.hsetnx", "br.hdel", "br.hincrby",
-                            "br.sadd", "br.srem", NULL};
+                            "br.sadd", "br.srem", "br.zadd", "br.zrem", NULL};
     for (int i = 0; reads[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, reads[i], command, "readonly blocking deny-script", 1, 1, 1))
             return VALKEYMODULE_ERR;
@@ -140,6 +141,7 @@ int bf_error(void *ctx, const char *s) { return ValkeyModule_ReplyWithError(ctx,
 int bf_ok(void *ctx) { return ValkeyModule_ReplyWithSimpleString(ctx, "OK"); }
 int bf_type(void *ctx, const char *s) { return ValkeyModule_ReplyWithSimpleString(ctx, s); }
 int bf_null(void *ctx) { return ValkeyModule_ReplyWithNull(ctx); }
+int bf_score(void *ctx, double n) { return ValkeyModule_ReplyWithDouble(ctx, n); }
 int bf_number(void *ctx, long long n) { return ValkeyModule_ReplyWithLongLong(ctx, n); }
 int bf_bytes(void *ctx, const char *s, size_t len) { return ValkeyModule_ReplyWithStringBuffer(ctx, s, len); }
 int bf_array(void *ctx, long long len) { return ValkeyModule_ReplyWithArray(ctx, len); }

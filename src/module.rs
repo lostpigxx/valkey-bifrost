@@ -33,6 +33,7 @@ unsafe extern "C" {
     fn bf_set(ctx: Ptr, len: i64) -> c_int;
     fn bf_map(ctx: Ptr, len: i64) -> c_int;
     fn bf_null(ctx: Ptr) -> c_int;
+    fn bf_score(ctx: Ptr, n: f64) -> c_int;
     fn bf_number(ctx: Ptr, n: i64) -> c_int;
     fn bf_bytes(ctx: Ptr, bytes: *const u8, len: usize) -> c_int;
     fn bf_metric(ctx: Ptr, name: *const c_char, value: u64);
@@ -348,6 +349,18 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 for item in items {
                     match item {
                         Some(v) => bf_bytes(ctx, v.as_ptr().cast(), v.len()),
+                        None => bf_null(ctx),
+                    };
+                }
+                rc
+            }
+            Ok(Reply::Score(None)) => bf_null(ctx),
+            Ok(Reply::Score(Some(n))) => bf_score(ctx, n.value()),
+            Ok(Reply::Scores(items)) => {
+                let rc = bf_array(ctx, items.len() as i64);
+                for item in items {
+                    match item {
+                        Some(n) => bf_score(ctx, n.value()),
                         None => bf_null(ctx),
                     };
                 }

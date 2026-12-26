@@ -9,13 +9,13 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 mod archive;
 pub use archive::{Archive, MAX_ARCHIVE_BYTES};
+mod collection;
 mod cross;
 mod hash;
 mod metrics;
 mod multi;
 mod object;
 mod receipt;
-mod set;
 mod string;
 mod sweep;
 pub use cross::MAX_BATCH;
@@ -254,6 +254,7 @@ impl Store {
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         match &req.op {
+            Operation::Sorted(op) => return self.sorted(&req, op).await,
             Operation::Members(op) => return self.members(&req, op).await,
             Operation::MGet(keys) => return self.mget(req.slot, keys).await,
             Operation::MSet(pairs) => return self.mset(&req, pairs).await,

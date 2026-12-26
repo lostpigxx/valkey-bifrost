@@ -1,0 +1,175 @@
+//! Each active member has exactly one score and one reverse entry.
+use super::*;
+use crate::protocol::{Score, MAX_FIELD};
+use std::collections::BTreeMap;
+
+type Scores = BTreeMap<Vec<u8>, Score>;
+
+impl Plan<'_> {
+    fn zheader(&self, name: &[u8]) -> Result<Option<Header>> {
+        match self.header(name)? {
+            Some(h) if !h.live(self.now) => Ok(None),
+            Some(h) if h.kind == Kind::ZSet => Ok(Some(h)),
+            Some(_) => Err(Error::WrongType),
+            None => {
+                if let Some(raw) = self.view.get(&data_key(self.slot, name)) {
+                    if Record::decode(raw.clone())?.live(self.now) {
+                        return Err(Error::WrongType);
+                    }
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    fn scores(&self, name: &[u8], header: Option<Header>) -> Result<Scores> {
+        let mut scores = Scores::new();
+        let Some(h) = header else { return Ok(scores) };
+        let prefix = object::prefix(self.slot, name, h.generation);
+        let order = object::order_range(self.slot, name, h.generation).start;
+        let mut bytes = 0;
+        let mut reverse = 0;
+        for (k, v) in self.view {
+            if let Some(member) = k.strip_prefix(prefix.as_slice()) {
+                if member.len() > MAX_FIELD {
+                    return Err(Error::Corrupt);
+                }
+                let score = Score::decode(v)?;
+                let index = object::order_key(self.slot, name, h.generation, score, member);
+                if self.view.get(&index).map(Vec::as_slice) != Some(&[]) {
+                    return Err(Error::Corrupt);
+                }
+                bytes += member.len() + 8;
+                scores.insert(member.to_vec(), score);
+            } else if k.starts_with(&order) {
+                reverse += 1;
+            }
+        }
+        if bytes != h.bytes as usize || scores.len() != h.count as usize || reverse != scores.len()
+        {
+            return Err(Error::Corrupt);
+        }
+        Ok(scores)
+    }
+
+    fn update_scores(
+        &mut self,
+        name: &[u8],
+        header: Option<Header>,
+        before: &Scores,
+        after: &Scores,
+    ) -> Result<()> {
+        if before == after {
+            return Ok(());
+        }
+        let rev = self.advance(name)?;
+        let generation = header.map_or(rev, |h| h.generation);
+        let index = |m: &[u8], s| object::order_key(self.slot, name, generation, s, m);
+        for (m, &s) in before {
+            if after.get(m) != Some(&s) {
+                self.changes.insert(index(m, s), None);
+                if !after.contains_key(m) {
+                    self.changes
+                        .insert(member_key(self.slot, name, generation, m), None);
+                }
+            }
+        }
+        for (m, &s) in after {
+            if before.get(m) != Some(&s) {
+                self.changes.insert(
+                    member_key(self.slot, name, generation, m),
+                    Some(s.bytes().to_vec()),
+                );
+                self.changes.insert(index(m, s), Some(vec![]));
+            }
+        }
+        self.publish(
+            name,
+            Header {
+                kind: Kind::ZSet,
+                generation,
+                expires: header.map_or(0, |h| h.expires),
+                count: after.len() as u32,
+                bytes: after.keys().map(|m| m.len() as u32 + 8).sum(),
+            },
+        )
+    }
+
+    pub(super) fn sorted(mut self, req: &Request, op: &ZOp) -> Result<(Reply, Updates)> {
+        let name = &req.key;
+        let header = self.zheader(name)?;
+        let scores = self.scores(name, header)?;
+        let reply = match op {
+            ZOp::Card => Reply::Number(scores.len() as i64),
+            ZOp::Score(m) => Reply::Score(scores.get(m).copied()),
+            ZOp::Many(list) => Reply::Scores(list.iter().map(|m| scores.get(m).copied()).collect()),
+            ZOp::Add(pairs) => {
+                let mut after = scores.clone();
+                for (s, m) in pairs {
+                    after.insert(m.clone(), *s);
+                }
+                self.update_scores(name, header, &scores, &after)?;
+                Reply::Number((after.len() - scores.len()) as i64)
+            }
+            ZOp::Remove(members) => {
+                let mut after = scores.clone();
+                for m in members {
+                    after.remove(m);
+                }
+                self.update_scores(name, header, &scores, &after)?;
+                Reply::Number((scores.len() - after.len()) as i64)
+            }
+        };
+        Ok((reply, self.changes))
+    }
+}
+
+impl Store {
+    pub(in crate::storage) async fn sorted(&self, req: &Request, op: &ZOp) -> Result<Reply> {
+        let slot = req.slot;
+        if let Backend::Memory(db) = &self.backend {
+            let mut db = db.lock().await;
+            let (reply, changes) = Plan::new(req, self.owner, &db, now_ms()?).sorted(req, op)?;
+            apply_memory(&mut db, slot, changes)?;
+            return Ok(reply);
+        }
+        let names = BTreeSet::from([req.key.as_slice()]);
+        if !op.is_read() {
+            return self.write_collection(req, names).await;
+        }
+        let client = self.client().await?;
+        let ts = client.current_timestamp().await.map_err(unavailable)?;
+        let now = ts.physical as u64;
+        let version = ts.version();
+        let mut snapshot = client
+            .snapshot(ts, TransactionOptions::new_optimistic().read_only())
+            .with_read_locks(self.reads.locks.clone());
+        let keys = names
+            .iter()
+            .flat_map(|name| {
+                [
+                    stripe_key(slot, stripe(name)),
+                    data_key(slot, name),
+                    header_key(slot, name),
+                ]
+            })
+            .chain([slot_key(slot)])
+            .collect::<BTreeSet<_>>();
+        let mut view = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
+        for name in names {
+            let Some(h) = Plan::new(req, self.owner, &view, now).zheader(name)? else {
+                continue;
+            };
+            for range in ranges(slot, name, h) {
+                view.extend(by_key(
+                    snapshot
+                        .scan(range, MAX_FIELDS as u32 + 1)
+                        .await
+                        .map_err(unavailable)?,
+                ));
+            }
+        }
+        check_snapshot(client, version).await?;
+        Ok(Plan::new(req, self.owner, &view, now).sorted(req, op)?.0)
+    }
+}

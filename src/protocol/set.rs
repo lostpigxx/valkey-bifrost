@@ -26,7 +26,7 @@ pub enum SetOp {
     Scan(Scan),
 }
 
-fn member(raw: &[u8]) -> Result<Vec<u8>> {
+pub(super) fn member(raw: &[u8]) -> Result<Vec<u8>> {
     if raw.len() > MAX_FIELD {
         return Err(Error::TooLarge);
     }

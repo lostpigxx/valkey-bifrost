@@ -42,6 +42,8 @@ class Client:
             return body.decode()
         if tag == b"-":
             return "-" + body.decode()
+        if tag == b",":
+            return float(body)
         if tag == b":":
             return int(body)
         if tag == b"_" or (tag == b"$" and body == b"-1"):
