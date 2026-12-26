@@ -49,31 +49,32 @@ def writers(pd):
         print("Two writers verified 2880 increments, including cached reads", flush=True)
 
 
-def race(ports, allow_unavailable=False):
+def race(ports, allow_unavailable=False, hot=False):
     with ExitStack() as stack:
         a, b = [stack.enter_context(Client(port)) for port in ports]
-        keys = [f"shared:{i}" for i in range(128)]
+        workers, per_worker = (2, 50) if hot else (48, 60)
+        keys = ["shared:hot"] if hot else [f"shared:{i}" for i in range(128)]
         for key in keys:
             assert a("BR.SET", key, 0) == "OK"
             assert b("BR.GET", key) == b"0"
         before = [a.stats(), b.stats()]
         times = []
-        barrier = Barrier(48, timeout=10, action=lambda: times.append(time.perf_counter()))
+        barrier = Barrier(workers, timeout=10, action=lambda: times.append(time.perf_counter()))
 
         def increments(worker):
             rng = random.Random(worker)
             with Client(ports[worker % 2]) as client:
                 barrier.wait()
                 results = []
-                for _ in range(60):
+                for _ in range(per_worker):
                     key = rng.choice(keys)
                     results.append((key, client("BR.INCRBY", key, 1)))
                 return results, time.perf_counter()
 
         replies = {key: [] for key in keys}
         unavailable = 0
-        with ThreadPoolExecutor(48) as pool:
-            for result, end in pool.map(increments, range(48)):
+        with ThreadPoolExecutor(workers) as pool:
+            for result, end in pool.map(increments, range(workers)):
                 times.append(end)
                 for key, reply in result:
                     if isinstance(reply, int):
@@ -89,16 +90,19 @@ def race(ports, allow_unavailable=False):
                       "rollback_failed", "unknown", "txn_rollback_calls"):
                 name = "bifrost_" + k
                 metrics[k] = sum(y[name] - x[name] for x, y in zip(before, after))
-            assert metrics["lock_exhausted"] == metrics["commit_unconfirmed"] == 0, metrics
+            assert metrics["lock_exhausted"] == unavailable, metrics
+            assert metrics["commit_unconfirmed"] == 0, metrics
             assert metrics["rollback_failed"] == metrics["unknown"] == 0, metrics
             assert metrics["lock_deadlocks"] + metrics["lock_conflicts"] == (
-                metrics["cross_lock_splits"] + metrics["lock_retries"]), metrics
+                metrics["cross_lock_splits"] + metrics["lock_retries"] + metrics["lock_exhausted"]), metrics
         for key, seq in replies.items():
             assert sorted(seq) == list(range(1, len(seq) + 1))
             assert a("BR.GET", key) == b("BR.GET", key) == str(len(seq)).encode()
         elapsed = max(times) - times[0]
         success = sum(map(len, replies.values()))
-        assert success + unavailable == 2880
+        assert success + unavailable == workers * per_worker
+        if hot:
+            assert metrics["commit_2pc"] == success and metrics["commit_1pc"] == 0, metrics
         return dict(success=success, unavailable=unavailable, elapsed_s=round(elapsed, 6),
                     ops_s=round(success / elapsed, 1), **metrics)
 

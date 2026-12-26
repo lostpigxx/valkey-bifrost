@@ -446,7 +446,11 @@ fn lock_failure(e: &tikv_client::Error) -> Option<LockFailure> {
     }
 }
 
-const LOCK_RETRIES: usize = 12;
+// Contending single-key writers may need to wait out several consecutive
+// commits from a peer. Sleep at most 895 ms total, still bounded by the
+// outer request deadline. Handoff keeps its existing retry budget.
+const WRITE_LOCK_RETRIES: usize = 32;
+const TRANSFER_LOCK_RETRIES: usize = 12;
 
 // Only existing keys are returned, potentially reordered across Regions.
 pub(crate) fn by_key(pairs: impl IntoIterator<Item = KvPair>) -> Map {
@@ -468,12 +472,31 @@ async fn lock_current(
     };
     // Another process may commit between fetching for_update_ts and taking the
     // first lock, or concurrent Region requests can form a wait cycle.
-    for attempt in 0..=LOCK_RETRIES {
+    let retries = if target.is_some() {
+        WRITE_LOCK_RETRIES
+    } else {
+        TRANSFER_LOCK_RETRIES
+    };
+    for attempt in 0..=retries {
         let mut tx = metrics.txn_begin.time(begin(client)).await?;
         let locked = metrics
             .txn_lock
             .time(async {
-                let mut values = by_key(tx.batch_get_for_update(keys.clone()).await?);
+                // A contended cross-Region pair can repeatedly win one
+                // shard each. After a confirmed rollback, serialize on
+                // authority first, then take a fresh current read of data
+                // while still holding that stripe. Never reuse prior values.
+                let mut values = if let Some((meta, key)) = target.filter(|_| attempt > 0) {
+                    let mut current = Map::new();
+                    for k in [meta, key] {
+                        if let Some(value) = tx.get_for_update(k.to_vec()).await? {
+                            current.insert(k.to_vec(), value);
+                        }
+                    }
+                    current
+                } else {
+                    by_key(tx.batch_get_for_update(keys.clone()).await?)
+                };
                 // Always lock stripes before the root, even during handoff.
                 // An absent stripe must inherit the latest root, never default 1/1.
                 if target.is_none_or(|(stripe, _)| !values.contains_key(stripe)) {
@@ -493,7 +516,7 @@ async fn lock_current(
                 if kind.is_none() {
                     return Err(unavailable(e));
                 }
-                if attempt == LOCK_RETRIES {
+                if attempt == retries {
                     metrics.lock_exhausted.fetch_add(1, Relaxed);
                     return Err(unavailable(e));
                 }
@@ -702,6 +725,50 @@ mod tests {
         let new = Store::tikv(vec![pd], next.owner);
         assert_eq!(new.execute(inc(b"c")).await, Ok(Reply::Number(1)));
         assert_eq!(new.status(slot).await.unwrap().revision, 20);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn blocked_increment_observes_expiration_after_lock_acquisition() {
+        use std::time::Duration;
+        let pd = std::env::var("BIFROST_TEST_PD").unwrap();
+        let writer = Store::tikv(vec![pd.clone()], Owner::default());
+        let reader = Store::tikv(vec![pd], Owner::default()).with_cache(16);
+        let slot = 1240;
+        let get = || Request::parse(slot, &[b"BR.GET", b"ttl"]).unwrap();
+        writer
+            .execute(Request::parse(slot, &[b"BR.SET", b"ttl", b"90", b"EX", b"1"]).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            reader.execute(get()).await,
+            Ok(Reply::Value(Some(b"90".to_vec())))
+        );
+        let meta = stripe_key(slot, stripe(b"ttl"));
+        let key = data_key(slot, b"ttl");
+        let (mut held, _) = lock_current(
+            &writer.metrics,
+            writer.client().await.unwrap(),
+            slot,
+            Some((&meta, &key)),
+        )
+        .await
+        .unwrap();
+        let mut waiting =
+            Box::pin(reader.execute(Request::parse(slot, &[b"BR.INCRBY", b"ttl", b"1"]).unwrap()));
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1100), &mut waiting)
+                .await
+                .is_err()
+        );
+        held.rollback().await.unwrap();
+        assert_eq!(waiting.await, Ok(Reply::Number(1)));
+        for db in [&writer, &reader] {
+            assert_eq!(
+                db.execute(get()).await,
+                Ok(Reply::Value(Some(b"1".to_vec())))
+            );
+        }
     }
 
     #[test]
