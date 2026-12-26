@@ -311,6 +311,7 @@ impl Store {
                     db.insert(header_key, updated.encode());
                 } else {
                     db.remove(&header_key);
+                    hash::discard_fields(&mut db, req.slot, &req.key);
                 }
             }
             db.insert(meta, state.encode());

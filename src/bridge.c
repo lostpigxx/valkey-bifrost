@@ -84,7 +84,7 @@ int bf_register(void *ctx, int fd) {
     const char *write = "write blocking deny-script";
     const char *reads[] = {"br.get", "br.result", "br.exists", "br.ttl", "br.pttl", "br.type",
                            "br.hget", "br.hexists", "br.hlen", "br.hstrlen", "br.hmget",
-                           "br.hgetall", "br.hkeys", "br.hvals", NULL};
+                           "br.hgetall", "br.hkeys", "br.hvals", "br.hscan", NULL};
     const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
                             "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex",
                             "br.hset", "br.hsetnx", "br.hdel", "br.hincrby", NULL};

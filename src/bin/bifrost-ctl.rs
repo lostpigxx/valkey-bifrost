@@ -90,8 +90,13 @@ async fn slot_command(args: &[String]) -> Result<(), &'static str> {
                     epoch: owner_number(epoch)?,
                 },
             );
-            let (data, receipts) = store.sweep(slot).await.map_err(|e| e.message())?;
-            println!("slot={slot} data_deleted={data} receipts_deleted={receipts}");
+            let [data, receipts, fields] =
+                store.sweep_details(slot).await.map_err(|e| e.message())?;
+            print!("slot={slot} data_deleted={data} receipts_deleted={receipts}");
+            if fields != 0 {
+                print!(" fields_deleted={fields}");
+            }
+            println!();
             return Ok(());
         }
         [id, epoch, next] => {

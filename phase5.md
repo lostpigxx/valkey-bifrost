@@ -31,3 +31,9 @@
 `BR.EXISTS/DEL/EXPIRE/PEXPIRE/TTL/PTTL/PERSIST` 作用到整个对象。字段修改保留对象期限。SET 遵守 NX/XX 和 KEEPTTL，MSET 会覆盖 Hash 并删除期限，MGET 对 Hash 返回空。读取活跃 Hash 的 String 值、对 String 使用字段命令均返回 WRONGTYPE。遇到 Hash 标记的跨键合批在暂存前回滚，走会锁定头部的单键路径。已提交的结果记录独立于对象存活期。
 
 本机 `python3 tests/p5_hash.py`、`python3 tests/strings.py` 和 `python3 tests/multi.py` 双后端通过。覆盖条件替换、过期再创建、删除再创建、立即到期、跨类型覆盖后读取、错误路径不修改值。
+
+## P5.5 HSCAN、到期清理和分代字段回收
+
+`BR.HSCAN key cursor [MATCH pattern] [COUNT n] [NOVALUES]` 从 0 开始，按字段字节顺序扫描。COUNT 默认 10，最大取 1024，按匹配前字段数计；空页不表示结束，以返回的游标 0 为准。MATCH 支持二进制 *、?、转义和字符类，模式最多 1024 字节。游标是含键校验码、分区 revision 和偏移的十进制不透明字符串，原样传回，不能按 64 位整数截断。每页独立校验授权并从同一快照读取整对象。分区改变可返回 STALECURSOR，须从 0 重新扫描。相邻键在同一分区也可能使游标失效。
+
+`bifrost-ctl PD SLOT sweep OWNER EPOCH` 锁后复核头部、代次和期限，逻辑删除推进版本，物理删除历史字段不推进版本。删除字段时追加 fields_deleted 计数。内存后端在替换时同步清除旧代。本机 `tests/p5_hash.py`、故障构建的 `tests/p5_sweep.py` 和原 `tests/sweep.py` 均通过，包括过期后同名字段重建、清理与续期交错、重复回收、类型覆盖与结果到期。

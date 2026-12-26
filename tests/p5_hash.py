@@ -126,6 +126,29 @@ def lifetime(c):
     assert c("BR.INCR", K) == 1 and c("BR.DEL", K) == 1
 
 
+def scan(c):
+    assert c("BR.HSCAN", K, 0) == [b"0", []]
+    pairs = {b"": b"", b"\0": b"\xff", F: b"3", b"a1": b"4", b"a2": b"5"}
+    assert c("BR.HSET", K, *(v for item in pairs.items() for v in item)) == len(pairs)
+    cursor, got = b"0", []
+    for _ in range(4):
+        cursor, page = c("BR.HSCAN", K, cursor, "COUNT", 2)
+        got += page
+        if cursor == b"0":
+            break
+    assert cursor == b"0" and got == [v for item in sorted(pairs.items()) for v in item]
+    assert c("BR.HSCAN", K, 0, "MATCH", b"a[1-3]", "NOVALUES") == [b"0", [b"a1", b"a2"]]
+    assert c("BR.HSCAN", K, 0, "COUNT", 0).startswith("-ERR")
+    cursor, _ = c("BR.HSCAN", K, 0, "COUNT", 1)
+    assert c("BR.HSET", K, "a1", 7) == 0
+    assert c("BR.HSCAN", K, cursor).startswith("-STALECURSOR")
+    cursor, _ = c("BR.HSCAN", K, 0, "COUNT", 1)
+    assert c("BR.DEL", K) == 1
+    assert c("BR.HSET", K, F, 1, "x", 2) == 2
+    assert c("BR.HSCAN", K, cursor).startswith("-STALECURSOR")
+    assert c("BR.DEL", K) == 1
+
+
 def check(backend):
     with valkey(backend, "cache_entries=16") as port, Client(port) as c:
         types(c)
@@ -163,6 +186,7 @@ def check(backend):
         assert c("BR.HLEN", K) == 1 and c("BR.HGET", K, F) == b"17"
         assert c("BR.HDEL", K, F) == 1
         lifetime(c)
+        scan(c)
         print("Hash checks passed", backend)
 
 

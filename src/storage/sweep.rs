@@ -31,14 +31,20 @@ pub(super) fn prefix(kind: u8, slot: u16) -> Vec<u8> {
 impl Store {
     /// One pass over a slot. Each deletion commits separately.
     pub async fn sweep(&self, slot: u16) -> Result<(usize, usize)> {
+        self.sweep_details(slot)
+            .await
+            .map(|[data, receipts, _]| (data, receipts))
+    }
+
+    pub async fn sweep_details(&self, slot: u16) -> Result<[usize; 3]> {
         self.status(slot).await?.check(self.owner)?;
         let client = self.client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
         let cutoff = ts.physical as u64;
         let version = ts.version();
         let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
-        let mut deleted = [0; 2];
-        for kind in [2, 3] {
+        let mut deleted = [0; 3];
+        for kind in [2, 3, 5] {
             let mut start = prefix(kind, slot);
             let end = prefix(kind, slot + 1);
             loop {
@@ -55,6 +61,30 @@ impl Store {
                     let key: Vec<u8> = k.into();
                     start = key.clone();
                     start.push(0);
+                    if kind == 2 && raw == hash::MARKER {
+                        let name = &key[3..];
+                        let bytes = view
+                            .get(hash::header_key(slot, name))
+                            .await
+                            .map_err(unavailable)?;
+                        let h = hash::Header::parse(bytes.as_deref())?;
+                        check_snapshot(client, version).await?;
+                        if !h.live(cutoff) && self.retire(slot, name, Candidate::Expired(h)).await?
+                        {
+                            deleted[0] += 1;
+                        }
+                        continue;
+                    }
+                    if kind == 5 {
+                        let (name, generation, _) = hash::field_parts(&key)?;
+                        if self
+                            .retire(slot, name, Candidate::Field(&key, generation, &raw))
+                            .await?
+                        {
+                            deleted[2] += 1;
+                        }
+                        continue;
+                    }
                     let (_, expires) = entry(&key, &raw)?;
                     if expires != 0
                         && expires <= cutoff
@@ -68,7 +98,76 @@ impl Store {
                 }
             }
         }
-        Ok((deleted[0], deleted[1]))
+        Ok(deleted)
+    }
+
+    async fn retire(&self, slot: u16, name: &[u8], candidate: Candidate<'_>) -> Result<bool> {
+        if crate::protocol::key_slot(name) != slot || name.len() > MAX_KEY {
+            return Err(Error::Corrupt);
+        }
+        #[cfg(feature = "fault-injection")]
+        tikv_client::test_gate::pause("candidate").await;
+        let meta = stripe_key(slot, stripe(name));
+        let data = data_key(slot, name);
+        let head = hash::header_key(slot, name);
+        let client = self.client().await?;
+        let (mut tx, current) =
+            lock_current(&self.metrics, client, slot, Some((&meta, &data))).await?;
+        let staged = async {
+            let mut state = State::decode(Some(current.get(&meta).ok_or(Error::Corrupt)?.clone()))?;
+            state.check(self.owner)?;
+            let raw = tx.get_for_update(head.clone()).await.map_err(unavailable)?;
+            let active = if current.get(&data).map(Vec::as_slice) == Some(hash::MARKER) {
+                Some(hash::Header::decode(raw.as_deref(), state)?)
+            } else {
+                if raw.is_some() {
+                    return Err(Error::Corrupt);
+                }
+                if let Some(v) = current.get(&data) {
+                    Record::decode(v.clone())?;
+                }
+                None
+            };
+            let changes = match candidate {
+                Candidate::Expired(old) => {
+                    let now = client
+                        .current_timestamp()
+                        .await
+                        .map_err(unavailable)?
+                        .physical as u64;
+                    if active != Some(old) || old.live(now) {
+                        return Ok(false);
+                    }
+                    state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
+                    vec![
+                        Mutation::Put(meta.into(), state.encode()),
+                        Mutation::Delete(data.into()),
+                        Mutation::Delete(head.into()),
+                    ]
+                }
+                Candidate::Field(key, generation, old) => {
+                    if active.is_some_and(|h| h.generation == generation) {
+                        return Ok(false);
+                    }
+                    if generation >= active.map_or(state.revision, |h| h.generation) {
+                        return Err(Error::Corrupt);
+                    }
+                    let value = tx.get_for_update(key.to_vec()).await.map_err(unavailable)?;
+                    if value.as_deref() != Some(old) {
+                        return Ok(false);
+                    }
+                    vec![Mutation::Delete(key.to_vec().into())]
+                }
+            };
+            self.metrics.stage(&mut tx, changes)?;
+            Ok(true)
+        }
+        .await;
+        if staged == Ok(false) {
+            self.metrics.rollback(&mut tx).await?;
+            return Ok(false);
+        }
+        finish(&self.metrics, tx, staged).await
     }
 
     async fn remove_expired(&self, slot: u16, key: Vec<u8>, candidate: Vec<u8>) -> Result<bool> {
@@ -110,6 +209,11 @@ impl Store {
         }
         finish(&self.metrics, tx, staged).await
     }
+}
+
+enum Candidate<'a> {
+    Expired(hash::Header),
+    Field(&'a [u8], u64, &'a [u8]),
 }
 
 #[cfg(test)]

@@ -96,6 +96,7 @@ impl Store {
             let (updates, removed) = self.replacements(slot, pairs, &db)?;
             for k in removed {
                 db.remove(&k);
+                hash::discard_fields(&mut db, slot, &k[3..]);
             }
             db.extend(updates);
             return Ok(Reply::Ok);

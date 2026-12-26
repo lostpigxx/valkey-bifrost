@@ -1,12 +1,15 @@
 //! The only accepted argument shapes. Keep keys and values binary-safe.
 mod hash;
+mod scan;
 pub use hash::{HashOp, MAX_FIELD};
+pub use scan::Scan;
 pub const MAX_KEY: usize = 4096;
 pub const MAX_VALUE: usize = 1024 * 1024;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
+    StaleCursor,
     WrongType,
     Arguments,
     CrossSlot,
@@ -29,6 +32,7 @@ pub enum Error {
 impl Error {
     pub fn message(self) -> &'static str {
         match self {
+            Self::StaleCursor => "STALECURSOR hash changed, restart from 0",
             Self::WrongType => "WRONGTYPE Operation against a key holding the wrong kind of value",
             Self::CrossSlot => "CROSSSLOT keys must belong to one slot",
             Self::Arguments => "ERR wrong number of arguments or syntax error",
@@ -58,6 +62,7 @@ pub enum Reply {
     Number(i64),
     Values(Vec<Option<Vec<u8>>>),
     Map(Vec<(Vec<u8>, Vec<u8>)>),
+    Scan(Vec<u8>, Vec<Vec<u8>>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

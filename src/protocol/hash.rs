@@ -5,6 +5,7 @@ pub const MAX_FIELD: usize = 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HashOp {
+    Scan(Scan),
     Increment(Vec<u8>, i64, Option<RequestId>),
     Set(BTreeMap<Vec<u8>, Vec<u8>>, bool),
     Delete(BTreeSet<Vec<u8>>),
@@ -28,6 +29,7 @@ impl HashOp {
             }
         };
         Ok(match tail {
+            args if cmd.eq_ignore_ascii_case(b"BR.HSCAN") => Self::Scan(Scan::parse(args)?),
             [f, n] if cmd.eq_ignore_ascii_case(b"BR.HINCRBY") => {
                 Self::Increment(field(f)?, integer(n)?, None)
             }
@@ -84,11 +86,11 @@ impl HashOp {
             Self::Delete(fields) => fields.iter().collect(),
             Self::Get(f) | Self::Exists(f) | Self::StrLen(f) | Self::Increment(f, ..) => vec![f],
             Self::Many(fields) => fields.iter().collect(),
-            Self::Len | Self::All | Self::Keys | Self::Values => vec![],
+            Self::Len | Self::All | Self::Keys | Self::Values | Self::Scan(_) => vec![],
         }
     }
 
     pub(crate) fn enumerate(&self) -> bool {
-        matches!(self, Self::All | Self::Keys | Self::Values)
+        matches!(self, Self::All | Self::Keys | Self::Values | Self::Scan(_))
     }
 }

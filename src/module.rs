@@ -353,6 +353,15 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
                 rc
             }
             Ok(Reply::Number(n)) => bf_number(ctx, *n),
+            Ok(Reply::Scan(cursor, page)) => {
+                let rc = bf_array(ctx, 2);
+                bf_bytes(ctx, cursor.as_ptr(), cursor.len());
+                bf_array(ctx, page.len() as i64);
+                for item in page {
+                    bf_bytes(ctx, item.as_ptr(), item.len());
+                }
+                rc
+            }
             Ok(Reply::Map(items)) => {
                 let rc = bf_map(ctx, items.len() as i64);
                 for (field, value) in items {

@@ -20,6 +20,13 @@ pub(super) struct Header {
 
 impl Header {
     pub fn decode(raw: Option<&[u8]>, state: State) -> Result<Self> {
+        let h = Self::parse(raw)?;
+        if h.generation > state.revision {
+            return Err(Error::Corrupt);
+        }
+        Ok(h)
+    }
+    pub fn parse(raw: Option<&[u8]>) -> Result<Self> {
         let v: &[u8; 24] = raw
             .ok_or(Error::Corrupt)?
             .try_into()
@@ -31,7 +38,6 @@ impl Header {
             bytes: u32::from_be_bytes(v[20..].try_into().unwrap()),
         };
         if h.generation == 0
-            || h.generation > state.revision
             || !(1..=MAX_FIELDS).contains(&(h.count as usize))
             || h.bytes as usize > MAX_BYTES
         {
@@ -79,6 +85,28 @@ fn field_key(req: &Request, generation: u64, field: &[u8]) -> Vec<u8> {
     k
 }
 
+pub(super) fn field_parts(key: &[u8]) -> Result<(&[u8], u64, &[u8])> {
+    let [5, _, _, hi, lo, body @ ..] = key else {
+        return Err(Error::Corrupt);
+    };
+    let len = u16::from_be_bytes([*hi, *lo]) as usize;
+    let (name, rest) = body.split_at_checked(len).ok_or(Error::Corrupt)?;
+    let (version, field) = rest.split_at_checked(8).ok_or(Error::Corrupt)?;
+    let generation = u64::from_be_bytes(version.try_into().unwrap());
+    if len > crate::protocol::MAX_KEY || field.len() > crate::protocol::MAX_FIELD || generation == 0
+    {
+        return Err(Error::Corrupt);
+    }
+    Ok((name, generation, field))
+}
+
+// The memory backend owns the entire map, so retirement is synchronous.
+pub(super) fn discard_fields(db: &mut Map, slot: u16, name: &[u8]) {
+    let mut start = prefix(slot, name, 0);
+    start.truncate(start.len() - 8);
+    db.retain(|k, _| !k.starts_with(&start));
+}
+
 fn header(data: Option<&Vec<u8>>, raw: Option<&Vec<u8>>, state: State) -> Result<Option<Header>> {
     if data.map(Vec::as_slice) == Some(MARKER) {
         Ok(Some(Header::decode(raw.map(Vec::as_slice), state)?))
@@ -122,10 +150,44 @@ fn enumerate(req: &Request, h: Option<Header>, values: &Map) -> Result<BTreeMap<
     Ok(fields)
 }
 
-fn read(req: &Request, op: &HashOp, h: Option<Header>, values: &Map) -> Result<Reply> {
+fn read(
+    req: &Request,
+    op: &HashOp,
+    h: Option<Header>,
+    values: &Map,
+    state: State,
+) -> Result<Reply> {
     let get = |f: &[u8]| h.and_then(|v| values.get(&field_key(req, v.generation, f)));
     match op {
         HashOp::Get(f) => Ok(Reply::Value(get(f).cloned())),
+        HashOp::Scan(scan) => {
+            let fields = enumerate(req, h, values)?;
+            // Opaque decimal cursor. Authorize every page independently.
+            let stamp =
+                ((crc32fast::hash(&req.key) as u128) << 80) | ((state.revision as u128) << 16);
+            let offset = (scan.cursor & 0xffff) as usize;
+            if scan.cursor != 0
+                && (scan.cursor != stamp | offset as u128 || offset == 0 || offset >= fields.len())
+            {
+                return Err(Error::StaleCursor);
+            }
+            let next = offset + scan.count;
+            let cursor = if next < fields.len() {
+                stamp | next as u128
+            } else {
+                0
+            };
+            let mut out = Vec::new();
+            for (f, v) in fields.into_iter().skip(offset).take(scan.count) {
+                if scan.matches(&f) {
+                    out.push(f);
+                    if !scan.names_only {
+                        out.push(v);
+                    }
+                }
+            }
+            Ok(Reply::Scan(cursor.to_string().into_bytes(), out))
+        }
         HashOp::Many(fields) => Ok(Reply::Values(
             fields.iter().map(|f| get(f).cloned()).collect(),
         )),
@@ -182,7 +244,7 @@ impl Store {
                 values = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
             }
         }
-        read(req, op, h, &values)
+        read(req, op, h, &values, state)
     }
 }
 
@@ -295,9 +357,12 @@ pub(super) fn memory(
         now,
     )?;
     if op.is_read() {
-        return read(req, op, h, db);
+        return read(req, op, h, db, state);
     }
     let (reply, changes) = change(req, op, state, h, db)?;
+    if h.is_none() && !changes.is_empty() && data.map(Vec::as_slice) == Some(MARKER) {
+        discard_fields(db, req.slot, &req.key);
+    }
     for (k, value) in changes {
         if let Some(v) = value {
             db.insert(k, v);
