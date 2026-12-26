@@ -29,8 +29,8 @@ def check():
                 with start():
                     wait(lambda: c("BR.GET", key) == b"64")
                     assert all(c("BR.GET", k) == b"1" for k in keys)
-                    assert c("BR.INCRBY", key, 1) == 65
-                    assert c("BR.GET", key) == b"65"
+                    assert c("BR.INCRBY", key, 10) == 74
+                    assert c("BR.GET", key) == b"74"
                     print("Cached reads failed closed during outage. Acknowledged sequence survived restart.")
 
 

@@ -1,0 +1,16 @@
+# Phase 3 正确性设计与验收
+
+以 `fa28a4d` 的四命令实现为基线。下文扩展 [原型协议](design.md) 和 [架构](architecture.md)。各项都沿用 DB 0、二进制键值、槽归属、分区版本和提交确认规则。写入超时、UNKNOWN、断连都可能已经提交。未经核实不能重放。
+
+## P3.0 回归入口
+
+`bash tests/correctness.sh` 是本地和 [CI](.github/workflows/correctness.yml) 的共同入口。需要稳定版 Rust、rustfmt、Clippy、C 编译器、Python 3.10+、Valkey 9.1.0、PD 和 TiKV 8.5.2。独立运行下文 Python 用例前按 [README](README.md) 构建并设置 BIFROST_MODULE。测试只启动临时回环实例，禁止向已有数据库注入故障。
+
+| 检查 | 失败条件 |
+| --- | --- |
+| Rust 常规测试与两次 `--ignored` | 单 Region 和显式切分后都验证锁后当前读、过期锁预写拒绝、确认、交接和同键顺序 |
+| module.py、cluster.py | RESP2/3、并发计数、断连、卸载、Valkey 重启、MOVED/ASK 或失权行为偏离协议 |
+| consistency.py、regions.py | 固定种子 310 的 400 步四命令模型与两个缓存实例任一返回值不符，或 Region 切分后读写、批内错误隔离出错 |
+| faults.py、recovery.py | 逐键递增序列有洞、读倒退、崩溃后确认值丢失、未确认写被重复应用，或 TiKV 不可用时读出缓存 |
+
+本机 macOS ARM64（PD x86_64）通过格式、Clippy、22 项常规测试及两轮各 16 项 TiKV 测试。所有 Python 场景通过，含 18,240 次读与 5,760 次递增、96 条在途崩溃用例和 TiKV 重启。首次构建受本机 Cargo 镜像配置影响，改用预缓存依赖后通过。测试结束后本地日志包装器使用了 zsh 保留变量，已修正包装器，仓库入口使用 bash。已检查 CI YAML 和安装包地址，尚未在托管 runner 上运行。单机进程故障不涵盖机房隔离、磁盘损坏或多副本同时失效。

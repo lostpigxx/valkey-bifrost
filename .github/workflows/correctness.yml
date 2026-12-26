@@ -1,0 +1,26 @@
+name: Correctness
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install test servers
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/valkey-io/valkey/archive/refs/tags/9.1.0.tar.gz | tar xz
+          make -C valkey-9.1.0/src -j2 MALLOC=libc valkey-server valkey-cli
+          echo "$PWD/valkey-9.1.0/src" >> "$GITHUB_PATH"
+          mkdir servers
+          for name in pd tikv; do
+            curl -fsSL --retry 3 "https://tiup-mirrors.pingcap.com/$name-v8.5.2-linux-amd64.tar.gz" | tar xz -C servers
+          done
+          echo "$PWD/servers" >> "$GITHUB_PATH"
+          echo "$PWD/servers/bin" >> "$GITHUB_PATH"
+      - name: Run correctness suite
+        run: bash tests/correctness.sh

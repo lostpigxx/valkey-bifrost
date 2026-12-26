@@ -80,7 +80,11 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 每个未初始化的槽都默认归 1/1。其他节点只有在对应槽的 TiKV 授权与自身配置匹配后才能服务。一个进程只配置一对持有者和版本，适用于验证受控交接。工具不自动分配全量槽、不管理 Valkey 路由，也不承担自动故障转移。
 
-## 验收与复现
+## 正确性验收
+
+准备下列工具后，在仓库根目录执行 `bash tests/correctness.sh`。入口会重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。GitHub Actions 使用同一入口。详见 [Phase 3 设计、用法和验收记录](phase3.md)。
+
+## 分项复现
 
 Rust 单测及内存并发测试只需编译工具链。其余测试使用 Python 3.10+ 标准库，在 PATH 中查找 `valkey-server`、`valkey-cli`、`pd-server` 和 `tikv-server`。先按上文构建并导出 `BIFROST_MODULE`。不设置时测试使用 debug 产物。
 
