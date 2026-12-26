@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import secrets
 
-from bifrost import Client, Ticket
+from bifrost import Client, Ticket, Unresolved
 import bifrost_business as business
 
 
@@ -156,22 +156,28 @@ class Queue:
 
     def recover_claim(self, job: bytes, ticket: Ticket) -> Lease | None:
         """Only the matching journal entry and a still-live claim can resume."""
+        return self._recover_grant(job, ticket, b"claim:")
+
+    def recover_renew(self, job: bytes, ticket: Ticket) -> Lease | None:
+        return self._recover_grant(job, ticket, b"renew:")
+
+    def _recover_grant(self, job, ticket, prefix):
         result = self.client.resolve(ticket.id)
         if (result.ticket != ticket or ticket.key != self._keys(job)[1]
-                or ticket.command not in (b"BR.APPLY", b"BR.APPLYV") or not ticket.label.startswith(b"claim:")
-                or len(ticket.label) != 22):
-            raise ValueError("ticket does not identify this claim")
+                or ticket.command not in (b"BR.APPLY", b"BR.APPLYV")
+                or not ticket.label.startswith(prefix) or len(ticket.label) != len(prefix)+16):
+            raise ValueError("ticket does not identify this grant")
         if not result.applied:
             return None
         if not result.versions:
             raise LostLease(job)
-        return self._handle(job, ticket.label[6:], result.versions[0])
+        return self._handle(job, ticket.label[len(prefix):], result.versions[0])
 
     def _owned(self, lease):
         if lease.queue != self.name:
             raise LostLease(lease.job)
         state = self.state(lease.job)
-        if (state.lease != lease.owner or state.versions[1] != lease.version
+        if (state.lease is None or state.lease != lease.owner or state.versions[1] != lease.version
                 or state.attempt != lease.attempt or state.payload != lease.payload):
             raise LostLease(lease.job)
         return state
@@ -276,3 +282,18 @@ class Queue:
             if saved is None:
                 raise
             return existing(saved)
+
+    def recover_complete(self, ticket: Ticket):
+        """Settle the request against the live backend, then verify the business marker."""
+        reply = self.client.resolve(ticket.id, refresh=True)
+        prefix = b"complete:"
+        if (reply.ticket != ticket or ticket.command != b"BR.APPLYV"
+                or not ticket.label.startswith(prefix)
+                or not ticket.key.startswith(self.prefix+b"lease:")):
+            raise ValueError("ticket does not identify a completion")
+        if not reply.applied:
+            return None
+        outcome = self.lookup(ticket.label[len(prefix):])
+        if outcome is None or ticket.key != self._keys(outcome.job)[1]:
+            raise Unresolved(ticket, "missing or inconsistent business result")
+        return outcome

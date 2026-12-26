@@ -209,7 +209,7 @@ class Client:
             raise ValueError("expected 1..12 actions")
         return self.write("BR.APPLYV", len(groups), *(x for group in groups for x in group), **options)
 
-    def resolve(self, request_id):
+    def resolve(self, request_id, *, refresh=False):
         """Consult a terminal local result or send exactly one read-only query."""
         with closing(self._db()) as db:
             row = db.execute("SELECT w.id,key,command,label,result,error,width,tokens FROM writes w "
@@ -220,7 +220,7 @@ class Client:
         ticket = Ticket(*row[:4])
         if row[5] is not None:
             raise ServerError(row[5])
-        if row[4] is not None:
+        if row[4] is not None and not refresh:
             versions = ()
             if ticket.command == b"BR.APPLYV":
                 if not isinstance(row[7], bytes):
@@ -236,3 +236,13 @@ class Client:
         if not isinstance(result, list) or len(result) != 2 or result[0] != b"COMMITTED":
             raise Unresolved(ticket, "invalid status")
         return self._finish(ticket, result[1])
+
+    def reconcile(self):
+        """Read-only remote checks of a snapshot of pending tickets. Never retry writes."""
+        answers = []
+        for ticket in self.pending():
+            try:
+                answers.append(self.resolve(ticket.id, refresh=True))
+            except Unresolved as exc:
+                answers.append(exc)
+        return answers

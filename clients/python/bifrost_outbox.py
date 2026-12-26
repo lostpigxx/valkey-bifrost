@@ -114,6 +114,17 @@ class Outbox:
             raise LostLease(event_id)
         return Delivery(event_id, state.event, owner, version)
 
+    def recover(self, event_id, ticket):
+        keys, _, _ = self._keys(event_id)
+        result = self.client.resolve(ticket.id)
+        prefix = b"delivery:"
+        if (result.ticket != ticket or ticket.key != keys[0] or ticket.command != b"BR.APPLYV"
+                or not ticket.label.startswith(prefix) or len(ticket.label) != len(prefix)+16):
+            raise ValueError("ticket does not identify this delivery")
+        if not result.applied:
+            return None
+        return self._handle(event_id, ticket.label[len(prefix):], result.versions[0])
+
     def _owned(self, delivery):
         state = self.state(delivery.event_id)
         if (state is None or state.delivered or state.owner is None or state.owner != delivery.owner
