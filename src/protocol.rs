@@ -90,6 +90,7 @@ pub enum Reply {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyOp {
+    Rename { dest: Vec<u8>, nx: bool },
     Delete(Vec<Vec<u8>>),
     SetAbsent(Vec<(Vec<u8>, Vec<u8>)>),
 }
@@ -385,6 +386,19 @@ impl Request {
                 Operation::Hash(HashOp::parse(cmd, tail)?)
             }
             _ if cmd.eq_ignore_ascii_case(b"BR.MGET") => multi(slot, &args[1..], false)?,
+            [dest]
+                if cmd.eq_ignore_ascii_case(b"BR.RENAME")
+                    || cmd.eq_ignore_ascii_case(b"BR.RENAMENX") =>
+            {
+                validate_keys(slot, &args[1..], false)?;
+                Operation::Keys(
+                    KeyOp::Rename {
+                        dest: dest.to_vec(),
+                        nx: cmd.eq_ignore_ascii_case(b"BR.RENAMENX"),
+                    },
+                    None,
+                )
+            }
             _ if cmd.eq_ignore_ascii_case(b"BR.MSETNX") => {
                 validate_keys(slot, &args[1..], true)?;
                 let pairs = args[1..]

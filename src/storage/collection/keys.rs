@@ -43,8 +43,75 @@ impl Plan<'_> {
         Ok(())
     }
 
+    // Only the current generation is copied. The input was enumerated after
+    // locking its header, then read for update. No retired rows or receipts travel.
+    fn clone_collection(&mut self, source: &[u8], dest: &[u8], mut h: Header) -> Result<()> {
+        let old = object::prefix(self.slot, source, h.generation);
+        let generation = self.advance(dest)?;
+        let new = object::prefix(self.slot, dest, generation);
+        let mut bytes = 0;
+        for range in ranges(self.slot, source, h) {
+            let mut count = 0;
+            for (key, raw) in self.view.iter().filter(|(k, _)| range.contains(*k)) {
+                let (_, _, field) = object::field_parts(key)?;
+                match (h.kind, key[0]) {
+                    (Kind::Hash, 5) if raw.len() <= crate::protocol::MAX_VALUE => {}
+                    (Kind::Set, 5) if raw.is_empty() => {}
+                    (Kind::List, 7)
+                        if object::position(field)? < h.count as usize
+                            && raw.len() <= crate::protocol::MAX_FIELD => {}
+                    (Kind::ZSet, 5) => {
+                        let score = crate::protocol::Score::decode(raw)?;
+                        let order =
+                            object::order_key(self.slot, source, h.generation, score, field);
+                        if self.view.get(&order).map(Vec::as_slice) != Some(&[]) {
+                            return Err(Error::Corrupt);
+                        }
+                    }
+                    (Kind::ZSet, 6) if raw.is_empty() => {}
+                    _ => return Err(Error::Corrupt),
+                }
+                if key[0] != 6 {
+                    bytes += raw.len() + if key[0] == 7 { 0 } else { field.len() };
+                }
+                let mut output = new.clone();
+                output[0] = key[0];
+                output.extend_from_slice(&key[old.len()..]);
+                self.changes.insert(output, Some(raw.clone()));
+                count += 1;
+            }
+            if count != h.count {
+                return Err(Error::Corrupt);
+            }
+        }
+        if bytes != h.bytes as usize {
+            return Err(Error::Corrupt);
+        }
+        h.generation = generation;
+        self.publish(dest, h)
+    }
+
+    fn transfer_key(&mut self, source: &[u8], dest: &[u8], nx: bool) -> Result<Reply> {
+        let input = self.live_key(source)?.ok_or(Error::NoKey)?;
+        let occupied = self.live_key(dest)?.is_some();
+        if nx && occupied {
+            return Ok(Reply::Number(0));
+        }
+        if source != dest {
+            self.erase(source)?;
+            match input {
+                Live::String(record) => self.replace_string(dest, record)?,
+                Live::Collection(h) => self.clone_collection(source, dest, h)?,
+            }
+        }
+        Ok(if nx { Reply::Number(1) } else { Reply::Ok })
+    }
+
     pub(super) fn whole(mut self, req: &Request) -> Result<(Reply, Updates)> {
         let reply = match &req.op {
+            Operation::Keys(KeyOp::Rename { dest, nx }, _) => {
+                self.transfer_key(&req.key, dest, *nx)?
+            }
             Operation::ExistsMany(names) => {
                 let mut count = 0;
                 for name in names {
@@ -86,11 +153,7 @@ impl Plan<'_> {
                 for name in names {
                     items.push(match self.live_key(name)? {
                         Some(Live::String(r)) => Some(r.value),
-                        Some(Live::Collection(h)) => {
-                            debug_assert!(h.count > 0);
-                            None
-                        }
-                        None => None,
+                        _ => None,
                     });
                 }
                 Reply::Values(items)
@@ -110,6 +173,16 @@ impl Plan<'_> {
             }
             _ => return Err(Error::Arguments),
         };
+        // Bound encoded mutations (including repeated physical key prefixes)
+        // before staging or changing memory. Never split an atomic operation.
+        let bytes: usize = self
+            .changes
+            .iter()
+            .map(|(k, v)| k.len() + v.as_ref().map_or(0, Vec::len))
+            .sum();
+        if bytes > 6 * crate::protocol::MAX_VALUE {
+            return Err(Error::TooLarge);
+        }
         Ok((reply, self.changes))
     }
 }
@@ -117,6 +190,9 @@ impl Plan<'_> {
 impl Store {
     pub(in crate::storage) async fn whole(&self, req: &Request) -> Result<Reply> {
         let names: BTreeSet<_> = match &req.op {
+            Operation::Keys(KeyOp::Rename { dest, .. }, _) => {
+                BTreeSet::from([req.key.as_slice(), dest.as_slice()])
+            }
             Operation::MGet(keys)
             | Operation::ExistsMany(keys)
             | Operation::Keys(KeyOp::Delete(keys), _) => keys.iter().map(Vec::as_slice).collect(),

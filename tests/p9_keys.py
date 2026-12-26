@@ -109,5 +109,54 @@ def conditional(c, port):
     assert c("BR.DEL", A, B) == 2
 
 
+def matrix(c, commands):
+    for cmd, opts in commands:
+        for src in SEED:
+            for dest in [None, *SEED]:
+                for p in ("", "BR."):
+                    put(c, A, src, p)
+                    put(c, B, dest, p)
+                    assert c(p+"PEXPIRE", A, 600000) == 1
+                    if dest:
+                        assert c(p+"PEXPIRE", B, 120000) == 1
+                before = read(c, A)
+                expected = c(cmd, A, B, *opts)
+                actual = c("BR."+cmd, A, B, *opts)
+                assert actual == expected, (src, dest, cmd, opts, expected, actual)
+                for name in (A, B):
+                    assert read(c, name) == read(c, name, ""), (src, dest, cmd, name)
+                ttl = c("BR.PTTL", B)
+                if actual == 0:
+                    assert 0 < ttl <= 120000 and read(c, A) == before
+                else:
+                    assert 500000 < ttl <= 600000 and read(c, B) == before
+                if cmd == "COPY" and actual:
+                    assert c("BR.DEL", A) == 1
+                    put(c, A, "string")
+                    assert read(c, B) == before
+        assert c("COMMAND", "GETKEYS", "BR."+cmd, A, B, *opts) == [A, B]
+        assert c("BR."+cmd, A, "other", *opts).startswith("-CROSSSLOT")
+        for state in (None, "list"):
+            for p in ("", "BR."):
+                put(c, A, state, p)
+            for dest in (A, B):
+                assert c("BR."+cmd, A, dest, *opts) == c(cmd, A, dest, *opts)
+                assert all(read(c, k) == read(c, k, "") for k in (A, B))
+    for p in ("", "BR."):
+        c(p+"DEL", A, B)
+
+
+def rename(c, port):
+    matrix(c, [("RENAME", ()), ("RENAMENX", ())])
+    for kind in SEED:
+        put(c, A, kind)
+        put(c, B, "hash")
+        assert c("BR.PEXPIRE", B, 3) == 1
+        wait(lambda: c("BR.EXISTS", B) == 0)
+        assert c("BR.RENAMENX", A, B) == 1
+        assert c("BR.PTTL", B) == -1 and read(c, B)[0] == kind
+        assert c("BR.DEL", B) == 1
+
+
 if __name__ == "__main__":
-    run(overwrite, bulk, conditional)
+    run(overwrite, bulk, conditional, rename)

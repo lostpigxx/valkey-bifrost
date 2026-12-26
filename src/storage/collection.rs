@@ -139,7 +139,7 @@ async fn lock_sources(
         let Some(h) = Plan::new(req, owner, view, 0).header(name)? else {
             continue;
         };
-        if !matches!(h.kind, Kind::Set | Kind::ZSet | Kind::List) {
+        if h.kind == Kind::Hash && !matches!(req.op, Operation::Keys(..)) {
             continue;
         }
         for range in ranges(req.slot, name, h) {
@@ -273,6 +273,19 @@ impl Store {
                     )
                     .await?;
                 }
+            } else if matches!(
+                &req.op,
+                Operation::Keys(crate::protocol::KeyOp::Rename { .. }, _)
+            ) {
+                lock_sources(
+                    client,
+                    &mut tx,
+                    &mut view,
+                    req,
+                    self.owner,
+                    BTreeSet::from([req.key.as_slice()]),
+                )
+                .await?;
             } else if !matches!(req.op, Operation::MSet(_) | Operation::Keys(..)) {
                 lock_sources(client, &mut tx, &mut view, req, self.owner, names).await?;
             }
