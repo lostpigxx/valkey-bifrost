@@ -5,7 +5,9 @@ from pathlib import Path
 import secrets
 import socket
 import sqlite3
+import struct
 import time
+import zlib
 
 
 class ServerError(Exception):
@@ -132,10 +134,27 @@ class Client:
                 or not isinstance(tokens, list) or type(width) is not int
                 or not 1 <= width <= 12 or len(tokens) != value*width):
             raise Unresolved(ticket, "invalid grant count")
+        identity = None
+        keys = set()
         for token in tokens:
             if (not isinstance(token, bytes) or not 110 <= len(token) <= 8302
                     or len(token) % 2 or token.strip(b"0123456789abcdef")):
                 raise Unresolved(ticket, "invalid version")
+            raw = bytes.fromhex(token.decode("ascii"))
+            body, crc = raw[:-4], raw[-4:]
+            if body[:2] != b"V1" or zlib.crc32(body).to_bytes(4, "big") != crc:
+                raise Unresolved(ticket, "damaged version")
+            cluster, restore, owner, epoch, _, expires, kind = struct.unpack(">6QB", body[2:51])
+            key = body[51:]
+            if not owner or not epoch or kind > 5 or (not kind and expires):
+                raise Unresolved(ticket, "invalid version fields")
+            if not keys:
+                if key != ticket.key:
+                    raise Unresolved(ticket, "wrong primary key")
+                identity = cluster, restore, owner, epoch
+            if identity != (cluster, restore, owner, epoch) or key in keys:
+                raise Unresolved(ticket, "inconsistent version identities")
+            keys.add(key)
         return tuple(tokens)
 
     def _finish(self, ticket, value=None, error=None):
@@ -225,7 +244,8 @@ class Client:
             if ticket.command == b"BR.APPLYV":
                 if not isinstance(row[7], bytes):
                     raise Unresolved(ticket, "missing saved versions")
-                versions = self._versions(ticket, row[4], row[7].split(), row[6])
+                tokens = row[7].split(b" ") if row[7] else []
+                versions = self._versions(ticket, row[4], tokens, row[6])
             return Result(ticket, bool(row[4]), versions)
         try:
             result = self._request((b"BR.RESULT", ticket.key, ticket.id, b"WITHSTATUS"))
