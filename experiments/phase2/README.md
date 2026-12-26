@@ -1,5 +1,7 @@
 # Phase 2.0–2.3 悲观写入对照
 
+后续的读侧残留锁清理、合批等待预算、分阶段直方图、故障验证和三副本数据见 [Phase 2.4～2.8](tail/README.md)。本页数值和重试设置对应历史版本。
+
 **原版和最终版在同一临时集群直接交替跑五轮。** 元数据和业务键分属两个 TiKV Region，100 并发分槽 INCRBY 的中位吞吐提升 15.7%，写 P99 上升 1.50 ms。32 并发下吞吐提升 38.5%，写 P99 下降 1.63 ms。需要关注高并发时的尾延迟。
 
 ## 原版与最终版
@@ -110,7 +112,7 @@ build_phase base 9ade502
 build_phase p20 fbe6451
 build_phase p21 9974227
 build_phase p22 98d8600
-build_phase p23 HEAD
+build_phase p23 382c11e
 
 compare_phase() {
     python3 tests/compare.py phase2 "$out/$1.$ext" "$out/$2.$ext" --rounds "$3" > "$out/$1-$2.jsonl"

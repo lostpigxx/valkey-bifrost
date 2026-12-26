@@ -1,0 +1,2 @@
+{"reads": 18240, "increments": 5760, "confirmed": 4015, "deadlocks": 7, "conflicts": 381, "point_resolutions": 1730}
+{"admitted": 96, "pending_before_crash": 95, "observed_after_restart": 1}

@@ -56,7 +56,7 @@ valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
 | `timeout_ms` | 5000 | 异步处理时间上限，1 至 120000 毫秒 |
 | `write_batch` | 16 | TiKV 跨键合批上限，取 1 到 16。设为 1 关闭跨键合批，保留同键递增合批 |
 | `point_cleanup` | 1 | GET 快照只对已确认提交的普通锁按键清理。设为 0 恢复 SDK 按 Region 清理 |
-| `write_wait_us` | 1000 | 合批排队达到预算可放宽权重，仍须取得 8 路硬名额。0 关闭，固定并发时忽略 |
+| `write_wait_us` | 1000 | 在途队首不超过两批容量、计划并发低于 8 时，排队达到预算可放宽权重，仍须取得 8 路硬名额。0 关闭，固定并发时忽略 |
 | `write_adaptive` | 1 | 根据积压和排队耗时调整并发及每批上限。设为 0 固定 8 路并发。两种模式每批编码键和输入值合计最多 64 KiB |
 | `cache_entries` | 0 | 0 关闭缓存，最多 4096 项。按条目限制，单个值最大 1 MiB |
 
@@ -90,6 +90,8 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 python3 tests/module.py
 python3 tests/stack.py cargo test --locked -- --ignored
+python3 tests/stack.py --split cargo test --locked -- --ignored
+python3 tests/faults.py
 python3 tests/stack.py python3 tests/module.py
 python3 tests/stack.py python3 tests/cluster.py
 python3 tests/cross.py
@@ -104,7 +106,9 @@ python3 tests/matrix.py --rounds 3 --hot-operations 100000 > target/final.jsonl
 
 ### Phase 2 跨 Region 写入
 
-保留悲观当前读和预写检查。加锁阶段的明确死锁在确认回滚后处理，已锁齐的写集合直接暂存。跨键合批按压力调节并发。`INFO bifrost` 提供分阶段耗时、实际 1PC / 2PC 确认数、锁冲突与拆批原因。本机 100 并发跨区递增在五轮直接对照中吞吐提高 15.7%，写 P99 从 8.23 升至 9.73 ms。参见[逐项压测、尾延迟回退、指标口径和复现步骤](experiments/phase2/README.md)。
+保留悲观当前读和预写检查。加锁阶段的明确死锁在确认回滚后处理，已锁齐的写集合直接暂存。跨键合批按压力调节并发。`INFO bifrost` 提供分阶段耗时、实际 1PC / 2PC 确认数、锁冲突与拆批原因。Phase 2.0～2.3 的本机 100 并发跨区递增在五轮直接对照中吞吐提高 15.7%，写 P99 从 8.23 升至 9.73 ms。参见[逐项压测、尾延迟回退、指标口径和复现步骤](experiments/phase2/README.md)。
+
+Phase 2.3 到最终版的六轮单副本对照中，90% 读负载的写 P99 从 26.31 降到 19.19 ms，分槽纯写从 9.22 升到 15.60 ms。三副本同机测试下，90% 读负载的写 P99 从 67.66 升到 81.56 ms。详见[Phase 2.4～2.8 逐项对照和复现步骤](experiments/phase2/tail/README.md)。新的 `INFO bifrost` 字段包含 `lane_member_wait_p99_us`、`cross_member_wait_p99_us`、`txn_prewrite_p99_us` 等累计分桶上界。区间统计和清锁、排队计数见[架构说明](architecture.md)。
 
 ### 早期跨键合批与错误隔离
 
