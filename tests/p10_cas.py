@@ -62,5 +62,42 @@ def single(c, port):
     assert c("BR.CAS", A, version(c), 1) == 1 and c("BR.PTTL", A) == -1
 
 
+def multi(c, port):
+    guard = b"{demo}guard"
+    put(c, guard, "list")
+    assert c("BR.MSET", A, 100, B, 200) == "OK"
+    assert c("BR.PEXPIRE", A, 600000) == 1
+    vec = c("BR.MGETV", A, B)
+    x, y = (v for _, v in vec)
+    g = version(c, guard)
+    cmd = ("BR.MCAS", 2, A, x, 70, B, y, 230, "CHECK", 1, guard, g)
+    assert c("COMMAND", "GETKEYS", *cmd) == [A, B, guard]
+    assert c("BR.RPUSH", guard, "invalidate") == 4
+    assert c(*cmd) == 0 and c("BR.MGETV", A, B) == vec
+    for args in [(0,), (1, A, x), (2, A, x, 1, A, x, 1), (1, A, x, 1, "CHECK", 1, A, x),
+                 (1, A, x, 1, "CHECK", 0), (1, A, x, 1, "CHECK", 1, guard),
+                 (1, A, x, "CHECK", "CHECK", 2, guard, g), (13, A, x, 1)]:
+        assert c("BR.MCAS", *args).startswith("-ERR")
+    assert c("BR.MCAS", 1, A, x, 3, "CHECK", 1, "other", g).startswith("-CROSSSLOT")
+    assert c("BR.MCAS", 2, A, x, 1, "other", y, 2).startswith("-CROSSSLOT")
+    g = version(c, guard)
+    assert c("BR.MCAS", 2, A, x, 1, guard, g, 12).startswith("-WRONGTYPE")
+    assert c("BR.MGETV", A, B) == vec and version(c, guard) == g
+    assert c(*cmd[:-1], g) == 1 and c("BR.MGET", A, B) == [b"70", b"230"]
+    assert c(*cmd[:-1], g) == 0 and 0 < c("BR.PTTL", A) <= 600000 and version(c, guard) == g
+    x, y = (v for _, v in c("BR.MGETV", A, B))
+    assert c("BR.INCR", B) == 231
+    assert c("BR.MCAS", 2, A, x, 0, B, y, 300) == 0
+    assert c("BR.GETV", A) == [b"70", x]
+    names = [same_lane(i) for i in range(12)]
+    args = [v for i, key in enumerate(names) for v in (key, version(c, key), i)]
+    assert c("BR.MCAS", 12, *args) == 1
+    assert c("BR.MGET", *names) == [str(i).encode() for i in range(12)]
+    assert c("BR.MCAS", 12, *args) == 0
+    # Both a read dependency and a write can be names that never existed.
+    assert c("BR.MCAS", 1, b"{demo}new", version(c, b"{demo}new"), F, "CHECK", 1,
+             b"{demo}missing", version(c, b"{demo}missing")) == 1
+
+
 if __name__ == "__main__":
-    run(single)
+    run(single, multi)

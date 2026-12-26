@@ -36,6 +36,7 @@ impl Plan<'_> {
                         },
                     )?;
                 }
+                Action::Check => {}
                 Action::Delete => {
                     if live.is_none() {
                         return Ok((Reply::Number(0), self.changes));

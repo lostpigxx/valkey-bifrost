@@ -1,5 +1,6 @@
 // Valkey 9.1 ABI adapter. All calls here run on the server's main thread.
 #include "valkeymodule.h"
+#include <strings.h>
 
 extern int bf_submit(void *, unsigned, void **, int);
 extern int bf_reply(void *, void *);
@@ -41,6 +42,30 @@ static int slot_scan(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) 
     if (user) ValkeyModule_FreeModuleUser(user);
     if (denied) return ValkeyModule_ReplyWithError(ctx, "NOPERM SLOTSCAN requires read access to all keys");
     return command(ctx, argv, argc);
+}
+
+// n (key token value)* [CHECK m (key token)*] [ID request-id]
+static int mcas(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
+    long long n, guards = 0;
+    int positions = ValkeyModule_IsKeysPositionRequest(ctx);
+    if (argc < 5 || ValkeyModule_StringToLongLong(argv[1], &n) ||
+        n < 1 || n > 12 || argc < 2 + 3*n)
+        return positions ? VALKEYMODULE_OK : ValkeyModule_WrongArity(ctx);
+    int end = 2 + 3*n;
+    if (argc >= end+2) {
+        size_t len;
+        const char *option = ValkeyModule_StringPtrLen(argv[end], &len);
+        if (len == 5 && !strncasecmp(option, "CHECK", 5) &&
+            (ValkeyModule_StringToLongLong(argv[end+1], &guards) || guards < 1 ||
+             guards > 12-n || argc < end+2+2*guards))
+            return positions ? VALKEYMODULE_OK : ValkeyModule_WrongArity(ctx);
+    }
+    if (positions) {
+        for (int i = 2; i < end; i += 3) ValkeyModule_KeyAtPos(ctx, i);
+        for (int i = 0; i < guards; ++i) ValkeyModule_KeyAtPos(ctx, end+2+2*i);
+        return VALKEYMODULE_OK;
+    }
+    return submit(ctx, argv, argc, 2);
 }
 
 // Dynamic read commands start with numkeys. Never route on a count or option.
@@ -179,6 +204,7 @@ int bf_register(void *ctx, int fd) {
         || ValkeyModule_CreateCommand(ctx, "br.renamenx", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.lmove", command, write, 1, 2, 1)
         || ValkeyModule_CreateCommand(ctx, "br.rpoplpush", command, write, 1, 2, 1)
+        || ValkeyModule_CreateCommand(ctx, "br.mcas", mcas, "write blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.sintercard", intercard,
                                        "readonly blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.mget", command, "readonly blocking deny-script", 1, -1, 1)

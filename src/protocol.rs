@@ -383,6 +383,9 @@ impl Request {
         if slot >= 16384 {
             return Err(Error::Arguments);
         }
+        if cmd.eq_ignore_ascii_case(b"BR.MCAS") {
+            return Compare::multi(slot, key, tail);
+        }
         if cmd.eq_ignore_ascii_case(b"BR.DELID") || cmd.eq_ignore_ascii_case(b"BR.MSETNXID") {
             let [first, ..] = tail else {
                 return Err(Error::Arguments);

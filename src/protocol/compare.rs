@@ -5,6 +5,7 @@ use super::*;
 pub enum Action {
     Put(Vec<u8>, Expiry),
     Delete,
+    Check,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -21,6 +22,62 @@ pub struct Compare {
 }
 
 impl Compare {
+    pub(super) fn multi(slot: u16, count: &[u8], args: &[&[u8]]) -> Result<Request> {
+        let count = integer(count).map_err(|_| Error::Arguments)?;
+        if !(1..=12).contains(&count) {
+            return Err(Error::Arguments);
+        }
+        let (writes, tail) = args
+            .split_at_checked(3 * count as usize)
+            .ok_or(Error::Arguments)?;
+        let checks = match tail {
+            [] => &[][..],
+            [flag, n, checks @ ..] if flag.eq_ignore_ascii_case(b"CHECK") => {
+                let n = integer(n).map_err(|_| Error::Arguments)?;
+                if !(1..=12 - count).contains(&n) || checks.len() != n as usize * 2 {
+                    return Err(Error::Arguments);
+                }
+                checks
+            }
+            _ => return Err(Error::Arguments),
+        };
+        let mut terms = Vec::new();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut bytes = 0;
+        for chunk in writes.chunks(3).chain(checks.chunks(2)) {
+            let name = chunk[0];
+            if name.len() > MAX_KEY {
+                return Err(Error::TooLarge);
+            }
+            if key_slot(name) != slot {
+                return Err(Error::CrossSlot);
+            }
+            if !seen.insert(name) {
+                return Err(Error::Arguments);
+            }
+            let version = Version::parse(name, chunk[1])?;
+            let action = if let Some(v) = chunk.get(2) {
+                bytes += v.len();
+                if v.len() > MAX_VALUE || bytes > 4 * MAX_VALUE {
+                    return Err(Error::TooLarge);
+                }
+                Action::Put(v.to_vec(), Expiry::Keep)
+            } else {
+                Action::Check
+            };
+            terms.push(Term {
+                name: name.to_vec(),
+                version,
+                action,
+            });
+        }
+        Ok(Request {
+            key: terms[0].name.clone(),
+            slot,
+            op: Operation::Compare(Self { terms, multi: true }, None),
+        })
+    }
+
     pub(super) fn single(cmd: &[u8], key: &[u8], args: &[&[u8]]) -> Result<Operation> {
         let [raw, rest @ ..] = args else {
             return Err(Error::Arguments);
