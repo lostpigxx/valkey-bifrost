@@ -352,6 +352,13 @@ unsafe extern "C" fn bf_reply(ctx: Ptr, result: Ptr) -> c_int {
 unsafe fn send_reply(ctx: Ptr, reply: &Reply) -> c_int {
     unsafe {
         match reply {
+            Reply::Array(items) => {
+                let rc = bf_array(ctx, items.len() as i64);
+                for item in items {
+                    send_reply(ctx, item);
+                }
+                rc
+            }
             Reply::Status(result) => {
                 let rc = bf_array(ctx, 2);
                 if let Some(item) = result {

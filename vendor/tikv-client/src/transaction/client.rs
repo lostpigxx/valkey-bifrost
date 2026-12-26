@@ -69,6 +69,11 @@ impl Clone for Client {
 }
 
 impl Client {
+    /// Bifrost binds comparison tokens to the connected PD cluster.
+    pub async fn cluster_id(&self) -> u64 {
+        self.pd.cluster_id().await
+    }
+
     /// Create a transactional [`Client`] and connect to the TiKV cluster.
     ///
     /// Because TiKV is managed by a [PD](https://github.com/pingcap/pd/) cluster, the endpoints for

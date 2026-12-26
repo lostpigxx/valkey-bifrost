@@ -60,8 +60,11 @@ impl Version {
             return Err(Error::Arguments);
         }
         let mut nums = body[2..50]
-            .chunks_exact(8)
-            .map(|c| u64::from_be_bytes(c.try_into().unwrap()));
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .copied()
+            .map(u64::from_be_bytes);
         let mut next = || nums.next().unwrap();
         let token = Self {
             cluster: next(),

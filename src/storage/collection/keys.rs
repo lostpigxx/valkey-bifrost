@@ -3,6 +3,7 @@ use super::*;
 use crate::protocol::{KeyOp, TransferMode};
 
 mod scan;
+mod version;
 
 enum Live {
     String(Record),

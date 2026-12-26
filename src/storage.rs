@@ -140,7 +140,12 @@ impl Authority {
 
 impl Store {
     pub fn memory() -> Self {
-        Self::new(Backend::Memory(Mutex::new(Map::new())), Owner::default())
+        use std::hash::{BuildHasher, RandomState};
+        // An ephemeral incarnation per in-process store. Cluster zero is
+        // reserved for memory. Reloads cannot reuse prior missing-key tokens.
+        let id = RandomState::new().hash_one("bifrost memory").max(1);
+        let db = Map::from([(vec![8], id.to_be_bytes().to_vec())]);
+        Self::new(Backend::Memory(Mutex::new(db)), Owner::default())
     }
 
     pub fn tikv(endpoints: Vec<String>, owner: Owner) -> Self {
@@ -254,6 +259,7 @@ impl Store {
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
         match &req.op {
+            Operation::Versioned(read) => return self.versioned(&req, read).await,
             Operation::SlotScan(scan) => return self.slot_scan(&req, scan).await,
             Operation::List(op, _) => return self.list(&req, op).await,
             Operation::Sorted(op) => return self.sorted(&req, op).await,

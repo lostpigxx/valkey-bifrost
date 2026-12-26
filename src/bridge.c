@@ -132,7 +132,7 @@ int bf_init(void *ctx) {
 int bf_register(void *ctx, int fd) {
     disconnected = timed_out = 0;
     const char *write = "write blocking deny-script";
-    const char *reads[] = {"br.get", "br.result", "br.ttl", "br.pttl", "br.type",
+    const char *reads[] = {"br.version", "br.getv", "br.hgetv", "br.get", "br.result", "br.ttl", "br.pttl", "br.type",
                            "br.hget", "br.hexists", "br.hlen", "br.hstrlen", "br.hmget",
                            "br.hgetall", "br.hkeys", "br.hvals", "br.hscan",
                            "br.sismember", "br.scard", "br.smembers", "br.smismember", "br.sscan",
@@ -157,7 +157,7 @@ int bf_register(void *ctx, int fd) {
     for (int i = 0; stores[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, stores[i], command, write, 1, -1, 1))
             return VALKEYMODULE_ERR;
-    const char *algebra[] = {"br.exists", "br.sunion", "br.sinter", "br.sdiff", NULL};
+    const char *algebra[] = {"br.mgetv", "br.exists", "br.sunion", "br.sinter", "br.sdiff", NULL};
     for (int i = 0; algebra[i]; i++)
         if (ValkeyModule_CreateCommand(ctx, algebra[i], command, "readonly blocking deny-script", 1, -1, 1))
             return VALKEYMODULE_ERR;

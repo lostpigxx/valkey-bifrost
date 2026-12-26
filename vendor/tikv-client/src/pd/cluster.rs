@@ -24,7 +24,7 @@ use crate::Timestamp;
 
 /// A PD cluster.
 pub struct Cluster {
-    id: u64,
+    pub(super) id: u64,
     client: pdpb::pd_client::PdClient<Channel>,
     keyspace_client: keyspacepb::keyspace_client::KeyspaceClient<Channel>,
     members: pdpb::GetMembersResponse,

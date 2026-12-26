@@ -123,6 +123,10 @@ macro_rules! retry {
 }
 
 impl RetryClient<Cluster> {
+    pub(super) async fn cluster_id(&self) -> u64 {
+        self.cluster.read().await.0.id
+    }
+
     pub async fn gc_safe_point(self: Arc<Self>) -> Result<u64> {
         retry_mut!(self, "get_gc_safepoint", |cluster| async {
             cluster.gc_safe_point(self.timeout).await

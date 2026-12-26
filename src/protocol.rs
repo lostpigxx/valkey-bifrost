@@ -74,6 +74,7 @@ impl Error {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Reply {
+    Array(Vec<Reply>),
     Scored(Vec<(Vec<u8>, Score)>, bool),
     ZScan(Vec<u8>, Vec<(Vec<u8>, Score)>),
     Status(Option<Box<Reply>>),
@@ -108,7 +109,16 @@ pub enum KeyOp {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VersionRead {
+    Type,
+    Get,
+    Many(Vec<Vec<u8>>),
+    Field(Vec<u8>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
+    Versioned(VersionRead),
     Keys(KeyOp, Option<RequestId>),
     ExistsMany(Vec<Vec<u8>>),
     SlotScan(SlotScan),
@@ -429,6 +439,22 @@ impl Request {
             });
         }
         let op = match tail {
+            [] if cmd.eq_ignore_ascii_case(b"BR.VERSION") => {
+                Operation::Versioned(VersionRead::Type)
+            }
+            [] if cmd.eq_ignore_ascii_case(b"BR.GETV") => Operation::Versioned(VersionRead::Get),
+            [field] if cmd.eq_ignore_ascii_case(b"BR.HGETV") => {
+                if field.len() > MAX_FIELD {
+                    return Err(Error::TooLarge);
+                }
+                Operation::Versioned(VersionRead::Field(field.to_vec()))
+            }
+            _ if cmd.eq_ignore_ascii_case(b"BR.MGETV") => {
+                validate_keys(slot, &args[1..], false)?;
+                Operation::Versioned(VersionRead::Many(
+                    args[1..].iter().map(|k| k.to_vec()).collect(),
+                ))
+            }
             _ if cmd
                 .get(..4)
                 .is_some_and(|s| s.eq_ignore_ascii_case(b"BR.Z")) =>
@@ -574,6 +600,7 @@ impl Request {
             Operation::Get
                 | Operation::Type
                 | Operation::MGet(_)
+                | Operation::Versioned(_)
                 | Operation::ExistsMany(_)
                 | Operation::SlotScan(_)
                 | Operation::Exists

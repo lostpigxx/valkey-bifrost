@@ -2,6 +2,15 @@
 //! an offline restore invalidates all tokens for the old incarnation.
 use super::*;
 
+pub(super) fn incarnation(raw: Option<&Vec<u8>>) -> Result<u64> {
+    let Some(bytes) = raw else { return Ok(0) };
+    let n = u64::from_be_bytes(bytes.as_slice().try_into().map_err(|_| Error::Corrupt)?);
+    if n == 0 {
+        return Err(Error::Corrupt);
+    }
+    Ok(n)
+}
+
 pub(super) fn key(data: &[u8]) -> Vec<u8> {
     debug_assert_eq!(data[0], 2);
     let mut out = data.to_vec();
