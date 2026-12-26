@@ -3,16 +3,9 @@ from random import Random
 
 from p9_keys import A, B, F
 from p8_list import check
-from regions import BOUNDARY, local_api, split
+from regions import assert_boundary, split
 from stack import tikv
 from receipts import token
-
-
-def assert_boundary(pd):
-    # TiKV may split additional ranges while the model runs.
-    cuts = [r["start_key"].upper() for r in local_api(pd)("regions")["regions"]]
-    assert BOUNDARY in cuts, cuts
-    print("Region boundaries", cuts[:12])
 
 
 def model(c, port):

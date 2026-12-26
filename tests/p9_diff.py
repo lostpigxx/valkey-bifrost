@@ -3,7 +3,7 @@ import random
 
 from module import Client, valkey
 from p9_keys import A, B, F, read, SEED
-from regions import split
+from regions import assert_boundary, split
 from stack import tikv
 
 KEYS = [A, B, b"{demo}\x00\xff"]
@@ -58,7 +58,7 @@ if __name__ == "__main__":
     for version in (2, 3):
         check("backend=memory", version)
     with tikv() as pd:
-        separated = split(pd)
+        split(pd)
         for version in (2, 3):
             check(f"pd_endpoints={pd}", version)
-        assert separated()
+        assert_boundary(pd)

@@ -24,6 +24,13 @@ def local_api(pd):
     return api
 
 
+def assert_boundary(pd):
+    # TiKV may split additional ranges while the model runs.
+    cuts = [r["start_key"].upper() for r in local_api(pd)("regions")["regions"]]
+    assert BOUNDARY in cuts, cuts
+    print("Region boundaries", cuts[:12])
+
+
 def split(pd, replicas=1):
     api = local_api(pd)
 
