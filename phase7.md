@@ -35,3 +35,8 @@
 ## P7.7 ZSet 版本缓存、整键过期与两类索引回收
 
 - fault 模块 `tests/p7_zset.py` 的 lifetime 及 `python3 tests/p7_lifecycle.py` 通过。包括类型隔离、TTL 保留与更新、缓存负结果、覆盖、授权转移、锁前变化和补锁时源过期。晚到的旧缓存填充不遮蔽新分数。过期候选被 Hash 替换后只回收旧代 05/06，未改变新对象和 revision。
+
+## P7.8 混合归档 v4 与按槽只读一致性检查
+
+- fault 模块 `python3 tests/p7_restore.py` 通过 v3 升级、混合类型导出、丢失导入确认后只读 verify、全新集群恢复及逐字节再导出。22 份重新计算 CRC 的损坏输入全部被 verify 与 import 拒绝，目标仍为空。检查 05/06 双向对应、数量、字节、槽、授权与回执。旧代记录独立计数。
+- `python3 tests/stack.py cargo test --locked --lib audit_missing_or_orphan_index_is_read_only -- --ignored` 在集成回归中通过。真实 TiKV 上分别移除有效反向记录、添加孤立反向记录，连续检查均拒绝且 revision 不变。检查不修复数据。

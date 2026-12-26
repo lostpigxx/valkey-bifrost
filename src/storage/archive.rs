@@ -6,6 +6,7 @@ use crate::protocol::key_slot;
 use std::collections::BTreeMap;
 
 const LEGACY: &[u8; 8] = b"BFRST001";
+const SORTED: &[u8; 8] = b"BFRST004";
 const SETS: &[u8; 8] = b"BFRST003";
 const TYPED: &[u8; 8] = b"BFRST002";
 const MAX_RECORDS: usize = 65_536;
@@ -29,6 +30,13 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 
 impl Archive {
     fn magic(&self) -> &'static [u8; 8] {
+        if self.rows.iter().any(|(k, v)| {
+            matches!(k.first(), Some(6))
+                || (k.first() == Some(&2) && v == object::ZSET)
+                || (k.first() == Some(&3) && receipt::is_score(v))
+        }) {
+            return SORTED;
+        }
         if self.rows.iter().any(|(k, v)| {
             (k.first() == Some(&2) && v == object::SET)
                 || (k.first() == Some(&3) && receipt::is_move(v))
@@ -110,6 +118,9 @@ impl Archive {
         if slot != key_slot(name) || raw.len() > crate::protocol::MAX_VALUE {
             return Err(Error::Corrupt);
         }
+        if key[0] == 6 && !raw.is_empty() {
+            return Err(Error::Corrupt);
+        }
         let meta = self
             .rows
             .get(&stripe_key(slot, stripe(name)))
@@ -122,8 +133,16 @@ impl Archive {
                 state,
                 self.rows.get(&data_key(slot, name)).map(Vec::as_slice),
             )?;
-            if generation == h.generation && h.kind == object::Kind::Set && !raw.is_empty() {
-                return Err(Error::Corrupt);
+            if generation == h.generation {
+                match (h.kind, key[0]) {
+                    (object::Kind::ZSet, 5) => {
+                        crate::protocol::Score::decode(raw)?;
+                    }
+                    (object::Kind::ZSet, 6) => {}
+                    (_, 6) => return Err(Error::Corrupt),
+                    (object::Kind::Set, _) if !raw.is_empty() => return Err(Error::Corrupt),
+                    _ => {}
+                }
             }
             if generation > h.generation {
                 return Err(Error::Corrupt);
@@ -182,10 +201,36 @@ impl Archive {
                     remaining.insert(key.clone(), (h.count as usize, h.bytes as usize));
                     name
                 }
-                5 => {
-                    let (name, _, field) = object::field_parts(key)?;
+                6 => {
+                    let (name, generation, member) = object::field_parts(key)?;
                     if !self.current_field(key, raw)? {
                         return Err(Error::Corrupt);
+                    }
+                    let mut forward = object::prefix(slot, name, generation);
+                    let score = &key[forward.len()..forward.len() + 8];
+                    forward.extend_from_slice(member);
+                    if self.rows.get(&forward).map(Vec::as_slice) != Some(score) {
+                        return Err(Error::Corrupt);
+                    }
+                    name
+                }
+                5 => {
+                    let (name, generation, field) = object::field_parts(key)?;
+                    if !self.current_field(key, raw)? {
+                        return Err(Error::Corrupt);
+                    }
+                    if self.rows.get(&data_key(slot, name)).map(Vec::as_slice) == Some(object::ZSET)
+                    {
+                        let reverse = object::order_key(
+                            slot,
+                            name,
+                            generation,
+                            crate::protocol::Score::decode(raw)?,
+                            field,
+                        );
+                        if self.rows.get(&reverse).map(Vec::as_slice) != Some(&[]) {
+                            return Err(Error::Corrupt);
+                        }
                     }
                     let (count, bytes) = remaining
                         .get_mut(&object::header_key(slot, name))
@@ -228,45 +273,68 @@ impl Archive {
 
 impl Store {
     pub async fn export(&self) -> Result<Archive> {
+        Ok(self.scan_namespace(None).await?.0)
+    }
+
+    /// Audit one slot at one timestamp. No sweep, repair or revision update.
+    pub async fn check(&self, slot: u16) -> Result<(usize, usize)> {
+        self.status(slot).await?.check(self.owner)?;
+        let (archive, retired) = self.scan_namespace(Some(slot)).await?;
+        Ok((archive.count(), retired))
+    }
+
+    async fn scan_namespace(&self, slot: Option<u16>) -> Result<(Archive, usize)> {
         let client = self.client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
         let version = ts.version();
         let mut snapshot = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
         let mut archive = Archive::default();
-        let mut start = vec![1u8];
         let mut bytes = FRAMING;
-        loop {
-            let mut done = true;
-            for KvPair(k, v) in snapshot
-                .scan(start.clone()..vec![6u8], 8)
-                .await
-                .map_err(unavailable)?
-            {
-                let key: Vec<u8> = k.into();
-                if key < start {
-                    return Err(Error::Corrupt);
+        let mut retired = 0;
+        let ranges = match slot {
+            Some(slot) => (1..=6)
+                .map(|kind| (sweep::prefix(kind, slot), sweep::prefix(kind, slot + 1)))
+                .collect::<Vec<_>>(),
+            None => vec![(vec![1], vec![7])],
+        };
+        for (mut start, end) in ranges {
+            loop {
+                let mut done = true;
+                for KvPair(k, v) in snapshot
+                    .scan(start.clone()..end.clone(), 8)
+                    .await
+                    .map_err(unavailable)?
+                {
+                    let key: Vec<u8> = k.into();
+                    if key < start {
+                        return Err(Error::Corrupt);
+                    }
+                    done = false;
+                    start = key.clone();
+                    start.push(0);
+                    if matches!(key.first(), Some(5 | 6)) && !archive.current_field(&key, &v)? {
+                        retired += 1;
+                        continue;
+                    }
+                    bytes += 8 + key.len() + v.len();
+                    if archive.count() >= MAX_RECORDS || bytes > MAX_ARCHIVE_BYTES {
+                        return Err(Error::ArchiveLimit);
+                    }
+                    archive.rows.insert(key, v);
                 }
-                done = false;
-                start = key.clone();
-                start.push(0);
-                if key.first() == Some(&5) && !archive.current_field(&key, &v)? {
-                    continue;
+                #[cfg(feature = "fault-injection")]
+                tikv_client::test_gate::pause("export_page").await;
+                if done {
+                    break;
                 }
-                bytes += 8 + key.len() + v.len();
-                if archive.count() >= MAX_RECORDS || bytes > MAX_ARCHIVE_BYTES {
-                    return Err(Error::ArchiveLimit);
-                }
-                archive.rows.insert(key, v);
             }
-            #[cfg(feature = "fault-injection")]
-            tikv_client::test_gate::pause("export_page").await;
-            if done {
-                break;
+            if let Some(slot) = slot {
+                State::root(archive.rows.get(&slot_key(slot)).cloned())?.check(self.owner)?;
             }
         }
         check_snapshot(client, version).await?;
         archive.validate()?;
-        Ok(archive)
+        Ok((archive, retired))
     }
 
     /// Only for an offline, empty target. A shared pessimistic lock on the
@@ -289,7 +357,7 @@ impl Store {
             let version = ts.version();
             let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
             if view
-                .scan_keys(vec![1u8]..vec![6u8], 1)
+                .scan_keys(vec![1u8]..vec![7u8], 1)
                 .await
                 .map_err(unavailable)?
                 .next()
@@ -336,6 +404,49 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires isolated TiKV via tests/stack.py"]
+    async fn audit_missing_or_orphan_index_is_read_only() {
+        let pd = std::env::var("BIFROST_TEST_PD").unwrap();
+        let store = Store::tikv(vec![pd], Owner::default());
+        let name = b"{p7-corrupt}z";
+        let slot = key_slot(name);
+        assert_eq!(store.check(slot).await, Ok((0, 0)));
+        store
+            .execute(Request::parse(slot, &[b"BR.ZADD", name, b"2", b"m"]).unwrap())
+            .await
+            .unwrap();
+        let baseline = store.check(slot).await.unwrap();
+        let state = store.status(slot).await.unwrap();
+        let client = store.client().await.unwrap();
+        let key =
+            |n| object::order_key(slot, name, 1, crate::protocol::Score::new(n).unwrap(), b"m");
+        for (score, add, valid) in [
+            (2., false, false),
+            (2., true, true),
+            (3., true, false),
+            (3., false, true),
+        ] {
+            let mut tx = begin(client).await.unwrap();
+            let k = key(score);
+            assert_eq!(tx.get_for_update(k.clone()).await.unwrap().is_none(), add);
+            if add {
+                tx.put(k, vec![]).await.unwrap();
+            } else {
+                tx.delete(k).await.unwrap();
+            }
+            confirmed(tx.commit().await).unwrap();
+            let expected = if valid {
+                Ok(baseline)
+            } else {
+                Err(Error::Corrupt)
+            };
+            assert_eq!(store.check(slot).await, expected);
+            assert_eq!(store.check(slot).await, expected);
+            assert_eq!(store.status(slot).await.unwrap(), state);
+        }
+    }
 
     #[test]
     fn validate_legacy_and_reject_inconsistent_authority() {

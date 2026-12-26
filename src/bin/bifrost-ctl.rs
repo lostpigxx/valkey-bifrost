@@ -10,7 +10,7 @@ use std::{
     os::unix::fs::OpenOptionsExt,
 };
 
-const USAGE: &str = "usage: bifrost-ctl PD[,PD...] SLOT [EXPECTED_OWNER EXPECTED_EPOCH NEW_OWNER | sweep OWNER EPOCH]
+const USAGE: &str = "usage: bifrost-ctl PD[,PD...] SLOT [EXPECTED_OWNER EXPECTED_EPOCH NEW_OWNER | sweep OWNER EPOCH | check OWNER EPOCH]
        bifrost-ctl export PD FILE
        bifrost-ctl verify [PD] FILE
        bifrost-ctl import PD FILE";
@@ -82,7 +82,7 @@ async fn slot_command(args: &[String]) -> Result<(), &'static str> {
     let endpoints = pd.split(',').map(str::to_owned).collect();
     let state = match rest {
         [] => Store::tikv(endpoints, Owner::default()).status(slot).await,
-        [action, id, epoch] if action == "sweep" => {
+        [action, id, epoch] if action == "sweep" || action == "check" => {
             let store = Store::tikv(
                 endpoints,
                 Owner {
@@ -90,6 +90,11 @@ async fn slot_command(args: &[String]) -> Result<(), &'static str> {
                     epoch: owner_number(epoch)?,
                 },
             );
+            if action == "check" {
+                let (records, retired) = store.check(slot).await.map_err(|e| e.message())?;
+                println!("slot={slot} checked records={records} retired={retired}");
+                return Ok(());
+            }
             let [data, receipts, fields] =
                 store.sweep_details(slot).await.map_err(|e| e.message())?;
             print!("slot={slot} data_deleted={data} receipts_deleted={receipts}");
