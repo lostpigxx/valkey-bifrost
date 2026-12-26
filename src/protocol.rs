@@ -48,11 +48,119 @@ pub enum Reply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Operation {
     Get,
-    Set(Vec<u8>, Option<u64>),
+    Exists,
+    Ttl { millis: bool },
+    Set(Vec<u8>, SetOptions),
+    Expire(u64),
+    Persist,
+    GetDel,
+    GetEx(Expiry),
     Del,
     IncrBy(i64),
     IncrOnce(i64, RequestId),
     Result(RequestId),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Expiry {
+    #[default]
+    Permanent,
+    Keep,
+    After(u64),
+    // Original BR.SET EX permits the entire on-disk u64 millisecond range.
+    SetEx(u64),
+    At(u64),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Condition {
+    #[default]
+    Always,
+    Absent,
+    Present,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SetOptions {
+    pub condition: Condition,
+    pub expiry: Expiry,
+}
+
+fn duration(raw: &[u8], seconds: bool, allow_delete: bool) -> Result<u64> {
+    let n = integer(raw).map_err(|_| Error::Expiration)?;
+    if n <= 0 {
+        return if allow_delete {
+            Ok(0)
+        } else {
+            Err(Error::Expiration)
+        };
+    }
+    let scale = if seconds { 1000 } else { 1 };
+    n.checked_mul(scale)
+        .map(|n| n as u64)
+        .ok_or(Error::Expiration)
+}
+
+fn expiry(unit: &[u8], raw: &[u8], allow_absolute: bool) -> Result<Expiry> {
+    if !allow_absolute && unit.eq_ignore_ascii_case(b"EX") {
+        let seconds = integer(raw).map_err(|_| Error::Expiration)?;
+        if seconds <= 0 {
+            return Err(Error::Expiration);
+        }
+        return (seconds as u64)
+            .checked_mul(1000)
+            .map(Expiry::SetEx)
+            .ok_or(Error::Expiration);
+    }
+    if unit.eq_ignore_ascii_case(b"EX") || unit.eq_ignore_ascii_case(b"PX") {
+        return Ok(Expiry::After(duration(
+            raw,
+            unit.eq_ignore_ascii_case(b"EX"),
+            false,
+        )?));
+    }
+    if allow_absolute && (unit.eq_ignore_ascii_case(b"EXAT") || unit.eq_ignore_ascii_case(b"PXAT"))
+    {
+        return Ok(Expiry::At(duration(
+            raw,
+            unit.eq_ignore_ascii_case(b"EXAT"),
+            false,
+        )?));
+    }
+    Err(Error::Arguments)
+}
+
+impl SetOptions {
+    fn parse(mut args: &[&[u8]]) -> Result<Self> {
+        let mut opts = Self::default();
+        while let [tag, rest @ ..] = args {
+            args = rest;
+            if tag.eq_ignore_ascii_case(b"NX") || tag.eq_ignore_ascii_case(b"XX") {
+                if opts.condition != Condition::Always {
+                    return Err(Error::Arguments);
+                }
+                opts.condition = if tag.eq_ignore_ascii_case(b"NX") {
+                    Condition::Absent
+                } else {
+                    Condition::Present
+                };
+            } else {
+                if opts.expiry != Expiry::Permanent {
+                    return Err(Error::Arguments);
+                }
+                opts.expiry = if tag.eq_ignore_ascii_case(b"KEEPTTL") {
+                    Expiry::Keep
+                } else {
+                    let [raw, tail @ ..] = rest else {
+                        return Err(Error::Arguments);
+                    };
+                    args = tail;
+                    expiry(tag, raw, false)?
+                };
+            }
+        }
+        Ok(opts)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +232,29 @@ impl Request {
         }
         let op = match tail {
             [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,
+            [] if cmd.eq_ignore_ascii_case(b"BR.EXISTS") => Operation::Exists,
+            [] if cmd.eq_ignore_ascii_case(b"BR.TTL") => Operation::Ttl { millis: false },
+            [] if cmd.eq_ignore_ascii_case(b"BR.PTTL") => Operation::Ttl { millis: true },
+            [] if cmd.eq_ignore_ascii_case(b"BR.PERSIST") => Operation::Persist,
+            [] if cmd.eq_ignore_ascii_case(b"BR.GETDEL") => Operation::GetDel,
+            [] if cmd.eq_ignore_ascii_case(b"BR.INCR") => Operation::IncrBy(1),
+            [] if cmd.eq_ignore_ascii_case(b"BR.DECR") => Operation::IncrBy(-1),
+            [n] if cmd.eq_ignore_ascii_case(b"BR.EXPIRE") => {
+                Operation::Expire(duration(n, true, true)?)
+            }
+            [n] if cmd.eq_ignore_ascii_case(b"BR.PEXPIRE") => {
+                Operation::Expire(duration(n, false, true)?)
+            }
+            [] if cmd.eq_ignore_ascii_case(b"BR.GETEX") => Operation::Get,
+            [flag]
+                if cmd.eq_ignore_ascii_case(b"BR.GETEX")
+                    && flag.eq_ignore_ascii_case(b"PERSIST") =>
+            {
+                Operation::GetEx(Expiry::Permanent)
+            }
+            [unit, n] if cmd.eq_ignore_ascii_case(b"BR.GETEX") => {
+                Operation::GetEx(expiry(unit, n, true)?)
+            }
             [] if cmd.eq_ignore_ascii_case(b"BR.DEL") => Operation::Del,
             [id] if cmd.eq_ignore_ascii_case(b"BR.RESULT") => {
                 Operation::Result(RequestId::parse(id)?)
@@ -138,18 +269,7 @@ impl Request {
                 if value.len() > MAX_VALUE {
                     return Err(Error::TooLarge);
                 }
-                let ttl_ms = match options {
-                    [] => None,
-                    [ex, seconds] if ex.eq_ignore_ascii_case(b"EX") => {
-                        let n = integer(seconds).map_err(|_| Error::Expiration)?;
-                        if n < 1 {
-                            return Err(Error::Expiration);
-                        }
-                        Some((n as u64).checked_mul(1000).ok_or(Error::Expiration)?)
-                    }
-                    _ => return Err(Error::Arguments),
-                };
-                Operation::Set(value.to_vec(), ttl_ms)
+                Operation::Set(value.to_vec(), SetOptions::parse(options)?)
             }
             _ => return Err(Error::Arguments),
         };
@@ -161,7 +281,10 @@ impl Request {
     }
 
     pub fn is_read(&self) -> bool {
-        matches!(self.op, Operation::Get | Operation::Result(_))
+        matches!(
+            self.op,
+            Operation::Get | Operation::Exists | Operation::Ttl { .. } | Operation::Result(_)
+        )
     }
 }
 
@@ -191,7 +314,13 @@ mod tests {
             (
                 16383,
                 b"\xff\0".to_vec(),
-                Operation::Set(vec![], Some(2000))
+                Operation::Set(
+                    vec![],
+                    SetOptions {
+                        expiry: Expiry::SetEx(2000),
+                        ..Default::default()
+                    }
+                )
             )
         );
         assert_eq!(

@@ -42,3 +42,22 @@ target/release/bifrost-ctl 127.0.0.1:2379 903 sweep 1 1
 工具用同一个 PD 快照分页扫描 02、03 两个前缀，每页最多 8 条。逐条对过期候选的分区与目标做悲观当前读，必要时锁根，校验 owner/epoch、原始字节完全相同及锁后 PD 时间。续期、覆盖、已删除均跳过。清除数据和推进分区版本原子提交，过期结果记录独立删除，无须改变业务缓存版本。每条单独确认，输出 data_deleted 和 receipts_deleted。中止、超时或失权时可能部分完成，先检查授权和现状，下一次扫描重新判定。没有后台常驻线程，未运行清理的槽会持续占用存储，内存后端只做逻辑过期。
 
 验收通过。`python3 tests/sweep.py` 切分 Region，20 个相互前缀重叠的键中删除 18 个和 1 个过期结果，续期值、永久空值及未过期结果都在，第二遍删除 0 条。过期 ID 仍拒绝重发。`python3 tests/stack.py --split cargo test --locked stale_cleanup -- --ignored` 验证清理等锁期间发生覆盖，锁释放后保留新值及其版本，交接后拒绝旧进程清理。相等边界见 `cargo test --locked layout_and_deadlines`。未模拟长扫描跨 TiKV GC 安全点或进程恰在清理提交时崩溃。
+
+## P3.3 单键 String
+
+所有键值保持二进制安全。布尔结果为 0 或 1，空回复与零长度值分开。每个参数独立传给 valkey-cli 或 RESP。旧的 GET、SET、DEL、INCRBY 接口继续可用。
+
+| 命令 | 规则 |
+| --- | --- |
+| `BR.EXISTS k` | 当前快照存在且未过期返回 1 |
+| `BR.SET k v [NX或XX] [EX 秒或PX 毫秒或KEEPTTL]` | 条件和期限的顺序可换，条件和期限各只能出现一次。NX 仅缺失时成功，XX 仅存在时成功。成功返回 OK，条件不满足返回空。KEEPTTL 只继承有效键的期限，默认清除旧期限 |
+| `BR.TTL k`、`BR.PTTL k` | 缺失或过期返回 -2，永久返回 -1。剩余时间分别按最近整秒（500 ms 向上）和毫秒返回 |
+| `BR.EXPIRE k 秒`、`BR.PEXPIRE k 毫秒` | 有效键改期限返回 1，非正数立即删除，缺失返回 0 |
+| `BR.PERSIST k` | 仅移除有效期限时返回 1 |
+| `BR.INCR k`、`BR.DECR k` | 等价于无 ID 的 INCRBY 1 或 -1，沿用整数边界和 TTL |
+| `BR.GETDEL k` | 原子返回并删除有效值，缺失返回空 |
+| `BR.GETEX k [EX 秒或PX 毫秒或EXAT 秒或PXAT 毫秒或PERSIST]` | 返回原有效值，不带选项时仅读取。带选项时设置相对期限、Unix 绝对期限或移除期限，已过去的绝对期限立即删除。缺失返回空 |
+
+SET 与 GETEX 的期限参数必须为正整数。新期限按有符号 64 位毫秒检查溢出，保留旧 SET EX 的无符号存储范围，极长旧期限的 PTTL 若无法表示会报溢出。只读元信息与数据在同一授权快照判断。条件写、取后改和过期操作均在锁齐后判定，不进入独立键合批。条件失败、缺失时的 GETDEL、没有期限的 PERSIST 等无变更分支回滚释放锁，不创建分区、不推进版本。旧 DEL 仍可物理清除已过期项。
+
+验收通过。`cargo test --locked` 覆盖秒取整、恰好到期、旧 EX 范围与条件失败不推进版本。`python3 tests/strings.py` 在内存和切分 TiKV 上验证 RESP2/3、二进制值、冲突选项、期限继承和溢出，12 路 NX、GETDEL 各有且仅有一个成功者。首次合跑跨 Region Rust 测试有 3 项失败，P3.1 和 P3.2 用了原最大批次测试的槽 1301/1302。改为独立槽 3101/3201 后 `python3 tests/stack.py --split cargo test --locked -- --ignored` 的 18 项全部通过，结果查询和双缓存模型也通过。未覆盖所有命令组合的并发历史，EXPIRE/PEXPIRE 仅实现基本形式。

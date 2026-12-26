@@ -10,10 +10,12 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod cross;
 mod metrics;
 mod receipt;
+mod string;
 mod sweep;
 pub use cross::MAX_BATCH;
 use metrics::Metrics;
 use std::sync::atomic::Ordering::Relaxed;
+use string::{change, visible, Effect};
 use tikv_client::transaction::Mutation;
 use tikv_client::{CheckLevel, KvPair, Transaction, TransactionClient, TransactionOptions};
 use tokio::sync::{Mutex, OnceCell};
@@ -54,36 +56,8 @@ fn now_ms() -> Result<u64> {
         .as_millis() as u64)
 }
 
-fn change(op: Operation, old: Option<&Record>, now: u64) -> Result<(Reply, Option<Record>)> {
-    let live = old.filter(|r| r.live(now));
-    match op {
-        Operation::Set(value, ttl) => {
-            let expires = match ttl {
-                Some(ms) => now.checked_add(ms).ok_or(Error::Expiration)?,
-                None => 0,
-            };
-            Ok((Reply::Ok, Some(Record { expires, value })))
-        }
-        Operation::Del => Ok((Reply::Number(i64::from(live.is_some())), None)),
-        Operation::IncrBy(delta) | Operation::IncrOnce(delta, _) => {
-            let (value, expires) = match live {
-                Some(r) => (integer(&r.value)?, r.expires),
-                None => (0, 0),
-            };
-            let n = value.checked_add(delta).ok_or(Error::Overflow)?;
-            Ok((
-                Reply::Number(n),
-                Some(Record {
-                    expires,
-                    value: n.to_string().into_bytes(),
-                }),
-            ))
-        }
-        Operation::Get | Operation::Result(_) => Err(Error::Arguments),
-    }
-}
-
 struct Changes {
+    changed: bool,
     replies: Vec<Result<Reply>>,
     value: Option<Vec<u8>>,
 }
@@ -103,29 +77,26 @@ fn apply(
     let original = state.revision;
     for step in std::iter::once(op).chain(followers.map(Operation::IncrBy)) {
         let result = change(step, current.as_ref(), now).and_then(|(reply, next)| {
+            let updated = match next {
+                Effect::Keep => return Ok(reply),
+                Effect::Put(r) => Some(r),
+                Effect::Delete => None,
+            };
             state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
-            current = next;
+            current = updated;
             Ok(reply)
         });
         replies.push(result);
     }
-    if original == state.revision {
+    if original == state.revision && replies[0].is_err() {
         // All steps failed on the same input. Roll back without creating a stripe.
         return Err(replies[0].as_ref().unwrap_err().to_owned());
     }
     Ok(Changes {
+        changed: state.revision != original,
         replies,
         value: current.map(|r| r.encode()),
     })
-}
-
-fn visible(raw: Option<Vec<u8>>, now: u64) -> Result<Reply> {
-    Ok(Reply::Value(
-        raw.map(Record::decode)
-            .transpose()?
-            .filter(|r| r.live(now))
-            .map(|r| r.value),
-    ))
 }
 
 // The root retains the v1 revision. Each stripe starts at that revision,
@@ -289,14 +260,10 @@ impl Store {
             let raw = db.get(&key).cloned();
             if req.is_read() {
                 drop(db);
-                if matches!(req.op, Operation::Result(_)) {
-                    return Ok(receipt::lookup(&req.op, raw.as_deref(), now)?
-                        .unwrap_or(Reply::Value(None)));
-                }
-                if let Some(cache) = &self.cache {
+                if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
                     return cache.read(&key, state, now, async { Ok(raw) }).await;
                 }
-                return visible(raw, now);
+                return visible(&req.op, raw, now);
             }
             let receipt = receipt::write_key(&req);
             if let Some((k, _)) = &receipt {
@@ -305,6 +272,9 @@ impl Store {
                 }
             }
             let mut changes = apply(req.op, std::iter::empty(), &mut state, raw, now)?;
+            if !changes.changed {
+                return changes.replies.pop().unwrap();
+            }
             if let Some((k, delta)) = receipt {
                 db.insert(k, receipt::encode(delta, &changes.replies[0])?);
             }
@@ -324,7 +294,7 @@ impl Store {
         if req.is_read() {
             let batch = self.reads.register(
                 &meta,
-                (self.cache.is_none() || matches!(req.op, Operation::Result(_))).then_some(&key),
+                (self.cache.is_none() || !matches!(req.op, Operation::Get)).then_some(&key),
             );
             let view = self.reads.view(&batch, client).await?;
             let now = view.ts.physical as u64;
@@ -346,22 +316,14 @@ impl Store {
                 )?,
             };
             state.check(self.owner)?;
-            if matches!(req.op, Operation::Result(_)) {
-                return Ok(receipt::lookup(
-                    &req.op,
-                    view.values.get(&key).map(Vec::as_slice),
-                    now,
-                )?
-                .unwrap_or(Reply::Value(None)));
-            }
-            if let Some(cache) = &self.cache {
+            if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
                 return cache
                     .read(&key, state, now, async {
                         snapshot().get(key.clone()).await.map_err(unavailable)
                     })
                     .await;
             }
-            return visible(view.values.get(&key).cloned(), now);
+            return visible(&req.op, view.values.get(&key).cloned(), now);
         }
 
         // Bound local queue memory. Collisions only reduce concurrency.
@@ -419,6 +381,9 @@ impl Store {
                 return Ok((vec![Ok(reply)], false));
             }
             let result = apply(req.op, batch.deltas(), &mut state, raw, now)?;
+            if !result.changed {
+                return Ok((result.replies, false));
+            }
             if let Some((k, delta)) = receipt {
                 changes.push(Mutation::Put(
                     k.into(),
@@ -1014,6 +979,7 @@ mod tests {
 
     #[test]
     fn expiration_and_integer_boundaries() {
+        use crate::protocol::{Expiry, SetOptions};
         let rec = || {
             Some(Record {
                 value: b"123".to_vec(),
@@ -1023,7 +989,7 @@ mod tests {
         let (_, new) = change(Operation::IncrBy(-1), rec().as_ref(), 8).unwrap();
         assert_eq!(
             new,
-            Some(Record {
+            Effect::Put(Record {
                 value: b"122".to_vec(),
                 expires: 9
             })
@@ -1031,20 +997,35 @@ mod tests {
         let (_, new) = change(Operation::IncrBy(5), rec().as_ref(), 9).unwrap();
         assert_eq!(
             new,
-            Some(Record {
+            Effect::Put(Record {
                 value: b"5".to_vec(),
                 expires: 0
             })
         );
         assert_eq!(
             change(Operation::Del, rec().as_ref(), 9),
-            Ok((Reply::Number(0), None))
+            Ok((Reply::Number(0), Effect::Delete))
         );
         assert_eq!(
-            change(Operation::Set(vec![], Some(1)), None, u64::MAX),
+            change(
+                Operation::Set(
+                    vec![],
+                    SetOptions {
+                        expiry: Expiry::After(1),
+                        ..Default::default()
+                    }
+                ),
+                None,
+                u64::MAX
+            ),
             Err(Error::Expiration)
         );
-        let (_, new) = change(Operation::Set(vec![], None), rec().as_ref(), 8).unwrap();
-        assert_eq!(new.unwrap().expires, 0);
+        let (_, new) = change(
+            Operation::Set(vec![], Default::default()),
+            rec().as_ref(),
+            8,
+        )
+        .unwrap();
+        assert!(matches!(new, Effect::Put(Record { expires: 0, .. })));
     }
 }

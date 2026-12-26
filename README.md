@@ -42,6 +42,18 @@ valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
 
 连接在第一次请求时建立。可先执行 `BR.SET demo 42`，仅重启 Valkey，再用 `BR.GET demo` 验证。原生 GET、FLUSHDB 和 RDB 不管理这些记录。TiKV 不可用时请求失败，不会切换到内存。当前测试使用本机明文 PD/TiKV 连接。
 
+## 单键 String
+
+[完整参数和边界](phase3.md#p33-单键-string) 涵盖条件 SET、毫秒 TTL、GETEX、GETDEL、EXISTS、INCR 和 DECR。例如
+
+```sh
+valkey-cli -p 16379 BR.SET '{demo}item' 5 NX PX 60000
+valkey-cli -p 16379 BR.INCR '{demo}item'
+valkey-cli -p 16379 BR.PTTL '{demo}item'
+valkey-cli -p 16379 BR.GETEX '{demo}item' PERSIST
+valkey-cli -p 16379 BR.GETDEL '{demo}item'
+```
+
 ## 模块参数
 
 每个参数均以一个 `name=value` 传入。未知或重复的名称会导致加载失败。

@@ -10,7 +10,7 @@ extern void bf_metrics(void *);
 static unsigned long long disconnected, timed_out;
 
 static int command(ValkeyModuleCtx *ctx, ValkeyModuleString **argv, int argc) {
-    if (argc < 2 || argc > 5) return ValkeyModule_WrongArity(ctx);
+    if (argc < 2 || argc > 6) return ValkeyModule_WrongArity(ctx);
     if (ValkeyModule_GetSelectedDb(ctx) != 0)
         return ValkeyModule_ReplyWithError(ctx, "ERR only DB 0 is supported");
     int flags = ValkeyModule_GetContextFlags(ctx);
@@ -82,12 +82,16 @@ int bf_init(void *ctx) {
 int bf_register(void *ctx, int fd) {
     disconnected = timed_out = 0;
     const char *write = "write blocking deny-script";
-    return ValkeyModule_CreateCommand(ctx, "br.get", command, "readonly blocking deny-script", 1, 1, 1)
-        || ValkeyModule_CreateCommand(ctx, "br.result", command, "readonly blocking deny-script", 1, 1, 1)
-        || ValkeyModule_CreateCommand(ctx, "br.set", command, write, 1, 1, 1)
-        || ValkeyModule_CreateCommand(ctx, "br.del", command, write, 1, 1, 1)
-        || ValkeyModule_CreateCommand(ctx, "br.incrby", command, write, 1, 1, 1)
-        || ValkeyModule_RegisterInfoFunc(ctx, info)
+    const char *reads[] = {"br.get", "br.result", "br.exists", "br.ttl", "br.pttl", NULL};
+    const char *writes[] = {"br.set", "br.del", "br.incrby", "br.incr", "br.decr",
+                            "br.expire", "br.pexpire", "br.persist", "br.getdel", "br.getex", NULL};
+    for (int i = 0; reads[i]; i++)
+        if (ValkeyModule_CreateCommand(ctx, reads[i], command, "readonly blocking deny-script", 1, 1, 1))
+            return VALKEYMODULE_ERR;
+    for (int i = 0; writes[i]; i++)
+        if (ValkeyModule_CreateCommand(ctx, writes[i], command, write, 1, 1, 1))
+            return VALKEYMODULE_ERR;
+    return ValkeyModule_RegisterInfoFunc(ctx, info)
         || ValkeyModule_EventLoopAdd(fd, VALKEYMODULE_EVENTLOOP_READABLE, on_ready, NULL);
 }
 

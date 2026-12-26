@@ -272,7 +272,7 @@ impl Store {
         let pool = &self.cross;
         let eligible = match &req.op {
             Operation::IncrBy(_) => batch.deltas().next().is_none(),
-            Operation::Set(v, None) => v.len() <= MAX_SET,
+            Operation::Set(v, options) => *options == Default::default() && v.len() <= MAX_SET,
             _ => false,
         };
         if !eligible || pool.limit == 1 {
@@ -441,7 +441,10 @@ impl Store {
             .transpose()?;
         let (reply, next) = change(member.op.clone(), old.as_ref(), now)?;
         state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
-        Ok((state, next.ok_or(Error::Arguments)?.encode(), reply))
+        let Effect::Put(r) = next else {
+            return Err(Error::Arguments);
+        };
+        Ok((state, r.encode(), reply))
     }
 }
 
@@ -462,7 +465,7 @@ mod tests {
     }
 
     fn set(slot: u16, value: &[u8]) -> Request {
-        request(slot, Operation::Set(value.to_vec(), None))
+        request(slot, Operation::Set(value.to_vec(), Default::default()))
     }
 
     fn store() -> Store {
@@ -663,9 +666,18 @@ mod tests {
     async fn cross_commit_preserves_lane_order_ttl_cache_and_versions() {
         let db = store();
         let (a, b) = (1210, 1211);
-        db.execute(request(a, Operation::Set(b"6".to_vec(), Some(60_000))))
-            .await
-            .unwrap();
+        db.execute(request(
+            a,
+            Operation::Set(
+                b"6".to_vec(),
+                crate::protocol::SetOptions {
+                    expiry: crate::protocol::Expiry::After(60_000),
+                    ..Default::default()
+                },
+            ),
+        ))
+        .await
+        .unwrap();
         db.execute(set(b, b"before")).await.unwrap();
         for slot in [a, b] {
             db.execute(request(slot, Operation::Get)).await.unwrap();
