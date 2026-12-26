@@ -1,7 +1,7 @@
 //! A receipt is immutable until its deadline. Never use a cached data value
-//! as evidence for the outcome of an earlier increment.
+//! as evidence for the outcome of an earlier write.
 use super::*;
-use crate::protocol::{HashOp, RequestId, MAX_FIELD};
+use crate::protocol::{key_slot, HashOp, RequestId, SetOp, MAX_FIELD, MAX_KEY};
 
 pub(super) fn key(slot: u16, name: &[u8], id: &RequestId) -> Vec<u8> {
     [
@@ -32,36 +32,97 @@ pub(super) fn encode(delta: i64, reply: &Result<Reply>) -> Result<Vec<u8>> {
     Ok([delta.to_be_bytes(), n.to_be_bytes()].concat())
 }
 
-// Preserve the exact 16-byte String format. Even the empty Hash field
-// has an explicit two-byte length, so it cannot alias a String receipt.
-pub(super) fn decode(raw: &[u8]) -> Result<(i64, i64, Option<&[u8]>)> {
-    let (pair, suffix) = raw.split_at_checked(16).ok_or(Error::Corrupt)?;
-    let field = match suffix {
-        [] => None,
-        [hi, lo, f @ ..]
-            if f.len() <= MAX_FIELD && u16::from_be_bytes([*hi, *lo]) as usize == f.len() =>
-        {
-            Some(f)
-        }
-        _ => return Err(Error::Corrupt),
+// Preserve the exact String and Hash encodings. FFFF cannot be the length
+// of a valid Hash field. Length-prefix both binary SMOVE arguments.
+#[derive(PartialEq, Eq)]
+enum Binding<'a> {
+    Increment(i64, Option<&'a [u8]>),
+    Move(&'a [u8], &'a [u8]),
+}
+
+pub(super) fn encode_move(dest: &[u8], member: &[u8], result: i64) -> Vec<u8> {
+    let mut raw = 0i64.to_be_bytes().to_vec();
+    raw.extend(result.to_be_bytes());
+    raw.extend([255, 255]);
+    for bytes in [dest, member] {
+        raw.extend((bytes.len() as u16).to_be_bytes());
+        raw.extend(bytes);
+    }
+    raw
+}
+
+pub(super) fn is_move(raw: &[u8]) -> bool {
+    raw.get(16..18) == Some(&[255, 255])
+}
+
+fn take_arg<'a>(bytes: &mut &'a [u8], bound: usize) -> Result<&'a [u8]> {
+    let [hi, lo, rest @ ..] = *bytes else {
+        return Err(Error::Corrupt);
     };
+    let n = u16::from_be_bytes([*hi, *lo]) as usize;
+    if n > bound {
+        return Err(Error::Corrupt);
+    }
+    let (arg, tail) = rest.split_at_checked(n).ok_or(Error::Corrupt)?;
+    *bytes = tail;
+    Ok(arg)
+}
+
+fn decode(raw: &[u8]) -> Result<(Binding<'_>, i64)> {
+    let (pair, mut suffix) = raw.split_at_checked(16).ok_or(Error::Corrupt)?;
     let delta = i64::from_be_bytes(pair[..8].try_into().unwrap());
     let result = i64::from_be_bytes(pair[8..].try_into().unwrap());
-    result.checked_sub(delta).ok_or(Error::Corrupt)?;
-    Ok((delta, result, field))
+    let binding = if is_move(raw) {
+        if delta != 0 || !matches!(result, 0 | 1) {
+            return Err(Error::Corrupt);
+        }
+        suffix = &suffix[2..];
+        Binding::Move(
+            take_arg(&mut suffix, MAX_KEY)?,
+            take_arg(&mut suffix, MAX_FIELD)?,
+        )
+    } else {
+        result.checked_sub(delta).ok_or(Error::Corrupt)?;
+        let field = if suffix.is_empty() {
+            None
+        } else {
+            Some(take_arg(&mut suffix, MAX_FIELD)?)
+        };
+        Binding::Increment(delta, field)
+    };
+    if !suffix.is_empty() {
+        return Err(Error::Corrupt);
+    }
+    Ok((binding, result))
+}
+
+pub(super) fn validate(raw: &[u8], slot: u16) -> Result<()> {
+    if let (Binding::Move(dest, _), _) = decode(raw)? {
+        if key_slot(dest) != slot {
+            return Err(Error::Corrupt);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn lookup(op: &Operation, raw: Option<&[u8]>, now: u64) -> Result<Option<Reply>> {
-    let (delta, field, id) = match op {
-        Operation::IncrOnce(n, id) => (Some(*n), None, id),
-        Operation::Hash(HashOp::Increment(f, n, Some(id))) => (Some(*n), Some(f.as_slice()), id),
-        Operation::Result(id) => (None, None, id),
+    let (expected, id) = match op {
+        Operation::IncrOnce(n, id) => (Some(Binding::Increment(*n, None)), id),
+        Operation::Hash(HashOp::Increment(f, n, Some(id))) => {
+            (Some(Binding::Increment(*n, Some(f))), id)
+        }
+        Operation::Members(SetOp::Move {
+            dest,
+            member,
+            id: Some(id),
+        }) => (Some(Binding::Move(dest, member)), id),
+        Operation::Result(id) => (None, id),
         _ => return Ok(None),
     };
     id.check(now)?;
     let Some(raw) = raw else { return Ok(None) };
-    let (saved, result, saved_field) = decode(raw)?;
-    if delta.is_some_and(|n| n != saved || field != saved_field) {
+    let (saved, result) = decode(raw)?;
+    if expected.is_some_and(|e| e != saved) {
         return Err(Error::IdConflict);
     }
     Ok(Some(Reply::Number(result)))

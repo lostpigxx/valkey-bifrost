@@ -43,3 +43,11 @@ BR.SUNIONSTORE、BR.SINTERSTORE、BR.SDIFFSTORE 的首个键是目标，后接 1
 SISMEMBER 在新快照校验授权、代次、版本、类型和 TTL 后复用缓存，可缓存成员缺失。其他集合运算直接读快照。TTL 和 DEL 作用到整键。过期回收在锁后核对类型、头部和期限。历史成员按共享的 fields_deleted 计数，清除历史行不会推进逻辑版本。
 
 本机 `python3 tests/p6_set.py` 双后端与故障构建 `python3 tests/p6_lifecycle.py` 均通过。验证缓存命中、缺失变新增、迟到回填、NX/XX、KEEPTTL、PERSIST、MSET 和三种类型相互替换。过期候选产生后将 Set 重建为 Hash，同名字段、续期和版本均保留，旧代两条成员被清除，重复清理为 0。
+
+## P6.7 SMOVE 幂等结果、授权交接与多类型备份恢复
+
+BR.SMOVE source destination member [ID deadline_ms:nonce] 与 INCRBY、HINCRBY 共用源键 ID 空间。目标键和成员按长度及字节绑定，03 记录以 FFFF 区别于旧字段长度。0 和 1 都在原事务保存。首次只写结果时源分区版本推进一次，重复请求不推进。参数冲突返回 IDCONFLICT。期限最多 24 小时，UNKNOWN 或断连后先用 BR.RESULT source id 查询，空结果不能证明失败。仅在有效期内可用完全相同的原请求恢复，过期后须对账。其他 Set 写入没有 ID，不能盲目重放。
+
+备份沿用 [01,06) 范围，含 Set 或 SMOVE 结果使用 BFRST003，兼容 BFRST001/002。校验标记与头部类型、代次、计数、成员空值和转移结果的目标槽。升级前停流、排空并备份，统一替换模块和工具。回退须恢复旧备份并核对后续写入，禁止混部。
+
+本机 `python3 tests/p6_set.py`、`tests/receipts.py`、`tests/p5_hash.py` 双后端通过，含 12 路同 ID、零结果、删除后重试和跨命令冲突。故障构建 `python3 tests/p6_restore.py` 通过，覆盖旧备份升级、仅有转移记录、到期回收、旧进程及重启后拒绝访问、15 份重新计算 CRC 的损坏输入、跨集群导入丢失确认后的逐字节核验与续写。

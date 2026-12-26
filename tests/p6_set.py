@@ -4,6 +4,7 @@ from threading import Barrier
 
 from module import Client, valkey
 from regions import split
+from receipts import token
 from stack import tikv, wait
 
 K, A, B = b"{demo}set\0\xff", b"{demo}a", b"{demo}b"
@@ -250,6 +251,38 @@ def lifetime(c):
     assert c("BR.DEL", A) == c("BR.DEL", K) == 1
 
 
+def results(c, port):
+    zero, rid = token(300000)+b"0", token(300000)+b"1"
+    assert c("BR.SMOVE", A, K, F, "ID", zero) == 0
+    assert c("BR.SADD", A, F) == 1
+    assert c("BR.SMOVE", A, K, F, "ID", zero) == c("BR.RESULT", A, zero) == 0
+    assert c("BR.SISMEMBER", A, F) == 1
+    assert c("BR.SET", B, 7) == "OK"
+    assert c("BR.SMOVE", A, B, F, "ID", rid).startswith("-WRONGTYPE")
+    assert c("BR.RESULT", A, rid) is None and c("BR.DEL", B) == 1
+    command = ("BR.SMOVE", A, B, F, "ID", rid)
+    start = Barrier(12, timeout=15)
+
+    def duplicate(i):
+        with Client(port) as peer:
+            start.wait()
+            return peer(*command)
+
+    with ThreadPoolExecutor(12) as pool:
+        assert list(pool.map(duplicate, range(12))) == [1]*12
+    assert c("BR.RESULT", A, rid) == 1 and c("BR.RESULT", B, rid) is None
+    assert c("BR.SMEMBERS", B) == [F] and c("BR.SCARD", A) == 0
+    for args in [("SMOVE", A, B, ""), ("SMOVE", A, K, F), ("INCRBY", A, 0), ("HINCRBY", A, F, 0)]:
+        assert c("BR."+args[0], *args[1:], "ID", rid).startswith("-IDCONFLICT")
+    assert c("BR.SET", A, "new") == "OK" and c("BR.DEL", B) == 1
+    assert c(*command) == 1 and c("BR.GET", A) == b"new" and c("BR.TYPE", B) == "none"
+    assert c("BR.DEL", A) == 1
+    short = token(500)
+    assert c("BR.SMOVE", A, B, "", "ID", short) == 0
+    wait(lambda: str(c("BR.RESULT", A, short)).startswith("-IDEXPIRED"))
+    assert c("BR.SMOVE", A, B, "", "ID", short).startswith("-IDEXPIRED")
+
+
 def check(backend):
     with valkey(backend, "cache_entries=32") as port, Client(port) as c:
         basic(c, port)
@@ -258,6 +291,7 @@ def check(backend):
         move(c, port)
         store(c, port)
         lifetime(c)
+        results(c, port)
         print("Set checks passed", backend, flush=True)
 
 

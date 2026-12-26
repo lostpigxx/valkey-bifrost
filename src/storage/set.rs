@@ -269,7 +269,28 @@ impl<'a> Plan<'a> {
     fn evaluate(mut self, req: &Request, op: &SetOp) -> Result<(Reply, Updates)> {
         let name = &req.key;
         let reply = match op {
-            SetOp::Move { dest, member } => Reply::Number(self.move_member(name, dest, member)?),
+            SetOp::Move { dest, member, id } => {
+                self.state(name)?;
+                self.state(dest)?;
+                let key = id.as_ref().map(|id| receipt::key(self.slot, name, id));
+                if let Some(key) = &key {
+                    let raw = self.view.get(key).map(Vec::as_slice);
+                    if let Some(reply) = receipt::lookup(&req.op, raw, self.now)? {
+                        return Ok((reply, self.changes));
+                    }
+                }
+                let result = self.move_member(name, dest, member)?;
+                if let Some(key) = key {
+                    // Even a zero result must be durable: a later retry must
+                    // not move a member added after the first request.
+                    if self.changes.is_empty() {
+                        self.advance(name)?;
+                    }
+                    self.changes
+                        .insert(key, Some(receipt::encode_move(dest, member, result)));
+                }
+                Reply::Number(result)
+            }
             SetOp::Store(op, keys) => {
                 let members = self.calculate(op, keys)?;
                 Reply::Number(self.replace(name, members)?)
@@ -536,6 +557,9 @@ impl Store {
                 tx.batch_get_for_update(heads).await.map_err(unavailable)?,
             ));
             let mut keys = BTreeSet::new();
+            if let SetOp::Move{id:Some(id),..}=op {
+                keys.insert(receipt::key(slot,&req.key,id));
+            }
             let plan = Plan::new(req, self.owner, &view, 0);
             for name in names {
                 let h = plan.header(name)?;

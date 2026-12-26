@@ -10,7 +10,11 @@ pub enum Algebra {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SetOp {
-    Move { dest: Vec<u8>, member: Vec<u8> },
+    Move {
+        dest: Vec<u8>,
+        member: Vec<u8>,
+        id: Option<RequestId>,
+    },
     Calculate(Algebra, Vec<Vec<u8>>),
     Store(Algebra, Vec<Vec<u8>>),
     Add(Vec<Vec<u8>>),
@@ -47,13 +51,18 @@ fn source_keys(slot: u16, keys: &[&[u8]]) -> Result<Vec<Vec<u8>>> {
 impl SetOp {
     pub(super) fn algebra(cmd: &[u8], slot: u16, args: &[&[u8]]) -> Result<Option<Self>> {
         if cmd.eq_ignore_ascii_case(b"BR.SMOVE") {
-            let [_, dest, m] = args else {
+            let [_, dest, m, options @ ..] = args else {
                 return Err(Error::Arguments);
             };
             source_keys(slot, &args[..2])?;
             return Ok(Some(Self::Move {
                 dest: dest.to_vec(),
                 member: member(m)?,
+                id: match options {
+                    [] => None,
+                    [tag, raw] if tag.eq_ignore_ascii_case(b"ID") => Some(RequestId::parse(raw)?),
+                    _ => return Err(Error::Arguments),
+                },
             }));
         }
         for (name, op) in [

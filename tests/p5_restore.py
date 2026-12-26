@@ -21,7 +21,7 @@ def encode(rows, magic=b"BFRST002"):
         pack(">II", len(k), len(v)) + k + v for k, v in sorted(rows.items())))
 
 
-def decode(data):
+def decode(data, magic=b"BFRST002"):
     rows = {}
     p = 12
     for _ in range(unpack_from(">I", data, 8)[0]):
@@ -29,7 +29,7 @@ def decode(data):
         p += 8
         rows[data[p:p+kl]] = data[p+kl:p+kl+vl]
         p += kl + vl
-    assert p == len(data)-4 and encode(rows) == data
+    assert p == len(data)-4 and encode(rows, magic) == data
     return rows
 
 

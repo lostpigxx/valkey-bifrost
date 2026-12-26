@@ -29,11 +29,10 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 
 impl Archive {
     fn magic(&self) -> &'static [u8; 8] {
-        if self
-            .rows
-            .iter()
-            .any(|(k, v)| k.first() == Some(&2) && v == object::SET)
-        {
+        if self.rows.iter().any(|(k, v)| {
+            (k.first() == Some(&2) && v == object::SET)
+                || (k.first() == Some(&3) && receipt::is_move(v))
+        }) {
             return SETS;
         }
         if self.rows.iter().any(|(k, v)| match k.first() {

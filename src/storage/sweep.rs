@@ -8,7 +8,7 @@ pub(super) fn entry<'a>(key: &'a [u8], raw: &[u8]) -> Result<(&'a [u8], u64)> {
             Ok((name, Record::decode(raw.to_vec())?.expires))
         }
         [3, _, _, hi, lo, body @ ..] => {
-            receipt::decode(raw)?;
+            receipt::validate(raw, u16::from_be_bytes([key[1], key[2]]))?;
             let n = u16::from_be_bytes([*hi, *lo]) as usize;
             if n > MAX_KEY || !(n + 9..=n + 72).contains(&body.len()) {
                 return Err(Error::Corrupt);

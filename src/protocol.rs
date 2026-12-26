@@ -46,7 +46,7 @@ impl Error {
             Self::SnapshotExpired => "ERR snapshot expired at PD GC safe point",
             Self::NotEmpty => "ERR restore requires an empty Bifrost namespace",
             Self::Corrupt => "ERR invalid Bifrost record",
-            Self::IdConflict => "IDCONFLICT different increment for this key and ID",
+            Self::IdConflict => "IDCONFLICT different request for this key and ID",
             Self::IdExpired => "IDEXPIRED result unavailable, do not replay",
             Self::Fenced => "FENCED slot owner or epoch mismatch",
             Self::Unavailable => "ERR storage unavailable",
