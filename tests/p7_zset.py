@@ -42,5 +42,22 @@ def run(*cases):
         assert separated()
 
 
+def options(c, port):
+    def add(*args):
+        return c("BR.ZADD", K, *args)
+    assert add("XX", 1, F) == 0 and add("XX", "INCR", 1, F) is None
+    assert add("CH", 1, F, 2, F, 1, F) == 3
+    assert add("NX", "INCR", 2, F) is None
+    assert add("GT", "CH", 1, F, 0, "", 3, F, 2, F) == 2
+    assert add("GT", "INCR", 0, F) is None
+    assert add("XX", "LT", "INCR", -2, F) == b"1"
+    assert add("INCR", 0, F) == b"1"
+    for args in [("NX", "GT"), ("NX", "XX"), ("GT", "LT"), ("INCR", 1, "")]:
+        assert add(*args, 8, F).startswith("-ERR")
+    assert c("BR.ZSCORE", K, F) == b"1"
+    assert add("+inf", F) == 0 and add("INCR", "-inf", F).startswith("-ERR")
+    assert c("BR.ZSCORE", K, F) == b"inf"
+    assert c("BR.DEL", K) == 1
+
 if __name__ == "__main__":
-    run(basic)
+    run(basic, options)

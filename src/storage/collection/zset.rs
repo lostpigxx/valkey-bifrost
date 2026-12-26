@@ -103,13 +103,26 @@ impl Plan<'_> {
             ZOp::Card => Reply::Number(scores.len() as i64),
             ZOp::Score(m) => Reply::Score(scores.get(m).copied()),
             ZOp::Many(list) => Reply::Scores(list.iter().map(|m| scores.get(m).copied()).collect()),
-            ZOp::Add(pairs) => {
+            ZOp::Add(options, pairs) => {
                 let mut after = scores.clone();
-                for (s, m) in pairs {
-                    after.insert(m.clone(), *s);
+                let mut changed = 0;
+                let mut result = None;
+                for &(s, ref m) in pairs {
+                    let old = after.get(m).copied();
+                    if let Some(next) = options.next(old, s)? {
+                        changed += i64::from(old != Some(next));
+                        after.insert(m.clone(), next);
+                        result = Some(next);
+                    }
                 }
                 self.update_scores(name, header, &scores, &after)?;
-                Reply::Number((after.len() - scores.len()) as i64)
+                if options.incr {
+                    Reply::Score(result)
+                } else if options.ch {
+                    Reply::Number(changed)
+                } else {
+                    Reply::Number((after.len() - scores.len()) as i64)
+                }
             }
             ZOp::Remove(members) => {
                 let mut after = scores.clone();
