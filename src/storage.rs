@@ -7,6 +7,8 @@ use crate::record::{data_key, slot_key, stripe, stripe_key, stripes, Owner, Reco
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
+mod archive;
+pub use archive::{Archive, MAX_ARCHIVE_BYTES};
 mod cross;
 mod metrics;
 mod multi;

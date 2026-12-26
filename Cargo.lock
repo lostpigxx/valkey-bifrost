@@ -1232,6 +1232,7 @@ name = "valkey-bifrost"
 version = "0.1.0"
 dependencies = [
  "cc",
+ "crc32fast",
  "lru",
  "tikv-client",
  "tokio",

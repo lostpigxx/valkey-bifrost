@@ -2,9 +2,9 @@
 
 一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持单键 String、递增结果查询和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
-**[项目架构与设计思想](architecture.md)** · [四命令设计与验收](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
+**[项目架构与设计思想](architecture.md)** · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 
-**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，旧版本会拒绝已升级的槽。禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
+**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
 
 ## 快速运行
 
@@ -92,9 +92,13 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 每个未初始化的槽都默认归 1/1。其他节点只有在对应槽的 TiKV 授权与自身配置匹配后才能服务。一个进程只配置一对持有者和版本，适用于验证受控交接。工具不自动分配全量槽、不管理 Valkey 路由，也不承担自动故障转移。
 
+## 导出、恢复与校验
+
+`bifrost-ctl export PD FILE` 创建全量快照，`bifrost-ctl verify FILE` 离线检查文件。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。文件限 64 MiB、65,536 条物理记录。操作前阅读[恢复步骤及一致性边界](phase3.md#p35-快照离线恢复与核验)。
+
 ## 正确性验收
 
-准备下列工具后，在仓库根目录执行 `bash tests/correctness.sh`。入口会重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。GitHub Actions 使用同一入口。详见 [Phase 3 设计、用法和验收记录](phase3.md)。
+后续变更以正确性为验收依据，每项记录复现方法、已通过检查、失败与未覆盖风险。准备下列工具后，在仓库根目录执行 `bash tests/correctness.sh`。入口会重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。GitHub Actions 使用同一入口。详见 [Phase 3 设计、用法和验收记录](phase3.md)。
 
 ## 分项复现
 
@@ -113,12 +117,17 @@ python3 tests/stack.py python3 tests/cluster.py
 python3 tests/cross.py
 python3 tests/regions.py
 python3 tests/recovery.py
-python3 tests/stack.py python3 tests/bench.py
-python3 tests/stack.py python3 tests/bench.py --counter --clients 100 --count 1000
-python3 tests/matrix.py --rounds 3 --hot-operations 100000 > target/final.jsonl
+python3 tests/consistency.py
+python3 tests/receipts.py
+python3 tests/sweep.py
+python3 tests/strings.py
+python3 tests/multi.py
+python3 tests/restore.py
 ```
 
 `tests/stack.py` 启动绑定回环地址的临时 PD 和 TiKV，测试完成后自动关闭并清理数据。`regions.py` 和 `recovery.py` 自建临时栈，分别测试 Region 切分和终止临时 TiKV 后的恢复。不要把 `BIFROST_TEST_PD` 手动指向已有环境，测试会写入数据并修改槽位归属。
+
+## 历史实验归档
 
 ### Phase 2 跨 Region 写入
 

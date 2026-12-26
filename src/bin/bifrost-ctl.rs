@@ -1,16 +1,77 @@
 //! Offline control plane. Intentionally not registered as Valkey commands.
-use bifrost::{storage::Store, Owner};
+use bifrost::{
+    storage::{Archive, Store, MAX_ARCHIVE_BYTES},
+    Owner,
+};
 use std::{env, process::ExitCode, time::Duration};
+use std::{
+    fs::{File, OpenOptions},
+    io::{Read, Write},
+    os::unix::fs::OpenOptionsExt,
+};
 
-const USAGE: &str = "usage: bifrost-ctl PD[,PD...] SLOT [EXPECTED_OWNER EXPECTED_EPOCH NEW_OWNER | sweep OWNER EPOCH]";
+const USAGE: &str = "usage: bifrost-ctl PD[,PD...] SLOT [EXPECTED_OWNER EXPECTED_EPOCH NEW_OWNER | sweep OWNER EPOCH]
+       bifrost-ctl export PD FILE
+       bifrost-ctl verify [PD] FILE
+       bifrost-ctl import PD FILE";
 
 fn owner_number(s: &str) -> Result<u64, &'static str> {
     s.parse().ok().filter(|n| *n > 0).ok_or(USAGE)
 }
 
-async fn run() -> Result<(), &'static str> {
-    let args: Vec<_> = env::args().skip(1).collect();
-    let [pd, slot, rest @ ..] = args.as_slice() else {
+fn connect(pd: &str) -> Store {
+    Store::tikv(pd.split(',').map(str::to_owned).collect(), Owner::default())
+}
+
+fn load(path: &str) -> Result<Archive, String> {
+    let mut data = Vec::new();
+    File::open(path)
+        .and_then(|f| f.take(MAX_ARCHIVE_BYTES as u64 + 1).read_to_end(&mut data))
+        .map_err(|e| format!("read {path}: {e}"))?;
+    Archive::decode(&data).map_err(|e| e.message().into())
+}
+
+async fn run(args: &[String]) -> Result<(), String> {
+    match args {
+        [op, pd, path] if op == "export" => {
+            let archive = connect(pd).export().await.map_err(|e| e.message())?;
+            let mut file = OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .mode(0o600)
+                .open(path)
+                .map_err(|e| format!("create {path}: {e}"))?;
+            file.write_all(&archive.encode())
+                .and_then(|_| file.sync_all())
+                .map_err(|e| format!("export incomplete, discard {path}: {e}"))?;
+            println!("exported records={}", archive.count());
+        }
+        [op, path] if op == "verify" => {
+            println!("verified file records={}", load(path)?.count());
+        }
+        [op, pd, path] if op == "verify" => {
+            let archive = load(path)?;
+            if connect(pd).export().await.map_err(|e| e.message())? != archive {
+                return Err("ERR snapshot differs from target".into());
+            }
+            println!("verified target records={}", archive.count());
+        }
+        [op, pd, path] if op == "import" => {
+            let archive = load(path)?;
+            let count = archive.count();
+            connect(pd)
+                .restore(archive)
+                .await
+                .map_err(|e| e.message())?;
+            println!("restored records={count}");
+        }
+        _ => slot_command(args).await?,
+    }
+    Ok(())
+}
+
+async fn slot_command(args: &[String]) -> Result<(), &'static str> {
+    let [pd, slot, rest @ ..] = args else {
         return Err(USAGE);
     };
     let slot = slot
@@ -54,19 +115,16 @@ async fn run() -> Result<(), &'static str> {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
-    match tokio::time::timeout(
-        Duration::from_secs(if env::args().nth(3).as_deref() == Some("sweep") {
-            300
-        } else {
-            10
-        }),
-        run(),
-    )
-    .await
-    {
+    let args: Vec<_> = env::args().skip(1).collect();
+    let maintenance = matches!(
+        args.first().map(String::as_str),
+        Some("export" | "verify" | "import")
+    ) || args.get(2).is_some_and(|s| s == "sweep");
+    let limit = Duration::from_secs(if maintenance { 300 } else { 10 });
+    match tokio::time::timeout(limit, run(&args)).await {
         Ok(Ok(())) => return ExitCode::SUCCESS,
         Ok(Err(e)) => eprintln!("{e}"),
-        Err(_) => eprintln!("UNKNOWN control operation outcome, inspect the slot before retrying"),
+        Err(_) => eprintln!("UNKNOWN control operation outcome, verify target before retrying"),
     }
     ExitCode::FAILURE
 }
