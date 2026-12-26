@@ -60,16 +60,16 @@ def prepare(pd, c, tag, point, pair):
     return verify
 
 
-def check(pd):
+def check(pd, prepare=prepare, prefix="p4"):
     with ExitStack() as stack:
         def client(cache):
             port = stack.enter_context(valkey(f"pd_endpoints={pd}", f"cache_entries={cache}"))
             return stack.enter_context(Client(port))
 
         warm, fresh = client(64), client(0)
-        prepare(pd, warm, "p4single", "one_pc", False)(fresh)
+        prepare(pd, warm, prefix+"single", "one_pc", False)(fresh)
         separated = split(pd)
-        tags = [f"p4c{i}" for i in range(12)]
+        tags = [f"{prefix}c{i}" for i in range(12)]
         assert len(set(map(slot, tags))) == len(tags)
         pending = []
         for i, point in enumerate(BEFORE + AFTER):

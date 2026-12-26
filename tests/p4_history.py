@@ -51,7 +51,7 @@ def step(state, op):
     return (str(n).encode(), y, n if op == "once" else result), n
 
 
-def legal(initial, history):
+def legal(initial, history, transition=step):
     # Only overlapping intervals can be reordered. Memoize by remaining
     # operations AND model state, since several orderings may yield one state.
     predecessors = [sum(1 << j for j, e in enumerate(history) if e.end < cur.start)
@@ -63,7 +63,7 @@ def legal(initial, history):
             return True
         for i, e in enumerate(history):
             if todo & (1 << i) and not todo & predecessors[i]:
-                after, reply = step(state, e.op)
+                after, reply = transition(state, e.op)
                 if reply == e.reply and visit(after, todo ^ (1 << i)):
                     return True
         return False
@@ -91,9 +91,28 @@ def commands_for(rid):
     }
 
 
+def exercise(clients, pool, commands, schedule, reads):
+    ticks, mutex = count(), Lock()
+    barrier = Barrier(4, timeout=15)
+
+    def call(client, op):
+        with mutex:
+            start = next(ticks)
+        reply = client(*commands[op])
+        with mutex:
+            return Event(start, next(ticks), op, reply)
+
+    def worker(i):
+        barrier.wait()
+        return [call(clients[i], op) for op in schedule[i::4]]
+
+    events = [event for batch in pool.map(worker, range(4)) for event in batch]
+    events += [call(c, op) for c in clients[:2] for op in reads]
+    return events
+
+
 def run(clients, seed=410, rounds=48):
     rng = random.Random(seed)
-    ticks, mutex = count(), Lock()
     initial = (b"0", b"0", None)
     with ThreadPoolExecutor(4) as pool:
         for index in range(rounds):
@@ -103,21 +122,7 @@ def run(clients, seed=410, rounds=48):
             assert all(c("BR.GET", X) == b"0" for c in clients)
             schedule = ["read", "pair", "once", "once"] + rng.choices(list(commands), k=4)
             rng.shuffle(schedule)
-            barrier = Barrier(4, timeout=15)
-
-            def call(client, op):
-                with mutex:
-                    start = next(ticks)
-                reply = client(*commands[op])
-                with mutex:
-                    return Event(start, next(ticks), op, reply)
-
-            def worker(i):
-                barrier.wait()
-                return [call(clients[i], op) for op in schedule[i::4]]
-
-            events = [event for batch in pool.map(worker, range(4)) for event in batch]
-            events += [call(c, op) for c in clients[:2] for op in ("get", "other", "read", "result")]
+            events = exercise(clients, pool, commands, schedule, ("get", "other", "read", "result"))
             assert legal(initial, events), (seed, index, schedule, sorted(events))
     print(f"seed={seed} histories={rounds} events={16*rounds} linearizable", flush=True)
 

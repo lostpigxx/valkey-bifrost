@@ -28,3 +28,5 @@ jobs:
         run: BIFROST_MODULE="$PWD/target/release/libbifrost.so" python3 tests/leader.py
       - name: Verify transaction faults, histories, quorum and disaster recovery
         run: bash tests/phase4.sh --seed 460 --rounds 32 --steps 128
+      - name: Verify Hash semantics, concurrency, migration and failure recovery
+        run: bash tests/phase5.sh

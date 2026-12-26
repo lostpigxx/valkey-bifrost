@@ -1,10 +1,10 @@
 # Valkey Bifrost
 
-一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持单键 String、递增结果查询和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
+一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持 String、Hash、递增结果查询和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
-**[项目架构与设计思想](architecture.md)** · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
+**[项目架构与设计思想](architecture.md)** · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 
-**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
+**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。Phase 5 还需独占 `04` 和 `05` 前缀，升级前确认这两个范围空闲。旧版无法识别 Hash 标记及字段，禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
 
 ## 快速运行
 
@@ -54,6 +54,26 @@ valkey-cli -p 16379 BR.GETEX '{demo}item' PERSIST
 valkey-cli -p 16379 BR.GETDEL '{demo}item'
 ```
 
+## Hash 与类型
+
+`BR.TYPE key` 返回 none、string 或 hash。以下示例在新键上写入两个字段，递增后用同一个请求 ID 查询原结果，两次都应得到 42。
+
+```sh
+key='player:{42}:profile'
+id="$(( ($(date +%s) + 300) * 1000 )):$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+valkey-cli -p 16379 BR.HSET "$key" name Ada gold 40
+valkey-cli -p 16379 BR.TYPE "$key"
+valkey-cli -p 16379 BR.HINCRBY "$key" gold 2 ID "$id"
+valkey-cli -p 16379 BR.RESULT "$key" "$id"
+valkey-cli -p 16379 BR.HMGET "$key" gold name missing
+valkey-cli -p 16379 BR.HSCAN "$key" 0 MATCH 'g*' COUNT 10
+```
+
+- 字段支持二进制和空串。单个 Hash 最多 1024 个字段，字段名最长 1024 字节，单值最大 1 MiB，全部字段名和值合计最多 4 MiB。HSET 单次最多 16 对，HMGET 和 HDEL 最多 16 个字段。另有 `BR.HGET`、`BR.HSETNX`、`BR.HEXISTS`、`BR.HLEN`、`BR.HSTRLEN`、`BR.HGETALL`、`BR.HKEYS`、`BR.HVALS`。
+- HSCAN 可加 NOVALUES。游标按原字符串传回，返回 0 才结束。遇到 STALECURSOR 从 0 重新扫描。空页也可能带后续游标。
+- TTL 和 DEL 作用于整键。删除最后一个字段会删除整个 Hash。SET、MSET 可以覆盖 Hash，MGET 遇到 Hash 返回空项。其他类型不匹配的取值和字段操作返回 WRONGTYPE。
+- HINCRBY 与 INCRBY 共用同键 ID 空间。ID 最多有效 24 小时。UNKNOWN 或断连后先查 BR.RESULT，空回复不能证明失败。有效期内只能以同一命令、键、字段、增量和原 ID 恢复请求，过期后需对账。详见 [Hash 验收记录](phase5.md)。
+
 ## 模块参数
 
 每个参数均以一个 `name=value` 传入。未知或重复的名称会导致加载失败。
@@ -72,7 +92,7 @@ valkey-cli -p 16379 BR.GETDEL '{demo}item'
 | `write_adaptive` | 1 | 根据积压和排队耗时调整并发及每批上限。设为 0 固定 8 路并发。两种模式每批编码键和输入值合计最多 64 KiB |
 | `cache_entries` | 0 | 0 关闭缓存，最多 4096 项。按条目限制，单个值最大 1 MiB |
 
-`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。`bifrost_read_snapshots` 统计 TiKV 读取申请快照的次数。`bifrost_cross_batches` 和 `bifrost_cross_keys` 分别统计确认提交的跨键批次及其中的成功命令，`bifrost_cross_splits` 统计退回单键处理的批次数，`bifrost_cross_isolated` 统计在跨键批内被单独拒绝的命令数。缓存命中仍要访问 TiKV 校验分区版本。过期记录在读取时过滤，可用 [bifrost-ctl 按槽回收](phase3.md#p32-到期与按槽回收)。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY`。计数场景可用 [BR.INCRBY … ID 与 BR.RESULT](phase3.md#p31-递增请求-id-与结果查询)。
+`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。`bifrost_read_snapshots` 统计 TiKV 读取申请快照的次数。`bifrost_cross_batches` 和 `bifrost_cross_keys` 分别统计确认提交的跨键批次及其中的成功命令，`bifrost_cross_splits` 统计退回单键处理的批次数，`bifrost_cross_isolated` 统计在跨键批内被单独拒绝的命令数。缓存命中仍要访问 TiKV 校验分区版本。过期记录在读取时过滤，可用 [bifrost-ctl 按槽回收](phase3.md#p32-到期与按槽回收)。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY` 或 `BR.HINCRBY`。计数场景可用 [BR.INCRBY … ID 与 BR.RESULT](phase3.md#p31-递增请求-id-与结果查询)。
 
 ## 手动交接一个槽
 
@@ -94,13 +114,15 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 ## 导出、恢复与校验
 
-`bifrost-ctl export PD FILE` 创建全量快照，`bifrost-ctl verify FILE` 离线检查文件。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。文件限 64 MiB、65,536 条物理记录。操作前阅读[恢复步骤及一致性边界](phase3.md#p35-快照离线恢复与核验)。
+`bifrost-ctl export PD FILE` 创建全量快照，`bifrost-ctl verify FILE` 离线检查文件。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。文件限 64 MiB、65,536 条物理记录。纯 String 仍可用 BFRST001，含 Hash 或其结果记录时使用 BFRST002。操作前阅读[恢复步骤及一致性边界](phase3.md#p35-快照离线恢复与核验)和[多类型备份规则](phase5.md#p57-旧版升级与-hash-备份原子恢复)。
 
 ## 正确性验收
 
 后续变更以正确性为验收依据，每项记录复现方法、已通过检查、失败与未覆盖风险。准备下列工具后，在仓库根目录执行 `bash tests/correctness.sh`。入口会重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。GitHub Actions 使用同一入口，随后单独执行 `python3 tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。详见 [Phase 3 设计、用法和验收记录](phase3.md)。
 
 [Phase 4](phase4.md) 使用相同依赖，另需支持 SIGSTOP、SIGCONT 的 Linux 或 macOS。运行 `bash tests/phase4.sh` 执行全套故障检查及短版随机回归。与 CI 一致的长版命令为 `bash tests/phase4.sh --seed 460 --rounds 32 --steps 128`。脚本自建可丢弃的三副本及单副本集群，在专用临时库推进 GC，暂停和终止测试子进程。切勿将 `target/fault` 或任何启用 `fault-injection` 的产物部署到实际服务。
+
+[Phase 5](phase5.md) 在同一环境运行 `bash tests/phase5.sh`，验证 Hash 与原生 Valkey 的差分结果、并发历史、跨类型转换、槽交接、回收、恢复和提交故障。脚本分别构建 release 和 fault 模块。
 
 维护工具在导出、比对、导入空库检查和过期清理时核对 PD 全局 GC 安全点。遇到 `ERR snapshot expired at PD GC safe point` 时丢弃过期扫描结果，用新快照重新核对。清理可能已提交前面的删除。导入遇到 UNKNOWN 或断连须先核实目标状态和原事务结果。
 

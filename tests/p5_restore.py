@@ -1,8 +1,10 @@
 """Offline upgrade of legacy data and fail-closed typed archives."""
+import sys
 from pathlib import Path
 from struct import pack, unpack_from
 from tempfile import TemporaryDirectory
 
+from gate import control
 from module import Client, valkey
 from p5_hash import K, F
 from receipts import token
@@ -88,7 +90,13 @@ def drill(folder):
             ctl("verify", broken, reject="invalid Bifrost record")
             ctl("import", target, broken, reject="invalid Bifrost record")
         assert ctl("verify", target, empty) == "verified target records=0"
-        ctl("import", target, file)
+        if "--lose-ack" in sys.argv:
+            with control("lost_ack", "import", target, file) as (gate, proc):
+                gate.resume()
+                out, err = proc.communicate(timeout=30)
+                assert proc.returncode != 0 and "UNKNOWN" in err and not out, (out, err)
+        else:
+            ctl("import", target, file)
         ctl("verify", target, file)
         assert ctl(target, 903) == state
         ctl("export", target, fresh)

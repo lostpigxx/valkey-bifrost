@@ -149,6 +149,20 @@ def scan(c):
     assert c("BR.DEL", K) == 1
 
 
+def capacity(c):
+    for base in range(0, 1024, 16):
+        pairs = [v for i in range(base, base+16) for v in (i, i)]
+        assert c("BR.HSET", K, *pairs) == 16
+    assert c("BR.HLEN", K) == 1024
+    assert c("BR.HSET", K, 0, 8, "extra", 9).startswith("-ERR")
+    assert c("BR.HGET", K, 0) == b"0"
+    assert c("BR.HINCRBY", K, 0, 1) == 1
+    assert len(c("BR.HGETALL", K)) == 2048
+    assert c("BR.HDEL", K, 0) == 1
+    assert c("BR.HSET", K, b"a"*1024, 1) == 1
+    assert c("BR.DEL", K) == 1
+
+
 def check(backend):
     with valkey(backend, "cache_entries=16") as port, Client(port) as c:
         types(c)
@@ -187,6 +201,7 @@ def check(backend):
         assert c("BR.HDEL", K, F) == 1
         lifetime(c)
         scan(c)
+        capacity(c)
         print("Hash checks passed", backend)
 
 

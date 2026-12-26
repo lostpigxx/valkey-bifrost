@@ -22,6 +22,16 @@ def check(pd):
 
         p, a = instance()
         q, b = instance()
+        expiring = b"{demo}expires-during-lock"
+        assert a("BR.HSET", expiring, "old", 10, "n", 9) == 2
+        assert a("BR.PEXPIRE", expiring, 3000) == 1
+        with blocked(pd, "locked", ("BR.HINCRBY", expiring, "n", 1)) as (gate, _, writer):
+            assert b("BR.PTTL", expiring) > 0
+            wait(lambda: b("BR.TYPE", expiring) == "none")
+            gate.resume()
+            assert writer.read() == 1
+        assert b("BR.HGETALL", expiring) == [b"n", b"1"]
+        assert b("BR.PTTL", expiring) == -1
         assert a("BR.HSET", K, F, 1) == 1
         for field, expected in [(F, b"1"), (b"", None)]:
             assert b("BR.HGET", K, field) == b("BR.HGET", K, field) == expected
