@@ -283,6 +283,33 @@ class Queue:
                 raise
             return existing(saved)
 
+    def audit(self, operation_id):
+        """Check the completion, task and delivery states together in one final snapshot."""
+        key = self._operation_key(operation_id)
+        raw, token = self.client.read("BR.GETV", key)
+        if raw is None:
+            return None
+        record = business.decode(operation_id, raw)
+        box = self.outbox
+        keys = [key, *self._keys(record.job)]
+        for index in range(len(record.events)):
+            event_id = box.event_id(operation_id, index)
+            keys.extend(box._keys(event_id)[0][:2])
+        rows = self.client.read("BR.MGETV", *keys)
+        if rows[0] != [raw, token]:
+            raise business.ConditionFailed(operation_id)
+        if [v for v, _ in rows[1:6]] != [None, None, None, record.result, None]:
+            raise InvalidState(record.job)
+        statuses = []
+        for i in range(6, len(rows), 2):
+            (owner, _), (status, _) = rows[i:i+2]
+            if status not in (b"pending", b"delivered"):
+                raise InvalidState(keys[i+1])
+            if owner is not None and (len(owner) != 16 or status == b"delivered"):
+                raise InvalidState(keys[i])
+            statuses.append("leased" if owner is not None else status.decode("ascii"))
+        return record, tuple(statuses)
+
     def recover_complete(self, ticket: Ticket):
         """Settle the request against the live backend, then verify the business marker."""
         reply = self.client.resolve(ticket.id, refresh=True)
@@ -293,7 +320,7 @@ class Queue:
             raise ValueError("ticket does not identify a completion")
         if not reply.applied:
             return None
-        outcome = self.lookup(ticket.label[len(prefix):])
-        if outcome is None or ticket.key != self._keys(outcome.job)[1]:
+        audited = self.audit(ticket.label[len(prefix):])
+        if audited is None or ticket.key != self._keys(audited[0].job)[1]:
             raise Unresolved(ticket, "missing or inconsistent business result")
-        return outcome
+        return audited[0]

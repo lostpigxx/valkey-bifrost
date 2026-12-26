@@ -46,3 +46,9 @@ Queue.complete 使用队列内 1～128 字节的 operation_id，永久保存按�
 Client.reconcile 只对当前未决记录发送 RESULT 查询，返回 Result 或 Unresolved 列表。resolve(id, refresh=True) 即便本地已有结果也复核服务端回执，拒绝用不一致的结果覆盖日志。Queue.recover_claim、recover_renew 和 Outbox.recover 验证日志、原始首键、随机身份、当前内容和版本。recover_complete 还要复核业务记录。恢复领取不等于排他地交出客户端日志，请只允许受控的恢复者使用该日志。
 
 [p16_sdk](tests/p16_sdk.py) 在切分 TiKV 注入领取、续期、业务完成、事件领取、投递续期和消费确认共 6 次丢失确认，重开旧格式日志、6 路同时恢复同一回执均通过。MISSING 和损坏回复保留未决。P14 旧客户端测试通过。
+
+## P16.7 恢复代次隔离与业务快照对账
+
+queue.audit(operation_id) 先定位目标，再在一个 MGETV 快照中复核不可变记录、任务五键和事件状态，返回 Completion 与各事件的 pending、leased 或 delivered。没有业务记录返回 None，不证明请求失败。recover_complete 要求原回执可确认且快照一致。
+
+[p16_restore](tests/p16_restore.py) 通过。对同一批在途租约做槽交接、旧备份和完整备份恢复。已归档的随机持有者仍在，旧签发版本的句柄和原始领取回执都不能获取新的权限。旧备份中缺少的后续提交只能查到本地历史，强制对账保持未决。核验文件后再引入缺失事件，审计正确拒绝。SDK 故障回归通过。
