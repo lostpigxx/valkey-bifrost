@@ -46,5 +46,25 @@ def run(*cases):
         assert separated()
 
 
+def pop(c, port):
+    from module import encode
+    for version in (2, 3):
+        c("HELLO", version)
+        for op in ("LPOP", "RPOP"):
+            for suffix, null in [((), b"$-1"), ((0,), b"*-1"), ((2,), b"*-1")]:
+                c.conn.sendall(encode("BR."+op, K, *suffix))
+                assert c.file.readline() == (null if version == 2 else b"_")+b"\r\n"
+            assert c("BR.LPUSHX", K, F) == c("BR.RPUSHX", K, F) == 0
+            for prefix in ("", "BR."):
+                assert c(prefix+"LPUSH", K, F, "a") == 2
+                assert c(prefix+"LPUSHX", K, "b", "") == 4
+                assert c(prefix+"RPUSHX", K, F, "c") == 6
+            assert c("BR."+op, K, -1).startswith("-ERR")
+            for args in [(0,), (2,), (), (2**63-1,)]:
+                assert c("BR."+op, K, *args) == c(op, K, *args)
+                assert contents(c) == c("LRANGE", K, 0, -1)
+            assert c("BR.TYPE", K) == "none"
+    c("HELLO", 2)
+
 if __name__ == "__main__":
-    run(basic)
+    run(basic, pop)

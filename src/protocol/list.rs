@@ -3,7 +3,15 @@ use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ListOp {
-    Push { left: bool, values: Vec<Vec<u8>> },
+    Pop {
+        left: bool,
+        count: Option<usize>,
+    },
+    Push {
+        left: bool,
+        existing: bool,
+        values: Vec<Vec<u8>>,
+    },
     Len,
     Index(i64),
     Range(i64, i64),
@@ -23,10 +31,26 @@ impl ListOp {
         }
         let name = cmd.to_ascii_uppercase();
         Ok(match (name.as_slice(), args) {
-            (b"BR.LPUSH" | b"BR.RPUSH", items) if (1..=16).contains(&items.len()) => Self::Push {
-                left: name[3] == b'L',
-                values: items.iter().map(|s| element(s)).collect::<Result<_>>()?,
-            },
+            (b"BR.LPOP" | b"BR.RPOP", args) => {
+                let count = match args {
+                    [] => None,
+                    [n] => Some(usize::try_from(integer(n)?).map_err(|_| Error::Integer)?),
+                    _ => return Err(Error::Arguments),
+                };
+                Self::Pop {
+                    left: name[3] == b'L',
+                    count,
+                }
+            }
+            (b"BR.LPUSH" | b"BR.RPUSH" | b"BR.LPUSHX" | b"BR.RPUSHX", items)
+                if (1..=16).contains(&items.len()) =>
+            {
+                Self::Push {
+                    left: name[3] == b'L',
+                    existing: name.ends_with(b"X"),
+                    values: items.iter().map(|s| element(s)).collect::<Result<_>>()?,
+                }
+            }
             (b"BR.LLEN", []) => Self::Len,
             (b"BR.LINDEX", [i]) => Self::Index(integer(i)?),
             (b"BR.LRANGE", [a, b]) => Self::Range(integer(a)?, integer(b)?),

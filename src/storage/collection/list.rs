@@ -109,7 +109,29 @@ impl Plan<'_> {
             ListOp::Len => Reply::Number(len as i64),
             ListOp::Index(i) => Reply::Value(items.get(relative(*i, len) as usize).cloned()),
             ListOp::Range(a, b) => values(items[interval(*a, *b, len)].to_vec()),
-            ListOp::Push { left, values } => {
+            ListOp::Pop { left, count } => {
+                if len == 0 {
+                    if count.is_some() {
+                        Reply::NullArray
+                    } else {
+                        Reply::Value(None)
+                    }
+                } else {
+                    let n = count.unwrap_or(1).min(len);
+                    let mut popped: Items = if *left {
+                        items.drain(..n).collect()
+                    } else {
+                        items.drain(len - n..).rev().collect()
+                    };
+                    if count.is_some() {
+                        values(popped)
+                    } else {
+                        Reply::Value(popped.pop())
+                    }
+                }
+            }
+            ListOp::Push { existing: true, .. } if len == 0 => Reply::Number(0),
+            ListOp::Push { left, values, .. } => {
                 if *left {
                     items.splice(..0, values.iter().rev().cloned());
                 } else {
