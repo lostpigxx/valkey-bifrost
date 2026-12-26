@@ -23,3 +23,7 @@ Inbox.consume 在一次 APPLYV 中写入永久消费结果、检查本次尝试�
 [Worker](clients/python/bifrost_relay.py) 首次派发时同事务绑定队列路由、写入意图与随机尝试号，检查事件、业务记录和租约。S 表示可能已送达，接管只查询。核实目标后，源端一次提交 D、delivered 与删除租约。显式 retire 在目标封存指定尝试后才允许源端改为 R，后续调用仍须匹配原意图。
 
 [双后端](tests/p17_relay.py) 与 [三主 Cluster](tests/p17_cluster.py) 通过。初次搭建 Cluster 未迁移 TiKV 默认授权，正确返回 FENCED。修正初始化授权并在中断后换用正常 Worker，验证槽 2991 到 6867 的业务提交和目标交接。旧端点的 FENCED、ASK、MOVED 均未提前 ACK，新端点只查询原结果并确认。
+
+## P17.4 并发消费幂等、请求恢复与长期结果查询
+
+[消费竞争](tests/p17_idempotency.py) 在两个后端通过。12 个独立日志并发提交相同意图得到同一永久结果，两组异参竞争仅一个意图生效、另六人收到冲突。验证同 ID 跨来源与消费者隔离、回复丢失后重开日志和只读查询。Inbox.recover 只确认指定请求，返回 None 的冲突请求不排除其他请求已生效。Worker.lookup 和 Inbox.lookup 读取持久业务结果，不延长请求有效期。

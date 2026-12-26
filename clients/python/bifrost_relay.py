@@ -127,7 +127,28 @@ class Worker:
             raise InvalidState(delivery.event_id)
         return self._confirm(delivery, attempt)
 
+    def attempt(self, event_id):
+        """Read the durable source intent, including the nonce needed for retirement."""
+        return self._load(event_id)[0]
+
+    def lookup(self, event_id):
+        """Return target evidence for this route without submitting any write."""
+        previous = self.attempt(event_id)
+        found = self.inbox.lookup(self.key(event_id))
+        if previous is None:
+            if found is not None:
+                raise Diverged(event_id)
+            return None
+        if ((previous.phase == b"D" and found is None)
+                or (previous.phase == b"R" and found is not None)):
+            raise Diverged(event_id)
+        return match(previous.intent, found)
+
     def deliver(self, event_id, ms, *, changes=(), result=b""):
+        previous = self.attempt(event_id)
+        changes = tuple(changes)
+        if previous is not None:
+            match(Intent(previous.intent.key, previous.intent.event, changes, result), previous.intent)
         delivery = self.box.claim(event_id, ms)
         if delivery is None:
             return None

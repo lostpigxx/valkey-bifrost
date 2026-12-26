@@ -160,3 +160,20 @@ class Inbox:
         if found is None and not retired:
             raise business.ConditionFailed(intent.key)
         return found
+
+    def recover(self, intent, ticket):
+        """Confirm this request separately from the permanent event result."""
+        from bifrost import Unresolved
+
+        if (ticket.key != self.marker(intent.key) or ticket.command != b"BR.APPLYV"
+                or not ticket.label.startswith(b"inbox:") or len(ticket.label) != 22):
+            raise ValueError("not the Inbox ticket for this event")
+        reply = self.client.resolve(ticket.id, refresh=True)
+        if reply.ticket != ticket:
+            raise ValueError("wrong local journal")
+        if not reply.applied:
+            return None
+        result = match(intent, self.lookup(intent.key))
+        if result is None:
+            raise Unresolved(ticket, "confirmed request missing its Inbox record")
+        return result
