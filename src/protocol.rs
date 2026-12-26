@@ -91,6 +91,7 @@ pub enum Reply {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum KeyOp {
     Delete(Vec<Vec<u8>>),
+    SetAbsent(Vec<(Vec<u8>, Vec<u8>)>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -384,6 +385,16 @@ impl Request {
                 Operation::Hash(HashOp::parse(cmd, tail)?)
             }
             _ if cmd.eq_ignore_ascii_case(b"BR.MGET") => multi(slot, &args[1..], false)?,
+            _ if cmd.eq_ignore_ascii_case(b"BR.MSETNX") => {
+                validate_keys(slot, &args[1..], true)?;
+                let pairs = args[1..]
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[k, v]| (k.to_vec(), v.to_vec()))
+                    .collect();
+                Operation::Keys(KeyOp::SetAbsent(pairs), None)
+            }
             _ if cmd.eq_ignore_ascii_case(b"BR.MSET") => multi(slot, &args[1..], true)?,
             [] if cmd.eq_ignore_ascii_case(b"BR.GET") => Operation::Get,
             [] if cmd.eq_ignore_ascii_case(b"BR.TYPE") => Operation::Type,

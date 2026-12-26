@@ -160,6 +160,7 @@ int bf_register(void *ctx, int fd) {
                                        "readonly blocking deny-script getkeys-api", 0, 0, 0)
         || ValkeyModule_CreateCommand(ctx, "br.mget", command, "readonly blocking deny-script", 1, -1, 1)
         || ValkeyModule_CreateCommand(ctx, "br.mset", command, write, 1, -1, 2)
+        || ValkeyModule_CreateCommand(ctx, "br.msetnx", command, write, 1, -1, 2)
         || ValkeyModule_RegisterInfoFunc(ctx, info)
         || ValkeyModule_EventLoopAdd(fd, VALKEYMODULE_EVENTLOOP_READABLE, on_ready, NULL);
 }

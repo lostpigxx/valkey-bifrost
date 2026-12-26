@@ -72,5 +72,42 @@ def bulk(c, port):
     assert c("BR.DEL", b"", b"") == 1
 
 
+def conditional(c, port):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from module import Client
+
+    args = (A, F, B, b"", A, b"last")
+    assert c("COMMAND", "GETKEYS", "BR.MSETNX", *args) == [A, B, A]
+    assert c("BR.MSETNX", *args) == c("MSETNX", *args) == 1
+    assert c("BR.MGET", A, B) == c("MGET", A, B) == [b"last", b""]
+    assert c("DEL", A, B) == c("BR.DEL", A, B) == 2
+    for kind in SEED:
+        put(c, B, kind)
+        before = read(c, B)
+        assert c("BR.MSETNX", *args) == 0
+        assert read(c, B) == before and c("BR.EXISTS", A) == 0
+        assert c("BR.PEXPIRE", B, 3) == 1
+        wait(lambda: c("BR.EXISTS", B) == 0)
+        assert c("BR.MSETNX", *args) == 1
+        assert c("BR.PTTL", B) == -1 and c("BR.DEL", A, B) == 2
+    assert c("BR.MSETNX", A, 1, "bad", 2).startswith("-CROSSSLOT")
+    assert c("BR.MSETNX", A, 1, B).startswith("-ERR")
+    assert c("BR.MSETNX", A, 1, B, bytes(1048577)).startswith("-ERR")
+    start = Barrier(8, timeout=10)
+
+    def race(i):
+        with Client(port) as peer:
+            x, y = (A, B) if i % 2 else (B, A)
+            start.wait()
+            return peer("BR.MSETNX", x, i, y, i)
+
+    with ThreadPoolExecutor(8) as pool:
+        replies = list(pool.map(race, range(8)))
+    assert sorted(replies) == [0]*7 + [1], replies
+    assert c("BR.MGET", A, B) == [str(replies.index(1)).encode()]*2
+    assert c("BR.DEL", A, B) == 2
+
+
 if __name__ == "__main__":
-    run(overwrite, bulk)
+    run(overwrite, bulk, conditional)

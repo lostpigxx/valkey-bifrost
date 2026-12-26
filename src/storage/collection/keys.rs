@@ -52,6 +52,27 @@ impl Plan<'_> {
                 }
                 Reply::Number(count)
             }
+            Operation::Keys(KeyOp::SetAbsent(pairs), _) => {
+                // Check all original values before choosing the last value per key.
+                let mut conflict = false;
+                let mut final_values = std::collections::BTreeMap::new();
+                for (name, value) in pairs {
+                    conflict |= self.live_key(name)?.is_some();
+                    final_values.insert(name, value);
+                }
+                if !conflict {
+                    for (name, value) in final_values {
+                        self.replace_string(
+                            name,
+                            Record {
+                                expires: 0,
+                                value: value.clone(),
+                            },
+                        )?;
+                    }
+                }
+                Reply::Number(i64::from(!conflict))
+            }
             Operation::Keys(KeyOp::Delete(names), _) => {
                 let mut count = 0;
                 for name in names.iter().collect::<BTreeSet<_>>() {
@@ -99,6 +120,9 @@ impl Store {
             Operation::MGet(keys)
             | Operation::ExistsMany(keys)
             | Operation::Keys(KeyOp::Delete(keys), _) => keys.iter().map(Vec::as_slice).collect(),
+            Operation::Keys(KeyOp::SetAbsent(pairs), _) => {
+                pairs.iter().map(|(k, _)| k.as_slice()).collect()
+            }
             Operation::MSet(pairs) => pairs.keys().map(Vec::as_slice).collect(),
             _ => return Err(Error::Arguments),
         };
