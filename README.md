@@ -2,9 +2,9 @@
 
 一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持 String、Hash、Set、ZSet、List、请求结果查询、[同槽键空间操作](#同槽键空间操作)和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
-**[项目架构与设计思想](architecture.md)** · [Phase 9 同槽键空间](phase9.md) · [Phase 8 列表与队列](phase8.md) · [Phase 7 有序集合](phase7.md) · [Phase 6 Set 与同槽事务](phase6.md) · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
+**[项目架构与设计思想](architecture.md)** · [Phase 10 条件写](phase10.md) · [Phase 9 同槽键空间](phase9.md) · [Phase 8 列表与队列](phase8.md) · [Phase 7 有序集合](phase7.md) · [Phase 6 Set 与同槽事务](phase6.md) · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 
-**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。从 Phase 4 及以前升级时确认 `04` 和 `05` 前缀空闲。Phase 6 复用 Phase 5 的集合布局，并新增 Set 标记、头部和转移结果。升级到 Phase 7 前还要确认 `06` 前缀空闲，用于有序集合的分数索引。升级到 Phase 8 前确认 `07` 前缀空闲，用于 List 元素。Phase 9 复用 01～07，新增整键回执和归档 v6，先统一升级模块和工具。旧版无法识别新记录，禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
+**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。从 Phase 4 及以前升级时确认 `04` 和 `05` 前缀空闲。Phase 6 复用 Phase 5 的集合布局，并新增 Set 标记、头部和转移结果。升级到 Phase 7 前还要确认 `06` 前缀空闲，用于有序集合的分数索引。升级到 Phase 8 前确认 `07` 前缀空闲，用于 List 元素。Phase 9 复用 01～07，新增整键回执和归档 v6，先统一升级模块和工具。Phase 10 需要独占 `08` 前缀保存本地键版本和恢复代次。旧版无法识别新记录，禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。
 
 ## 快速运行
 
@@ -41,6 +41,22 @@ valkey-server --bind 127.0.0.1 --port 16379 --io-threads 4 \
 ```
 
 连接在第一次请求时建立。可先执行 `BR.SET demo 42`，仅重启 Valkey，再用 `BR.GET demo` 验证。原生 GET、FLUSHDB 和 RDB 不管理这些记录。TiKV 不可用时请求失败，不会切换到内存。当前测试使用本机明文 PD/TiKV 连接。
+
+## 版本化读与条件事务
+
+在 DB 0 的空测试键上执行，第二笔使用旧令牌的写入返回 0。令牌按完整二进制键绑定，同值重写也会更新版本。
+
+```sh
+k='{demo}stock'
+valkey-cli -p 16379 BR.SET "$k" 10
+v=$(valkey-cli -p 16379 --raw BR.GETV "$k" | tail -1)
+id="$(( ($(date +%s) + 300) * 1000 )):$(python3 -c 'import uuid; print(uuid.uuid4().hex)')"
+valkey-cli -p 16379 BR.CAS "$k" "$v" 9 KEEPTTL ID "$id"
+valkey-cli -p 16379 BR.CASDEL "$k" "$v"
+valkey-cli -p 16379 BR.RESULT "$k" "$id" WITHSTATUS
+```
+
+示例按行提取令牌只适用于这里的简单值。应用请读取 RESP 数组。见[完整命令](phase10.md)，包括整键版本、Hash、同槽快照与 MCAS 的只读条件。冲突可重新读取、计算并使用新 ID。断连或 UNKNOWN 时用原始首键和 ID 查结果。MISSING、过期及授权失败均无法证明写入失败，禁止盲目重放。恢复或交接后请重新读取令牌，已提交的回执按原 ID 查询。
 
 ## 同槽键空间操作
 
@@ -249,7 +265,7 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 ## 导出、恢复与校验
 
-`bifrost-ctl export PD FILE` 创建全量快照，`bifrost-ctl verify FILE` 离线检查文件。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。文件限 64 MiB、65,536 条物理记录。含整键操作回执时使用 BFRST006，否则含 List 或列表回执时使用 BFRST005，否则含 ZSet 或浮点回执时使用 BFRST004，其次含 Set 或转移结果时使用 BFRST003，其余库沿用纯 String 的 BFRST001 或包含 Hash 及其结果的 BFRST002。新工具可读取六种格式。操作前阅读[恢复步骤及一致性边界](phase3.md#p35-快照离线恢复与核验)和[多类型备份规则](phase5.md#p57-旧版升级与-hash-备份原子恢复)。
+`bifrost-ctl export PD FILE` 创建全量快照，`bifrost-ctl verify FILE` 离线检查文件。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。文件限 64 MiB、65,536 条物理记录。08 本地版本只校验，不随文件迁移，恢复时创建新代次。含条件写回执时使用 BFRST007，否则含整键操作回执时使用 BFRST006，否则含 List 或列表回执时使用 BFRST005，否则含 ZSet 或浮点回执时使用 BFRST004，其次含 Set 或转移结果时使用 BFRST003，其余库沿用纯 String 的 BFRST001 或包含 Hash 及其结果的 BFRST002。新工具可读取七种格式。操作前阅读[恢复步骤及一致性边界](phase3.md#p35-快照离线恢复与核验)和[多类型备份规则](phase5.md#p57-旧版升级与-hash-备份原子恢复)。
 
 用 `bifrost-ctl PD SLOT check OWNER EPOCH` 对单槽做只读检查。例如交接前运行 `target/release/bifrost-ctl 127.0.0.1:2379 903 check 1 1`。工具按一个快照校验授权、类型、回执、代次、计数、双向索引及列表位置连续性。records 含当前代物理记录和未清理的过期数据，retired 单列旧代索引数。检查沿用归档上限，遇到损坏或授权不符会失败，不自动修复。详见 [P7 验收记录](phase7.md) 和 [P8 恢复演练](phase8.md)。
 
@@ -266,6 +282,7 @@ bash tests/phase6.sh
 bash tests/phase7.sh
 bash tests/phase8.sh
 bash tests/phase9.sh
+bash tests/phase10.sh
 ```
 
 [Phase 3](phase3.md) 的入口重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。单独运行的 `tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。

@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md) 与 [Phase 9 同槽键空间](phase9.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md) 与 [Phase 10 条件事务](phase10.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -34,6 +34,9 @@
 | P9.5～P9.6 遍历与回执 | 每页单一快照，交接拒绝旧游标。按首键持久化请求和结果，历史回执与当前数据独立 | [遍历](tests/p9_scan.py)、[回执](tests/p9_receipts.py) |
 | P9.7 生命周期 | 源和目标到期竞争、旧代回收、共享分区版本上限、v6 恢复 | [控制时序](tests/p9_lifecycle.py)、[容量与版本](tests/p9_limits.py)、[归档](tests/p9_restore.py) |
 | P9.8～P9.9 正确性验收 | 对照原生状态，检查跨进程历史，故障后联合核对数据和回执 | [本地入口](tests/phase9.sh)、[并发](tests/p9_history.py)、[断点](tests/p9_faults.py) |
+| P10.0～P10.2 键版本 | 整键水位与所有业务写同事务，字段和值必须与令牌同一快照 | [版本矩阵](tests/p10_version.py) |
+| P10.3～P10.6 条件写 | 全部条件锁后验证，成功和冲突都可以原子记录回执 | [条件写](tests/p10_cas.py)、[回执](tests/p10_receipts.py) |
+| P10.7～P10.9 恢复与一致性 | 导入切换代次，断点检查版本、值、期限与回执，状态模型核对可串行顺序 | [本地入口](tests/phase10.sh) |
 
 ## 历史原型范围
 

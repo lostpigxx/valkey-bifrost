@@ -189,17 +189,29 @@ async fn lock_sources(
 async fn locked_plan(
     client: &TransactionClient,
     tx: &mut Transaction,
-    view: &Map,
+    view: &mut Map,
     owner: Owner,
     req: &Request,
 ) -> Result<(Reply, Updates)> {
     let mut locked = BTreeSet::new();
     loop {
-        let now = client
-            .current_timestamp()
-            .await
-            .map_err(unavailable)?
-            .physical as u64;
+        let ts = client.current_timestamp().await.map_err(unavailable)?;
+        let now = ts.physical as u64;
+        if matches!(req.op, Operation::Compare(..)) {
+            // Only a drained offline import may change the incarnation. Read
+            // at the lock-complete timestamp. Taking a global write lock here
+            // would leave unrelated slots blocked after a client crash.
+            let ver = ts.version();
+            let mut snapshot =
+                client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+            let key = vec![8u8];
+            if let Some(raw) = snapshot.get(key.clone()).await.map_err(unavailable)? {
+                view.insert(key, raw);
+            } else {
+                view.remove(&key);
+            }
+            check_snapshot(client, ver).await?;
+        }
         let p = Plan::new(req, owner, view, now);
         let plan = match &req.op {
             Operation::Members(op) => {
@@ -300,29 +312,27 @@ impl Store {
                 if !matches!(&req.op,Operation::Keys(_,Some(id)) if view.contains_key(&receipt::key(slot,&req.key,id))) {
                     lock_sources(client,&mut tx,&mut view,req,self.owner,BTreeSet::from([req.key.as_slice()])).await?;
                 }
-            } else if let Operation::Compare(op,id) = &req.op {
-                if !id.as_ref().is_some_and(|id|view.contains_key(&receipt::key(slot,&req.key,id))) {
-                if let crate::protocol::Action::Field(field,_) = &op.terms[0].action {
-                    let p=Plan::new(req,self.owner,&view,0);
-                    if let Some(h)=p.header(&req.key)?.filter(|h|h.kind==Kind::Hash) {
-                        let k=object::field_key(req,h.generation,field);
-                        if let Some(raw)=tx.get_for_update(k.clone()).await.map_err(unavailable)? {
-                            view.insert(k,raw);
+            } else if let Operation::Compare(op, id) = &req.op {
+                let duplicate = id.as_ref().is_some_and(|id| {
+                    view.contains_key(&receipt::key(slot, &req.key, id))
+                });
+                if !duplicate {
+                    if let crate::protocol::Action::Field(field, _) = &op.terms[0].action {
+                        let p = Plan::new(req, self.owner, &view, 0);
+                        if let Some(h) = p.header(&req.key)?.filter(|h| h.kind == Kind::Hash) {
+                            let k = object::field_key(req, h.generation, field);
+                            if let Some(raw) = tx.get_for_update(k.clone()).await.map_err(unavailable)? {
+                                view.insert(k, raw);
+                            }
                         }
                     }
                 }
-                }
-                // Only offline restore changes the incarnation. Read it under
-                // lock before deciding conditions or taking the final PD time.
-                if let Some(raw)=tx.get_for_update(vec![8u8]).await.map_err(unavailable)?{
-                    view.insert(vec![8],raw);
-                }
-                #[cfg(feature="fault-injection")]
+                #[cfg(feature = "fault-injection")]
                 tikv_client::test_gate::pause("compare_locked").await;
             } else if !matches!(req.op, Operation::MSet(_) | Operation::Keys(..)) {
                 lock_sources(client, &mut tx, &mut view, req, self.owner, names).await?;
             }
-            let (reply, changes) = locked_plan(client, &mut tx, &view, self.owner, req).await?;
+            let (reply, changes) = locked_plan(client, &mut tx, &mut view, self.owner, req).await?;
             if changes.is_empty() {
                 return Ok((reply, false));
             }
