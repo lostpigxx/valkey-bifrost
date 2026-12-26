@@ -18,3 +18,5 @@ python3 tests/p4_history.py
 python3 tests/p4_quorum.py
 python3 tests/p4_handoff.py
 python3 tests/p4_expiry.py
+cargo test --locked --profile fault --features fault-injection --test p4_gc -- --ignored
+python3 tests/p4_dr.py

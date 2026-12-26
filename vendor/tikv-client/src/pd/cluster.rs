@@ -85,6 +85,12 @@ impl Cluster {
         self.tso.clone().get_timestamp().await
     }
 
+    pub async fn gc_safe_point(&mut self, timeout: Duration) -> Result<u64> {
+        let req = pd_request!(self.id, pdpb::GetGcSafePointRequest);
+        let resp = req.send(&mut self.client, timeout).await?;
+        Ok(resp.safe_point)
+    }
+
     pub async fn update_safepoint(
         &mut self,
         safepoint: u64,
@@ -400,6 +406,20 @@ impl PdMessage for pdpb::GetAllStoresRequest {
 }
 
 #[async_trait]
+impl PdMessage for pdpb::GetGcSafePointRequest {
+    type Client = pdpb::pd_client::PdClient<Channel>;
+    type Response = pdpb::GetGcSafePointResponse;
+
+    async fn rpc(req: Request<Self>, client: &mut Self::Client) -> GrpcResult<Self::Response> {
+        let resp = client.get_gc_safe_point(req).await?.into_inner();
+        if resp.header.is_none() {
+            return Err(tonic::Status::internal("missing GC safe point header"));
+        }
+        Ok(resp)
+    }
+}
+
+#[async_trait]
 impl PdMessage for pdpb::UpdateGcSafePointRequest {
     type Client = pdpb::pd_client::PdClient<Channel>;
     type Response = pdpb::UpdateGcSafePointResponse;
@@ -436,6 +456,12 @@ impl PdResponse for pdpb::GetRegionResponse {
 }
 
 impl PdResponse for pdpb::GetAllStoresResponse {
+    fn header(&self) -> &pdpb::ResponseHeader {
+        self.header.as_ref().unwrap()
+    }
+}
+
+impl PdResponse for pdpb::GetGcSafePointResponse {
     fn header(&self) -> &pdpb::ResponseHeader {
         self.header.as_ref().unwrap()
     }

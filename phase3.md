@@ -107,6 +107,8 @@ ctl=target/release/bifrost-ctl
 
 ## 整体验收记录
 
+Phase 4 补充了维护快照的 PD GC 安全点检查。导出、在线比对、导入前的空库检查和清理都可能返回 `ERR snapshot expired at PD GC safe point`。停止相关并发维护后，用新快照核对数据库。清理中已经提交的各页不会自动回滚。详见 [Phase 4 验收](phase4.md)。
+
 在本机 macOS ARM64、Valkey 9.1.0、PD/TiKV 8.5.2 和 Rust 1.100.1 上执行 `bash tests/correctness.sh`。P3.0～P3.5 全套通过，退出码 0。格式与 Clippy 通过，26 项常规 Rust 测试、单 Region 20 项、切分后相同 20 项均无失败。Python 覆盖模块生命周期、三主节点、模型、跨区、崩溃恢复和上述专项。最后一次崩溃测试中 96 条请求已被接收，进程被终止前读到 95 条在途，重启后看到 1 条生效，各键均在允许集合内。验收不假定未确认写必然失败。
 
 ### 三副本 Leader 故障

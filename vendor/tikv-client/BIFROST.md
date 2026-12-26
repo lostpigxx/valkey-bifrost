@@ -11,5 +11,6 @@ Source is the crates.io release of [tikv-client 0.4.0](https://crates.io/crates/
 - `src/transaction/lock.rs` recognizes a single `CheckTxnStatus` error containing only `TxnNotFound` for the requested start timestamp and primary, whether wrapped by the shard handler or by error extraction. This restores the existing TTL and server recheck path for orphaned secondary locks. A missing primary alone never establishes rollback. If the explicit rollback-if-missing recheck also fails, propagate the error. See the [cross-Region regression](../../tests/locked.rs).
 
 - The opt-in `fault-injection` feature adds disposable process barriers at commit boundaries, suppressed primary acknowledgements and a split secondary commit for [Phase 4](../../phase4.md). Never enable this feature for deployed binaries.
+- `TransactionClient::gc_safe_point` reads PD's global GetGCSafePoint through the existing PD connection, header checks and retry machinery. Maintenance scans use it to reject expired snapshots. The only test advancing GC owns a separate disposable cluster.
 
 During upgrades, diff these sources against the published crate and review the buffer transitions on partial lock failure, `DoPessimisticCheck`, primary selection and 1PC fallback. Run the isolated TiKV tests including [expired lock rejection](../../tests/locked.rs).

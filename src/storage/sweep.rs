@@ -34,6 +34,7 @@ impl Store {
         let client = self.client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
         let cutoff = ts.physical as u64;
+        let version = ts.version();
         let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
         let mut deleted = [0; 2];
         for kind in [2, 3] {
@@ -44,6 +45,9 @@ impl Store {
                     .scan(start.clone()..end.clone(), 8)
                     .await
                     .map_err(unavailable)?;
+                #[cfg(feature = "fault-injection")]
+                tikv_client::test_gate::pause("sweep_page").await;
+                check_snapshot(client, version).await?;
                 let mut done = true;
                 for KvPair(k, raw) in page {
                     done = false;

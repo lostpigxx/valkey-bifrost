@@ -246,6 +246,11 @@ impl Client {
         self.pd.clone().get_timestamp().await
     }
 
+    /// Read the global GC safe point from PD without advancing it.
+    pub async fn gc_safe_point(&self) -> Result<u64> {
+        self.pd.gc_safe_point().await
+    }
+
     /// Request garbage collection (GC) of the TiKV cluster.
     ///
     /// GC deletes MVCC records whose timestamp is lower than the given `safepoint`. We must guarantee

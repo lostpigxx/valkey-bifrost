@@ -135,6 +135,7 @@ impl Store {
     pub async fn export(&self) -> Result<Archive> {
         let client = self.client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
+        let version = ts.version();
         let mut snapshot = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
         let mut archive = Archive::default();
         let mut start = vec![1u8];
@@ -158,10 +159,13 @@ impl Store {
                 start.push(0);
                 archive.rows.insert(key, v);
             }
+            #[cfg(feature = "fault-injection")]
+            tikv_client::test_gate::pause("export_page").await;
             if before == archive.count() {
                 break;
             }
         }
+        check_snapshot(client, version).await?;
         archive.validate()?;
         Ok(archive)
     }
@@ -183,6 +187,7 @@ impl Store {
                 return Err(Error::NotEmpty);
             }
             let ts = client.current_timestamp().await.map_err(unavailable)?;
+            let version = ts.version();
             let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
             if view
                 .scan_keys(vec![1u8]..vec![4u8], 1)
@@ -193,6 +198,7 @@ impl Store {
             {
                 return Err(Error::NotEmpty);
             }
+            check_snapshot(client, version).await?;
             let keys: Vec<_> = archive
                 .rows
                 .keys()

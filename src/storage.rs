@@ -20,6 +20,7 @@ use metrics::Metrics;
 use std::sync::atomic::Ordering::Relaxed;
 use string::{change, visible, Effect};
 use tikv_client::transaction::Mutation;
+use tikv_client::TimestampExt;
 use tikv_client::{CheckLevel, KvPair, Transaction, TransactionClient, TransactionOptions};
 use tokio::sync::{Mutex, OnceCell};
 
@@ -434,6 +435,14 @@ fn locked_state(
     let state = State::root(values.remove(&root))?;
     changes.push(Mutation::Put(root.into(), state.encode_root()));
     Ok(state)
+}
+
+// Check after reading. A pre-scan check alone cannot protect a long scan.
+async fn check_snapshot(client: &TransactionClient, version: u64) -> Result<()> {
+    if version <= client.gc_safe_point().await.map_err(unavailable)? {
+        return Err(Error::SnapshotExpired);
+    }
+    Ok(())
 }
 
 async fn begin(client: &TransactionClient) -> Result<Transaction> {

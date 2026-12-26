@@ -283,6 +283,10 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
 }
 
 impl PdRpcClient<TikvConnect, Cluster> {
+    pub async fn gc_safe_point(&self) -> Result<u64> {
+        self.pd.clone().gc_safe_point().await
+    }
+
     pub async fn connect(
         pd_endpoints: &[String],
         config: Config,
