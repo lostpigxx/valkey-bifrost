@@ -4,6 +4,7 @@ from contextlib import closing, ExitStack
 from random import Random
 import sqlite3
 
+from diagnostics import diagnose
 from p4_history import Event, exercise, legal
 from p18_guard import intercept
 from p20_commands import apply, rid, Stamp
@@ -62,24 +63,24 @@ def terms(frame, prefix):
     return plan
 
 
-def capture(root, peers):
+def capture(root, peers, prepare=None):
     p, a, b = routes(root, [], peers=peers, external=False, queue_type=ProtectedQueue)
     stream = Dynamic.enroll(p, [a, b])
     q = stream.queue
     assert q.enqueue(JOB, b"payload")
     lease = q.claim(JOB, 600000)
+    remove = prepare(p, a) if prepare else lambda c: Dynamic(c).remove(a)
     # A single real authority excludes competing admissions. Fork its offline
     # SQLite fixture before *either* send to reach the lower protocol boundary.
     path = root/"fork"
     with closing(sqlite3.connect(p.log.path)) as src, closing(sqlite3.connect(path)) as dst:
         src.backup(dst)
     fork = Control(path, *[s.queue for s in p.sites], source=p.source, consumer=p.consumer)
-    other = Dynamic(fork)
     assert fork.current() == p.current()
     frames = {
         "publish": intercept(p.sites[0], lambda: stream.complete(
             lease, operation_id=JOB, events=[ITEM], result=b"done")),
-        "remove": intercept(fork.sites[0], lambda: other.remove(a)),
+        "remove": intercept(fork.sites[0], lambda: remove(fork)),
     }
     plans = {op: terms(frame, q.prefix) for op, frame in frames.items()}
     publish, remove = plans.values()
@@ -180,6 +181,7 @@ def check(calls, prefix, frames, plans, before, index):
         if call.op in READS or call.reply is None:
             continue
         op = call.op.removeprefix("read-")
+        assert isinstance(call.reply, list) and len(call.reply) == 2, (index, call.op, call.reply)
         applied, versions = call.reply
         cmd = frames[op]
         ticket = Ticket(cmd[-1], cmd[2], b"BR.APPLYV", b"")
@@ -213,15 +215,15 @@ def check(calls, prefix, frames, plans, before, index):
     return winner
 
 
-def histories(root, ports, rounds=4096):
+def histories(root, ports, rounds=4096, *, prepare=None, seed=2424):
     fixtures()
-    rng = Random(2424)
+    rng = Random(seed)
     totals = dict.fromkeys(ACTIONS, 0)
     with ExitStack() as stack, ThreadPoolExecutor(4) as pool:
         peers = [stack.enter_context(Raw(ports[i % len(ports)])) for i in range(4)]
         for action in ("add", "remove"):
             delayed_prepare(root, peers, action)
-        prefix, frames, plans, template, controls = capture(root, peers)
+        prefix, frames, plans, template, controls = capture(root, peers, prepare)
         before = template
         for i in range(rounds):
             if i:
@@ -235,21 +237,26 @@ def histories(root, ports, rounds=4096):
             schedule = [*ACTIONS, *ACTIONS, "read-publish", "read-remove", *READS]
             rng.shuffle(schedule)
             tail = ("late-publish", "late-remove", "read-publish", "read-remove", *READS)
-            calls = exercise(peers, pool, commands, schedule, tail)
-            winner = check(calls, prefix, frames, plans, before, i)
+            requests = [(cmd[2], cmd[-1]) for cmd in frames.values()]
+            with diagnose(peers[0], "P25" if prepare else "P24", f"history/{i}", *requests):
+                calls = exercise(peers, pool, commands, schedule, tail)
+                winner = check(calls, prefix, frames, plans, before, i)
             if not i:
                 report = inspect(controls[winner])
                 assert report.outcome == "committed" and report.receipt == "applied"
                 resolve(controls[winner], report)
                 stream = Dynamic(controls[winner])
                 assert stream.version == (1 if winner == "publish" else 2)
+                if prepare:
+                    assert bool(stream._chain.decisions) == (winner == "remove")
                 loser = next(op for op in ACTIONS if winner != op)
                 assert inspect(controls[loser]).outcome == "isolated"
             totals[winner] += 1
             if i % 512 == 511:
-                print("P24 histories", i+1, totals, flush=True)
+                print("P25 histories" if prepare else "P24 histories", i+1, totals, flush=True)
     assert all(totals.values())
-    print("P24 seed 2424 histories", rounds, "events", rounds*20, "linearizable", totals)
+    print("P25" if prepare else "P24", "seed", seed, "histories", rounds,
+          "events", rounds*20, "linearizable", totals)
 
 
 if __name__ == "__main__":
