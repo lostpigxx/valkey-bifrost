@@ -279,6 +279,21 @@ class Dynamic:
             _verify(self._flow,record)
         return True
 
+    def report(self, eid, controls):
+        return self._view(eid).report(eid,controls)
+
+    def audit(self, eid, controls):
+        return self._view(eid).audit(eid,controls)
+
+    def confirm(self, eid, controls, ms):
+        return self._view(eid).confirm(eid,controls,ms)
+
+    def attempt(self, eid):
+        return self._view(eid).attempt(eid)
+
+    def retire(self, eid, controls, nonce, ms):
+        return self._view(eid).retire(eid,controls,nonce,ms)
+
 
 def _join(chain, row):
     return _record(_ROSTER, pack(["J24",chain.producer,row]))
