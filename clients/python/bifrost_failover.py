@@ -6,7 +6,8 @@ from pathlib import Path
 from bifrost_audit import check
 from bifrost_authority import Authority
 from bifrost_bundle import verify
-from bifrost_control import marker, pack
+from bifrost_control import marker, pack, digest
+from bifrost_preflight import reconcile
 from bifrost_dataset import Isolated, InFlight
 from bifrost_evidence import Evidence
 from bifrost_transfer import _verify
@@ -62,13 +63,14 @@ def _installed(c, file, meta):
 
 
 def _validate(plan, approval):
-    if plan.get("format")!="D28" or sha256(pack(plan)).hexdigest()!=approval:
+    if plan.get("format")!="D30" or sha256(pack(plan)).hexdigest()!=approval:
         raise Isolated("unapproved destination")
 
 
 def plan(old, new, path, trusted, files):
     manifest = verify(path,trusted,**files)
     left, right = (_indexed(cs,manifest) for cs in (old,new))
+    tips = _tips(left, right)
     entries = {}
     for key,meta in manifest["controls"].items():
         source,target = left[key],right[key]
@@ -79,7 +81,9 @@ def plan(old, new, path, trusted, files):
         if any(s["at"]==where for s,(where,_) in zip(source.current()[0]["sides"],move["bases"])):
             raise Isolated("destination must use distinct physical storage")
         entries[key] = dict(original=_source(source),authority=_authority(target), move=move)
-    doc = dict(format="D28",bundle=trusted,targets=entries)
+    inventory = _inventory(files, manifest)
+    audit = reconcile(inventory, left, right, entries, tips)
+    doc = dict(format="D30",bundle=trusted,targets=entries,audit=audit)
     return dict(plan=doc,approval=sha256(pack(doc)).hexdigest())
 
 
@@ -115,69 +119,87 @@ def _target(c, file, meta, entry):
     return "changing"
 
 
-def _group(new, path, files, plan, approval):
-    _validate(plan,approval)
-    manifest = verify(path,plan["bundle"],**files)
-    controls = _indexed(new,manifest)
-    statuses = {}
-    for k,c in controls.items():
-        statuses[k] = _target(c,files["controls"][k],manifest["controls"][k],plan["targets"][k])
-    return manifest,controls,statuses
+def _tips(*groups):
+    return [{k: c.current()[1] for k, c in group.items()} for group in groups]
 
 
-def fence(old,new,path,files,plan,approval):
-    """Irreversibly retire the frozen old SDK routes. A partial fence grants no handoff."""
-    manifest,_,statuses = _group(new,path,files,plan,approval)
-    if set(statuses.values())!={"frozen"}:
-        raise Isolated("expected untouched destinations")
-    left = _indexed(old,manifest)
-    for key,c in left.items():
-        if _source(c)!=plan["targets"][key]["original"]:
+def _inventory(files, manifest):
+    raw = Path(files["report"]).read_bytes()
+    if sha256(raw).hexdigest() != manifest["report"]:
+        raise Isolated("inventory changed during recovery")
+    return json.loads(raw)
+
+
+def _group(old, new, path, files, plan, approval):
+    _validate(plan, approval)
+    manifest = verify(path, plan["bundle"], **files)
+    inventory = _inventory(files, manifest)
+    left, right = (_indexed(cs, manifest) for cs in (old, new))
+    tips = _tips(left, right)
+    retired, statuses = {}, {}
+    if set(plan["targets"]) != set(left):
+        raise Isolated("different approved group")
+    for key, meta in manifest["controls"].items():
+        entry, file = plan["targets"][key], files["controls"][key]
+        c = left[key]
+        if _source(c) != entry["original"]:
             raise Isolated("wrong original authority")
-        _old(c,manifest["controls"][key],approval)
-    receipt = {}
-    for key,c in left.items():
-        meta = manifest["controls"][key]
-        if not _old(c,meta,approval):
-            history = _verify(c,files["controls"][key],meta["digest"])
-            with c.log.edit() as state:
-                if state!=history[-1]:
-                    raise InFlight("source changed before fence")
-                state.update(mode="retired28",event=["retired28",meta["tip"],approval])
-        if not _old(c,meta,approval):
-            raise Isolated("unconfirmed fence")
-        receipt[key] = c.current()[1]
-    return dict(format="F28",approval=approval,retired=receipt)
+        rows = _verify(c, file, meta["digest"])
+        if _old(c, meta, approval):
+            final = dict(rows[-1], mode="retired28", event=["retired28", meta["tip"], approval])
+            retired[key] = digest(len(rows), bytes.fromhex(meta["tip"]), pack(final)).hex()
+            if tips[0][key] != retired[key]:
+                raise Isolated("unexpected retirement history")
+        statuses[key] = _target(right[key], file, meta, entry)
+    audit = reconcile(inventory, left, right, plan["targets"], tips)
+    if pack(audit) != pack(plan["audit"]):
+        raise Isolated("stale reconciliation approval")
+    return inventory, manifest, left, right, retired, statuses
 
 
-def activate(old,new,path,files,plan,approval,receipt):
-    """Read an independent fence receipt. Resume only the exact approved plan."""
-    from bifrost_control import digest
-    manifest,controls,statuses = _group(new,path,files,plan,approval)
-    expected = {}
-    for key,meta in manifest["controls"].items():
-        rows = _verify(controls[key],files["controls"][key],meta["digest"])
-        final = dict(rows[-1],mode="retired28",event=["retired28",meta["tip"],approval])
-        expected[key] = digest(len(rows),bytes.fromhex(meta["tip"]),pack(final)).hex()
-    if receipt!=dict(format="F28",approval=approval,retired=expected):
-        raise Isolated("all independent original fence acknowledgments required")
-    # A self-consistent document alone cannot prove the fence actually committed.
-    for key,c in _indexed(old,manifest).items():
-        if (_source(c)!=plan["targets"][key]["original"]
-                or c.current()[0]["mode"]!="retired28" or c.current()[1]!=expected[key]):
-            raise Isolated("original authority has not confirmed the fence")
-    inventory = json.loads(Path(files["report"]).read_bytes())
+def status(old, new, path, files, plan, approval):
+    """Re-read both deployments. This diagnostic is never an activation receipt."""
+    _, _, left, _, retired, statuses = _group(old, new, path, files, plan, approval)
+    return dict(audit=plan["audit"], original={k: "retired28" if k in retired else "frozen"
+                                             for k in left}, destination=statuses)
+
+
+def fence(old, new, path, files, plan, approval):
+    """All contenders must first win the SAME original producer, regardless of input order."""
+    inventory, manifest, left, _, retired, statuses = _group(old, new, path, files, plan, approval)
+    if set(statuses.values()) != {"frozen"}:
+        raise Isolated("expected untouched destinations")
     producer = inventory["producer"][4]
-    # The producer opens last. No workers may be admitted until reconciliation.
-    order = [*sorted(controls.keys()-{producer}),producer]
+    for key in [producer, *sorted(left.keys()-{producer})]:
+        c, meta = left[key], manifest["controls"][key]
+        if key not in retired:
+            history = _verify(c, files["controls"][key], meta["digest"])
+            with c.log.edit() as state:
+                if state != history[-1]:
+                    raise InFlight("source changed before fence")
+                state.update(mode="retired28", event=["retired28", meta["tip"], approval])
+        if not _old(c, meta, approval):
+            raise Isolated("unconfirmed fence")
+        retired[key] = c.current()[1]
+    return dict(format="F28", approval=approval, retired=retired)
+
+
+def activate(old, new, path, files, plan, approval, receipt):
+    """Require each live, original control chain as well as the independent receipt."""
+    inventory, _, _, controls, retired, statuses = _group(old, new, path, files, plan, approval)
+    if (set(retired) != set(controls)
+            or receipt != dict(format="F28", approval=approval, retired=retired)):
+        raise Isolated("all independent original fence acknowledgments required")
+    producer = inventory["producer"][4]
+    order = [*sorted(controls.keys()-{producer}), producer]
     for key in order:
-        if statuses[key]!="active":
+        if statuses[key] != "active":
             controls[key].rotate(plan["targets"][key]["move"]["plan"])
-    _,_,after = _group(new,path,files,plan,approval)
-    if set(after.values())!={"active"}:
+    *_, after = _group(old, new, path, files, plan, approval)
+    if set(after.values()) != {"active"}:
         raise Isolated("incomplete recovery")
-    restored = check(controls[producer],[controls[k] for k in order[:-1]])
-    for field in ("producer","version","head","members","history"):
-        if inventory[field]!=restored[field]:
+    restored = check(controls[producer], [controls[k] for k in order[:-1]])
+    for field in ("producer", "version", "head", "members", "history"):
+        if inventory[field] != restored[field]:
             raise Isolated("restored obligations differ")
     return restored

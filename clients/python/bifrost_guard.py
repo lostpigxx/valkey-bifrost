@@ -17,13 +17,7 @@ class Guard:
         self.site = control.sites[index]
 
     def expected(self):
-        state, _ = self.control.current()
-        if state["mode"] != "active" or state["generation"] != self.generation:
-            raise Isolated("worker generation expired")
-        if any(side["pending"] for side in state["sides"]):
-            raise InFlight("pending write")
-        side = state["sides"][self.index]
-        return marker(side["stamp"]), side["at"]
+        return self.control.read_side(self.index, self.generation)
 
     def prepare(self, label, key, record=b""):
         before, views = self.control.check(self.generation)

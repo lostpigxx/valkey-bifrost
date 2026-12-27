@@ -9,7 +9,7 @@ from p25_bundle import save
 from p25_operations import change
 from bifrost_bundle import verify
 from bifrost_control import marker
-from bifrost_failover import plan, fence, activate
+from bifrost_failover import plan, fence, activate, status
 
 
 @contextmanager
@@ -49,13 +49,30 @@ def exercise(old, new, path, pin, files):
     assert markers(new) == opening
     for c in new:
         c.preview()
+    before = [c.current() for c in old + new]
+    fails(Isolated, lambda: plan(old, new, path, pin, files))
+    replace_balance(new[2], b"25")
     proposal = plan(old, new, path, pin, files)
-    args = (old, new, path, files, proposal["plan"], proposal["approval"])
+    doc, approval = proposal["plan"], proposal["approval"]
+    args = (old, new, path, files, doc, approval)
+    assert doc["audit"]["unfinished"] == 1 and doc["audit"]["events"] == 2
+    assert set(status(*args)["original"].values()) == {"frozen"}
+    fails(Isolated, lambda: fence(*args[:4], dict(doc, format="D28"), approval))
+    fails(Isolated, lambda: fence(*args[:4], dict(doc, audit={}), approval))
+    for route in (old[2], new[2]):
+        replace_balance(route, b"11")
+        fails(Isolated, lambda: fence(*args))
+        assert score(route) == b"11"
+        replace_balance(route, b"25")
+    assert [c.current() for c in old + new] == before and markers(new) == opening
     receipt = fence(*args)
-    assert all(c.current()[0]["mode"] == "retired28" for c in old)
+    replace_balance(new[2], b"99")
     fails(Isolated, lambda: activate(*args, receipt))
-    assert all(c.current()[0]["mode"] == "active" for c in new)
-    print("P30.0 damage detected only AFTER retirement and activation")
+    assert markers(new) == opening
+    replace_balance(new[2], b"25")
+    report = activate(*args, receipt)
+    assert [r["status"] for r in report["history"]] == ["delivered", "new"]
+    print("P30 damaged source/target before plan, retirement and activation rejected")
 
 
 if __name__ == "__main__":

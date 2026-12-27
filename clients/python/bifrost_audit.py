@@ -12,8 +12,12 @@ from bifrost_inbox import scan
 
 def balances(control, facts):
     """Reconstruct the target namespace in committed credit order, including binary values."""
+    return _balances(control.sites[1], facts.accepted.values())
+
+
+def _balances(site, records):
     expected = {}
-    for intent in facts.accepted.values():
+    for intent in records:
         keys = [change.name for change in intent.changes]
         try:
             updates = plan(intent.changes, keys, [(expected.get(k), None) for k in keys])
@@ -22,7 +26,6 @@ def balances(control, facts):
         for k, _, kind, *args in updates:
             if kind != "CHECK":
                 expected[k] = str(args[0]).encode() if kind == "KEEP" else args[0]
-    site = control.sites[1]
     if isinstance(site, SQLiteSite):
         inbox = site.inbox
         with closing(inbox._connect()) as db:

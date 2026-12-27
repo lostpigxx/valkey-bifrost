@@ -180,6 +180,15 @@ class Control:
         self.resume(plan)
         return plan
 
+    def read_side(self, index, generation):
+        state, _ = self.current()
+        if state["mode"] != "active" or state["generation"] != generation:
+            raise Isolated("worker generation expired")
+        if any(side["pending"] for side in state["sides"]):
+            raise InFlight("pending write")
+        side = state["sides"][index]
+        return marker(side["stamp"]), side["at"]
+
     def check(self, generation=None):
         state, tip = self.current()
         if state["mode"] != "active" or generation not in (None, state["generation"]):

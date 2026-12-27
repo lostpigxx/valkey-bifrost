@@ -7,7 +7,8 @@ import sys
 from bifrost import Unresolved
 from bifrost_admin import connect
 from bifrost_bundle import seal, verify
-from bifrost_failover import plan, fence, activate
+from bifrost_dataset import Isolated
+from bifrost_failover import plan, fence, activate, status
 
 
 def paths(spec):
@@ -35,6 +36,8 @@ def run(args):
     if doc["bundle"]!=args.pin:
         raise ValueError("different group")
     inputs = old,new,path,files,doc,args.approval
+    if args.operation=="status":
+        return status(*inputs)
     if args.operation=="fence":
         return fence(*inputs)
     return activate(*inputs,json.loads(args.receipt.read_bytes()))
@@ -44,11 +47,11 @@ def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("spec",type=Path)
     verbs = parser.add_subparsers(dest="operation",required=True)
-    for op in ("seal","verify","plan","fence","activate"):
+    for op in ("seal","verify","plan","status","fence","activate"):
         command = verbs.add_parser(op)
         if op!="seal":
             command.add_argument("pin")
-        if op in ("fence","activate"):
+        if op in ("status","fence","activate"):
             command.add_argument("plan",type=Path)
             command.add_argument("--approval",required=True)
         if op=="activate":
@@ -57,6 +60,8 @@ def main():
         print(json.dumps(run(parser.parse_args()),sort_keys=True))
     except Exception as exc:
         message = dict(error=type(exc).__name__)
+        if isinstance(exc, Isolated):
+            message["reason"] = str(exc)
         if isinstance(exc, Unresolved):
             message["request_hex"] = exc.ticket.id.hex()
         print(json.dumps(message),file=sys.stderr)
