@@ -17,7 +17,8 @@ from regions import split
 PEOPLE = (b"credit\0", b"notify\xff")
 
 
-def routes(root, ports, *, tag=b"", consumers=PEOPLE, external=True, provision=True, peers=None):
+def routes(root, ports, *, tag=b"", consumers=PEOPLE, external=True, provision=True, peers=None,
+           queue_type=Queue):
     def create(who, i):
         folder = root/(tag+who).hex()
         folder.mkdir(exist_ok=True)
@@ -25,10 +26,10 @@ def routes(root, ports, *, tag=b"", consumers=PEOPLE, external=True, provision=T
         def connection(label, j):
             return (Session(folder/label, peers[j]) if peers else Client(folder/label, port=ports[j]))
 
-        src = Queue(connection("src", 0), b"s"+tag+str(i).encode())
+        src = queue_type(connection("src", 0), b"s"+tag+str(i).encode())
         target = b"t"+tag+str(i).encode()
         dst = (SQLiteInbox(folder/"target", target) if external and i == 2 else
-               Queue(connection("dst", -1), target))
+               queue_type(connection("dst", -1), target))
         c = Control(folder/"control", src, dst, source=b"store", consumer=who)
         if provision:
             c.provision()
