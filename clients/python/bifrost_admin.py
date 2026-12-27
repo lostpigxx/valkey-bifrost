@@ -36,7 +36,15 @@ def connect(config, *, create=False, ledger_factory=None):
                         host=desc.get("host", "127.0.0.1"), port=desc["port"])
         return Queue(client, bytes.fromhex(desc["name"]))
 
-    if ledger_factory is not None:
+    if isinstance(cfg["control"], dict):
+        desc = cfg["control"]
+        if ledger_factory is not None or desc.get("backend") != "tikv":
+            raise ValueError("unknown or ambiguous authority")
+        from bifrost_authority import Authority
+        client = Client(file(desc["journal"], ["writes", "grants"]),
+                        host=desc.get("host", "127.0.0.1"), port=desc["port"])
+        control = Authority(client, bytes.fromhex(desc["name"]), desc["location"])
+    elif ledger_factory is not None:
         control = ledger_factory((path.parent/cfg["control"]).resolve())
     else:
         control = file(cfg["control"], ["history", "tip"])
@@ -79,6 +87,11 @@ def confirmation(control, eid, approval=None, ms=60000):
 def command(c, op, args):
     if op == "enroll":
         return {"plan": c.provision()}
+    if op == "control-pending":
+        return {"requests": [ticket.id.decode() for ticket in c.log.client.pending()
+                             if ticket.key == c.log.head]}
+    if op == "control-result":
+        return {"outcome": c.log.query(args.token.encode("ascii"))}
     if op == "status":
         state, _ = c.current()
         return dict(mode=state["mode"], generation=state["generation"], plan=state["plan"],
@@ -114,9 +127,9 @@ def main(argv=None, *, ledger_factory=None):
     p = ArgumentParser(description=__doc__)
     p.add_argument("config")
     subs = p.add_subparsers(dest="op", required=True)
-    for op in ("enroll", "status", "audit", "freeze", "plan"):
+    for op in ("enroll", "status", "audit", "freeze", "plan", "control-pending"):
         subs.add_parser(op)
-    for op in ("apply", "resume", "resolve"):
+    for op in ("apply", "resume", "resolve", "control-result"):
         subs.add_parser(op).add_argument("token")
     for op in ("export", "verify"):
         subs.add_parser(op).add_argument("file")

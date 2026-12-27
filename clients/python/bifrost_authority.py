@@ -155,3 +155,57 @@ class Authority:
         yield state
         if pack(state) != before:
             self._append(token, n+1, parent, state)
+
+    def result(self, ticket):
+        """Read only. Bind the original operation to the immutable ordinal, even after expiry."""
+        if ticket.command != b"BR.APPLYV" or ticket.key != self.head:
+            raise Isolated("wrong control ticket")
+        n, _, _, pages = self._header(ticket.label)
+        head = self._read(self.head)[0][0]
+        receipt = self.client._request((b"BR.RESULT", self.head, ticket.id, b"WITHSTATUS"))
+        verdict = None
+        if receipt != [b"MISSING", None]:
+            if (not isinstance(receipt, list) or len(receipt) != 2 or receipt[0] != b"COMMITTED"
+                    or not isinstance(receipt[1], list) or len(receipt[1]) != 2):
+                raise Isolated("invalid control receipt")
+            verdict, versions = receipt[1]
+            Client._versions(ticket, verdict, versions, pages+1)
+            if verdict:
+                expected = [self.head]+[self._key(n,i) for i in range(pages)]
+                for key, version in zip(expected, versions, strict=True):
+                    if _identity(key, (b"",version)) != self.location:
+                        raise Isolated("foreign receipt")
+        # Read after the receipt, which could have appeared during the query.
+        latest = self._read(self.head)[0][0]
+        if head is not None and (latest is None or self._header(latest)[0] < self._header(head)[0]):
+            raise Isolated("control head moved backwards")
+        match = False
+        if latest is not None and self._header(latest)[0] >= n:
+            header = self._entry(n)[0]
+            if self._header(latest)[0] == n and latest != header:
+                raise Isolated("inconsistent control tip")
+            match = header == ticket.label
+        if verdict is not None and match != bool(verdict):
+            raise Isolated("control receipt contradicts history")
+        return "committed" if match else "conflict" if verdict == 0 else "pending"
+
+    def query(self, request_id):
+        from contextlib import closing
+        with closing(self.client._db()) as db:
+            row = db.execute("SELECT id,key,command,label FROM writes WHERE id=?", (request_id,)).fetchone()
+        if row is None:
+            raise Isolated("unknown control request")
+        return self.result(Ticket(*row))
+
+
+if __name__ == "__main__":
+    from argparse import ArgumentParser
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+    parser = ArgumentParser(description="Inspect a new authority endpoint before pinning it")
+    parser.add_argument("host")
+    parser.add_argument("port", type=int)
+    parser.add_argument("name", help="stream name in hex")
+    args = parser.parse_args()
+    with TemporaryDirectory() as tmp:
+        print(probe(Client(Path(tmp)/"probe", host=args.host, port=args.port), bytes.fromhex(args.name)))
