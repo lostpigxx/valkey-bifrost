@@ -9,3 +9,9 @@
 ## P19.1 可替换的控制日志与 SQLite 兼容
 
 [日志接口](clients/python/bifrost_control.py) 要求创建、快照、完整有序历史和条件编辑。保留原文件格式和路径 API，管理命令支持注入实现。运行 [python3 tests/p19_storage.py](tests/p19_storage.py)、`python3 tests/p18_control.py` 和 `python3 tests/p18_admin.py` 均通过，包含原接口读取、主动中断回滚、路径冲突、竞争接管和重复确认。
+
+## P19.2 独立 TiKV 控制库与原子追加
+
+[Authority](clients/python/bifrost_authority.py) 固定控制集群的 V1 cluster 和 restore，拒绝内存控制端和与业务端共用 PD。以 `{bfc19:<流名hex>}:` 为独占键空间，head 和不可变序号页在同一笔带 ID 的 APPLYV 中提交。只有从原 head 读取的版本可以推进它。写竞争返回 InFlight，编辑体不重跑。每个条目最多 3 页，每页 900,000 字节，含摘要和随机追加标识。读取历史时从固定末端核对序号、父摘要、每页完整性和规范编码。沿用服务端悲观锁、预写、授权、版本和提交确认。
+
+[python3 tests/p19_ledger.py](tests/p19_ledger.py) 通过。两个 Valkey 连接同一切分 TiKV，验证落后编辑、重复创建、异库拒绝、1 MiB 随机输入十六进制展开的多页记录、中间页损坏、历史缺失。Bifrost 和 SQLite 两类目标均完成跨进程端点投递、对账和代次切换。

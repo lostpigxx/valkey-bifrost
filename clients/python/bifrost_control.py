@@ -139,9 +139,18 @@ class Control:
             for state in self.log.history():
                 self._route(state)
 
+    def _validate_location(self, location):
+        validate = getattr(self.log, "validate_site", None)
+        if validate is not None and ":" not in location:
+            validate(location)
+
     def _route(self, state):
         if state["route"] != self.route or len(state["sides"]) != 2:
             raise Isolated("different route")
+        for side in state["sides"]:
+            self._validate_location(side["at"])
+            if "to" in side:
+                self._validate_location(side["to"])
         stamps = [marker(side["stamp"]) for side in state["sides"]]
         datasets = tuple(s.dataset for s in stamps)
         if datasets[0] == datasets[1] or self._datasets not in (None, datasets):
@@ -160,6 +169,8 @@ class Control:
         if self.sites[0].name == self.sites[1].name:
             raise ValueError("use distinct source and target queue names")
         views = [site.read() for site in self.sites]
+        for view in views:
+            self._validate_location(view.location)
         if any(v.stamp is not None or not s.empty() for s, v in zip(self.sites, views)):
             raise Isolated("not an empty namespace")
         plan = secrets.token_hex(16)
@@ -207,6 +218,7 @@ class Control:
         bases = []
         for site, side in zip(self.sites, state["sides"]):
             view = site.read()
+            self._validate_location(view.location)
             if view.stamp is None or view.stamp.encode().hex() not in self._choices(side):
                 raise Isolated("missing, foreign or rolled-back dataset")
             if (side["pending"] and view.location != side["at"]
