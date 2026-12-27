@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md)、[Phase 18](phase18.md)、[Phase 19](phase19.md)、[Phase 20](phase20.md)、[Phase 21](phase21.md)、[Phase 22](phase22.md) 和 [Phase 23](phase23.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md)、[Phase 18](phase18.md)、[Phase 19](phase19.md)、[Phase 20](phase20.md)、[Phase 21](phase21.md)、[Phase 22](phase22.md)、[Phase 23](phase23.md) 和 [Phase 24](phase24.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -437,6 +437,18 @@ flowchart LR
 
 [历史分段](clients/python/bifrost_archive.py) 处理冻结的 SQLite 控制库。先落盘、核验不可变段，再将段引用与在线行回收在一个 SQLite 事务内生效。分段前后保留相同的逻辑序号、历史和末端，可生成逐字节相同的 [C19 迁移文件](clients/python/bifrost_transfer.py)。恢复到另一控制集群还需要独立保存的最新摘要、隔离旧实例以及业务两端的代次切换。不能从当前余额或可回退的历史单独判断哪个副本最新。
 
+### 动态订阅的生效点
+
+[P24](phase24.md) 在生产源队列用 `head24` 保存生效的成员版本号与摘要。新订阅端先独立登记，生产者以旧头的 V1 为条件，在一次受保护的 APPLYV 内写入新版本、替换头、推进 DS18。只有这次提交能改变后续发布的名单。发布条件检查头部，并将版本写入原操作记录，保留 12 键上限。成员版本、数据集代次和槽 epoch 分别处理业务责任、恢复和访问授权。
+
+| 发布顺序 | 发布时成员 | 汇总必须核对 |
+| --- | --- | --- |
+| A 在加入通知服务前提交 | 库存、积分 | 两份原始确认 |
+| B 在加入后、移除积分前提交 | 库存、积分、通知 | 三份原始确认 |
+| C 在移除积分后提交 | 库存、通知 | 两份原始确认 |
+
+C 可以先完成。即使积分已退出，A 和 B 的查询仍须提供原积分数据集。历史版本由生产者的独立控制记录和业务端永久记录交叉核对。离线升级前已发布的事件保留 B16 完成记录，沿用原始 P21 副本与汇总凭据。新事件使用 B24 完成记录，副本和汇总的标识包含版本信息。控制端和订阅端不共享全局事务，登记中断时应先查询原请求。
+
 ### 部署与恢复
 
 1. 使用独立的 TiKV TxnKV 数据范围，所有计算节点和工具采用相同的键编码。当前前缀没有内置租户或集群 ID，不能让无关应用共享这些键。项目验证环境使用本机明文连接。
@@ -495,4 +507,5 @@ flowchart LR
 | ZSet、双索引、浮点回执与完整性检查 | [验收记录](phase7.md) · [完整回归](tests/phase7.sh) |
 | List、队列守恒、结果状态和混合恢复 | [验收记录](phase8.md) · [完整回归](tests/phase8.sh) |
 | 恢复代次与旧请求隔离 | [验收记录](phase18.md) · [本地回归](tests/phase18.sh) |
+| 成员变更、历史回执与重入 | [发布](tests/p24_publish.py) · [排空](tests/p24_lifetime.py) · [恢复](tests/p24_restore.py) · [验收](phase24.md) |
 | 本地构建与结果复现 | [启动与验收](README.md) · [早期基线](performance-baseline.md) · [五项优化](performance.md) · [跨键合批](cross-performance.md) · [跨区实验](experiments/regions/README.md) |
