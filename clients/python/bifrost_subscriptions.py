@@ -185,6 +185,8 @@ class Stream:
         checked = self.queue.audit(op)
         if not checked or index >= len(checked[0].events):
             raise Isolated("unknown publication")
+        if Evidence(self._flow.control).completions.get(op) != checked[0]:
+            raise Isolated("publication disagrees with independent evidence")
         return checked[0].events[index], checked[1][index]
 
     def pending(self, *, page_size=32):
@@ -295,6 +297,9 @@ class Subscription:
     def _read(self, eid):
         record, key, aggregate = self._projection(eid)
         saved = self._flow.queue.audit(record.operation_id)
+        evidence = Evidence(self._flow.control).completions.get(record.operation_id)
+        if evidence != (saved[0] if saved else None):
+            raise Isolated("projection disagrees with independent evidence")
         status = self._flow.audit(key)
         if saved is None:
             if status != "absent":
@@ -328,8 +333,6 @@ class Subscription:
                 raise ValueError("at most nine business actions")
             Intent(self._flow.key(key), record.events[0], **options).encode()
         if status == "unstarted":
-            if record.operation_id in Evidence(self._flow.control).completions:
-                raise Isolated("missing projection with existing evidence")
             _append(self._flow.queue, record, binding=self.stream._roster)
         return key
 
