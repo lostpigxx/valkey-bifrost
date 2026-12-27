@@ -177,6 +177,11 @@ class Control:
             view = site.read()
             if view.stamp is None or view.stamp.encode().hex() not in self._choices(side):
                 raise Isolated("missing, foreign or rolled-back dataset")
+            if (side["pending"] and view.location != side["at"]
+                    and view.stamp == marker(side["stamp"])):
+                # A CAS at the replacement cannot fence a command still in flight
+                # on the original instance. Do not certify its absence.
+                raise Isolated("unsettled original must be fenced on original storage")
             bases.append([view.location, view.stamp.encode().hex()])
         # Account for a proven but not yet locally settled remote transition.
         from bifrost_evidence import Evidence
