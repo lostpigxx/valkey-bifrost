@@ -1,4 +1,5 @@
 """Fixed multicast over independent protected flows. Never send on a recovery read."""
+from dataclasses import dataclass
 from hashlib import sha256
 import json
 
@@ -6,7 +7,9 @@ import bifrost_business as business
 from bifrost_control import marker, pack
 from bifrost_dataset import Isolated, InFlight
 from bifrost_evidence import Evidence
-from bifrost_guard import BoundQueue, Relay
+from bifrost_guard import BoundQueue, BoundDelivery, Relay
+from bifrost_queue import LostLease, _duration
+from bifrost_relay import Pending
 from bifrost_inbox import EventKey, Intent, name
 
 
@@ -86,6 +89,7 @@ def _verify(relay, record):
 class _Publisher(BoundQueue):
     def __init__(self, flow, roster):
         super().__init__(flow.queue.client, flow.queue.name)
+        self.prefix = flow.queue.prefix
         self._roster = roster
 
     def enqueue(self, job, *args, **kwargs):
@@ -186,3 +190,107 @@ class Stream:
     def pending(self, *, page_size=32):
         """Not yet confirmed in aggregate. This is a candidate scan only."""
         yield from self.queue.outbox.pending(page_size=page_size)
+
+    def subscribe(self, control):
+        return Subscription(self, self._open(control))
+
+
+@dataclass(frozen=True)
+class Delivery:
+    event_id: bytes
+    consumer: bytes
+    roster: bytes
+    grant: BoundDelivery
+
+
+class Subscription:
+    """One protected source queue and Inbox per subscriber, addressed by producer event ID."""
+
+    def __init__(self, stream, flow):
+        self.stream, self._flow = stream, flow
+        self.consumer = flow.consumer
+
+    def _projection(self, eid):
+        event, status = self.stream._source(eid)
+        op = sha256(b"projection21:"+self.stream._digest+eid).digest()
+        # Retain the complete original ID. A hash match alone cannot authorize reuse.
+        record = _record(op, eid, (event,))
+        return record, self._flow.box.event_id(op, 0), status
+
+    def _read(self, eid):
+        record, key, aggregate = self._projection(eid)
+        saved = self._flow.queue.audit(record.operation_id)
+        status = self._flow.audit(key)
+        if saved is None:
+            if status != "absent":
+                raise Isolated("missing subscription publication")
+            status = "unstarted"
+        elif saved[0] != record or status not in ("new", "pending", "confirmable", "retired", "delivered"):
+            raise Isolated("inconsistent subscription")
+        if aggregate == "delivered" and status != "delivered":
+            raise Isolated("aggregate contradicts subscriber")
+        return record, key, status
+
+    def audit(self, eid):
+        return self._read(eid)[2]
+
+    def lookup(self, eid):
+        return self._flow.lookup(self._read(eid)[1])
+
+    def attempt(self, eid):
+        return self._flow.attempt(self._read(eid)[1])
+
+    def pending(self, *, page_size=32):
+        for eid in self.stream.pending(page_size=page_size):
+            if self.audit(eid) != "delivered":
+                yield eid
+
+    def _ensure(self, eid, ms, options=None):
+        _duration(ms)
+        record, key, status = self._read(eid)
+        if options is not None:
+            if len(options["changes"]) > 9:
+                raise ValueError("at most nine business actions")
+            Intent(self._flow.key(key), record.events[0], **options).encode()
+        if status == "unstarted":
+            if record.operation_id in Evidence(self._flow.control).completions:
+                raise Isolated("missing projection with existing evidence")
+            _append(self._flow.queue, record, binding=self.stream._roster)
+        return key
+
+    def _bind(self, eid, grant):
+        if grant is not None:
+            return Delivery(eid, self.consumer, self.stream._digest, grant)
+
+    def _owned(self, handle):
+        if (not isinstance(handle, Delivery) or handle.consumer != self.consumer
+                or handle.roster != self.stream._digest
+                or handle.grant.event_id != self._read(handle.event_id)[1]):
+            raise LostLease("wrong publication or subscriber")
+        return handle.grant
+
+    def claim(self, eid, ms):
+        return self._bind(eid, self._flow.box.claim(self._ensure(eid, ms), ms))
+
+    def recover(self, eid, ticket):
+        return self._bind(eid, self._flow.box.recover(self._read(eid)[1], ticket))
+
+    def renew(self, handle, ms):
+        return self._bind(handle.event_id, self._flow.box.renew(self._owned(handle), ms))
+
+    def nack(self, handle):
+        return self._flow.box.nack(self._owned(handle))
+
+    def process(self, handle, *, changes=(), result=b""):
+        return self._flow.process(self._owned(handle), changes=changes, result=result)
+
+    def deliver(self, eid, ms, *, changes=(), result=b""):
+        options = dict(changes=tuple(changes), result=result)
+        return self._flow.deliver(self._ensure(eid, ms, options), ms, **options)
+
+    def resume(self, handle):
+        """Confirm a recorded attempt with a matching receipt. No target writes."""
+        return self._flow.resume(self._owned(handle))
+
+    def retire(self, handle, nonce):
+        return self._flow.retire(self._owned(handle), nonce)

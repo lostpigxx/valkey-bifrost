@@ -8,7 +8,7 @@ def publish(stream, job=b"order\xff", *, events=None):
     assert q.enqueue(job, b"order")
     lease = q.claim(job, 60000)
     stream.complete(lease, operation_id=job, events=events or [Event(b"paid", job)],
-                    changes=[Adjust(b"orders", 1)], result=b"paid")
+                    changes=() if events and len(events) == 2 else [Adjust(b"orders", 1)], result=b"paid")
     return q.outbox.event_id(job, 0)
 
 
