@@ -2,10 +2,9 @@
 import json
 import subprocess
 import sys
-from pathlib import Path
 
 from module import ROOT
-from p18_admin import config, connect
+from p18_admin import config, connect, cli as admin
 from p19_ledger import fixture, remote, Relay, OPTIONS, publish, score, Isolated, fails
 from p18_resolve import answer, Unresolved
 from bifrost_transfer import checkpoint, install
@@ -52,11 +51,14 @@ def check(root, peers, p):
                 raise OSError("lost staging acknowledgement")
         return result
     with answer(target.log.client,pause):
-        fails(Unresolved, lambda: install(target,image,digest))
+        ticket = fails(Unresolved, lambda: install(target,image,digest)).ticket
     assert len(count)==4
+    assert admin(config2,"control-result",ticket.id.decode()) == {"outcome":"committed"}
+    assert target.log.client.pending()==[ticket]
     fails(Isolated, lambda: Relay(connect(config2)))
     first = cli(config2,"install",image,digest)
     assert first == cli(config2,"install",image,digest)
+    assert admin(config2,"control-result",ticket.id.decode()) == {"outcome":"committed"}
     restored = connect(config2)
     assert restored.current()[0]["mode"] == "frozen"
     assert list(restored.log.history())[:-1] == list(c.log.history())

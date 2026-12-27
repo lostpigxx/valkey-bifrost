@@ -164,7 +164,12 @@ class Authority:
         if ticket.command != b"BR.APPLYV" or ticket.key != self.head:
             raise Isolated("wrong control ticket")
         n, _, _, pages = self._header(ticket.label)
-        head = self._read(self.head)[0][0]
+        def tip():
+            raw = self._read(self.head)[0][0]
+            if raw and raw.startswith(LOADING):
+                raw = raw[len(LOADING)+32:]
+            return raw
+        head = tip()
         receipt = self.client._request((b"BR.RESULT", self.head, ticket.id, b"WITHSTATUS"))
         verdict = None
         if receipt != [b"MISSING", None]:
@@ -179,7 +184,7 @@ class Authority:
                     if _identity(key, (b"",version)) != self.location:
                         raise Isolated("foreign receipt")
         # Read after the receipt, which could have appeared during the query.
-        latest = self._read(self.head)[0][0]
+        latest = tip()
         if head is not None and (latest is None or self._header(latest)[0] < self._header(head)[0]):
             raise Isolated("control head moved backwards")
         match = False

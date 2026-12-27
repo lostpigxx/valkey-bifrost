@@ -1,12 +1,9 @@
 """Resolve the control ticket by original receipt or exact immutable entry only."""
-from pathlib import Path
 import json
 
-from p19_ledger import fixture, remote, fails, worker, Relay, Isolated, probe
-from p18_guard import intercept
+from p19_ledger import fixture, remote, fails, Relay, Isolated
 from p18_resolve import answer, lost, Unresolved
 from p18_admin import cli, connect, config
-from bifrost import Client
 
 
 def check(root, peers, business):
