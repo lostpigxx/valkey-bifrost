@@ -37,3 +37,25 @@
 [B25 冷备清单](clients/python/bifrost_bundle.py) 对账后立即逐端冻结。将对账报告、V9、按源数据集标识的 C19 和 SQLite 一致快照纳入清单。校验各 C19 正文、历史链接、数据集身份、冻结前的对账末端和完整文件集合。清单摘要必须由独立可信位置提供。清单检验不能替代物理归档校验、恢复后预检及对账。
 
 [python3 tests/p25_bundle.py](tests/p25_bundle.py) 构造两代各七个实际文件。128 种交错清单组合中仅最新整套通过，127 种错配均在导入前拒绝。这是备份预检，未做 128 次物理导入。
+
+## P25.7 成员管理审批和只读查证命令
+
+下例操作对象为 P24 动态生产者 `p.json` 和一条新的 P20 保护源配置 `b.json`。备妥原有订阅配置 `a.json`。首次新建与固定流迁移仍用 [P24 操作手册](phase24.md#操作手册)。每个终端使用独立的客户端日志，控制历史必须共享。
+
+```bash
+ops=clients/python/bifrost_ops.py
+python3 "$ops" p.json plan b.json 00ff add
+python3 "$ops" p.json register b.json 00ff add --approval "$REGISTER"
+python3 "$ops" p.json operation b.json 00ff
+python3 "$ops" p.json recovery-plan b.json 00ff
+python3 "$ops" p.json recover b.json 00ff --approval "$CONTINUE"
+python3 "$ops" p.json check --all a.json b.json
+```
+
+核对第一步输出后设置 REGISTER，核对 ready 报告后设置 CONTINUE。ID 按十六进制输入。每个变更使用新 ID，移除与退出分别使用 remove 和 exit。查询与恢复计划均只读。check 提供所有曾生效的身份，包括已退出者。仅允许专用、初始为空的目标。
+
+- unobserved 表示未见已生效的登记，不能推断旧请求已失败。blocked 给出生产者和订阅端各自的诊断。先核对 P19 的控制请求，再用 P18 查证各端，只有已证实的业务结果才能结算。
+- ready 允许检查后显式继续，仍须满足退出等原始条件。审批绑定两份控制末端。证据变化后重新查证，禁止盲目重发。全部调用者必须保留原配置与日志。
+- committed 返回决议版本及当前版本。conflict 指原批准已不能生效，fenced 指旧代次已隔离。损坏、外来身份、过期审批及不可达端报错，不能凭报错决定重放。审批摘要只绑定输入，访问控制仍由受信管理者负责。
+
+[命令行回归](tests/p25_cli.py) 在两个后端都通过，包括两个错误审批和缺失历史成员。
