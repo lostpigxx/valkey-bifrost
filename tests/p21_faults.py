@@ -6,6 +6,7 @@ from tempfile import TemporaryDirectory
 import time
 
 from module import valkey
+from diagnostics import diagnose
 from p4_commit import BEFORE, AFTER, inject
 from p4_quorum import run, interrupt
 from p16_faults import Expect
@@ -82,7 +83,13 @@ def prepare(root, warm, tag, stage):
     return Case(stage, flows, eid, cmd, keys, before, Expect(len(keys), True))
 
 
-def verify(pd, warm, fresh, case, committed):
+def verify(pd, warm, fresh, case, committed, point):
+    key, rid = case.cmd[2],case.cmd[-1]
+    with diagnose(fresh,"P21",f"{point}/{case.stage}",(key,rid)):
+        check_recovery(pd,warm,fresh,case,committed)
+
+
+def check_recovery(pd, warm, fresh, case, committed):
     stage, cmd, keys, before = case.stage, case.cmd, case.keys, case.before
     p, a, b = case.flows
     control = task(case.flows, stage)
@@ -149,17 +156,17 @@ def matrix(root, pd, warm, fresh):
                 tag += b"x"
             used.update(slots)
             case = prepare(root, warm, tag, stage)
-            print("P21 inject", point, stage)
+            print("P21 inject", point, stage, case.cmd[-1])
             inject(pd, point, case.cmd, case.expected)
             if point in BEFORE:
                 delayed.append((point, case))
                 limit = time.monotonic()+21
             else:
-                verify(pd, warm, fresh, case, True)
+                verify(pd, warm, fresh, case, True, point)
                 print("P21", point, stage, "passed")
     time.sleep(max(0, limit-time.monotonic()))
     for point, case in delayed:
-        verify(pd, warm, fresh, case, False)
+        verify(pd, warm, fresh, case, False, point)
         print("P21", point, case.stage, "passed")
     assert_boundary(pd)
     assert len(used) == 378 and len(delayed) == 27
@@ -176,7 +183,7 @@ def quorum(pd, api, nodes, warm, majority, root):
         status = fresh("BR.RESULT", case.cmd[2], case.cmd[-1], "WITHSTATUS")[0]
         committed = status == b"COMMITTED"
         assert committed or reply != case.expected
-        verify(pd, warm, fresh, case, committed)
+        verify(pd, warm, fresh, case, committed, 'quorum')
         print("P21 quorum", stage, leader, status, "passed")
 
 

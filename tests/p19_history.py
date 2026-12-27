@@ -6,6 +6,7 @@ from random import Random
 from tempfile import TemporaryDirectory
 
 from module import Client as Raw, valkey
+from diagnostics import diagnose
 from p4_history import Event, exercise, legal
 from p16_history import Session, capture, Prepared
 from p19_ledger import Authority, probe, Control, Queue, ROUTE, Relay
@@ -66,26 +67,27 @@ def histories(root, peers, business, rounds=4096):
                         "snapshot":("BR.MGET",log.head,a[6])}
             schedule = ["admit","freeze","snapshot","read-admit","read-freeze","snapshot","admit","freeze"]
             rng.shuffle(schedule)
-            calls = exercise(peers,pool,commands,schedule,("snapshot","read-admit","read-freeze","snapshot"))
-            seen, timeline = {}, []
-            for call in calls:
-                op, value = call.op, call.reply
-                if op == "snapshot":
-                    value = ([before,a[5],b[5]].index(value[0]),[None,a[9],b[9]].index(value[1]))
-                elif value is not None:
-                    name = op.removeprefix("read-")
-                    assert (isinstance(value,list) and len(value)==2 and value[0] in (0,1)
-                            and len(value[1])==2*value[0]), (i,op,repr(value)[:160],schedule,
-                                                           [(c.op,repr(c.reply)[:30]) for c in calls])
-                    assert seen.setdefault(name,value)==value
-                    value = value[0]
-                timeline.append(call._replace(reply=value))
-            assert len(timeline)==16 and legal(initial,timeline,step),(i,timeline)
-            win = seen["admit"][0]
-            assert win+seen["freeze"][0]==1
-            state = c.current()[0]
-            assert (state["mode"],bool(state["sides"][0]["pending"])) == (("active",True) if win else ("frozen",False))
-            assert business("BR.GET",w.queue._keys(b"job")[0]) is None
+            with diagnose(peers[0],"P19",f"history/{i}",(log.head,a[-1]),(log.head,b[-1])):
+                calls = exercise(peers,pool,commands,schedule,("snapshot","read-admit","read-freeze","snapshot"))
+                seen, timeline = {}, []
+                for call in calls:
+                    op, value = call.op, call.reply
+                    if op == "snapshot":
+                        value = ([before,a[5],b[5]].index(value[0]),[None,a[9],b[9]].index(value[1]))
+                    elif value is not None:
+                        name = op.removeprefix("read-")
+                        assert (isinstance(value,list) and len(value)==2 and value[0] in (0,1)
+                                and len(value[1])==2*value[0]), (i,op,repr(value)[:160],schedule,
+                                                               [(c.op,repr(c.reply)[:30]) for c in calls])
+                        assert seen.setdefault(name,value)==value
+                        value = value[0]
+                    timeline.append(call._replace(reply=value))
+                assert len(timeline)==16 and legal(initial,timeline,step),(i,timeline)
+                win = seen["admit"][0]
+                assert win+seen["freeze"][0]==1
+                state = c.current()[0]
+                assert (state["mode"],bool(state["sides"][0]["pending"])) == (("active",True) if win else ("frozen",False))
+                assert business("BR.GET",w.queue._keys(b"job")[0]) is None
             totals[win]+=1
             if i%512 == 511:
                 print("Authority histories",i+1,totals)

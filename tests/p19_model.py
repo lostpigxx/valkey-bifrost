@@ -8,6 +8,7 @@ from tempfile import TemporaryDirectory
 import json
 
 from module import Client as Raw, valkey
+from diagnostics import diagnose
 from p16_model import Session
 from p19_ledger import Authority, probe, fails, InFlight
 from p18_resolve import answer, lost, Unresolved
@@ -130,6 +131,7 @@ if __name__ == "__main__":
     with tikv() as pd:
         split(pd)
         with valkey(f"pd_endpoints={pd}") as a, valkey(f"pd_endpoints={pd}", "cache_entries=16") as b:
-            assert run([a,b]) == sqlite
+            with Raw(a) as observer, diagnose(observer,"P19","model"):
+                assert run([a,b]) == sqlite
         assert_boundary(pd)
     print("P19 model total",2*STEPS*len(SEEDS),"steps passed")
