@@ -51,7 +51,7 @@ def system():
             assert_boundary(pd)
 
 
-def flows(root, data, logs, location, tag, *, create=False, reverse=False):
+def flows(root, data, logs, location, tag, *, create=False, reverse=False, sqlite=None):
     result = []
     for i, consumer in enumerate((b"producer",*PEOPLE)):
         key = tag+bytes([0,i])
@@ -61,7 +61,7 @@ def flows(root, data, logs, location, tag, *, create=False, reverse=False):
         log = Authority(Session(folder/"control",logs[j]),key,location)
         src = ProtectedQueue(Session(folder/"source",data[j]),b"s"+key)
         if i==2:
-            dst = SQLiteInbox(folder/"external",b"t"+key)
+            dst = SQLiteInbox(sqlite if sqlite is not None else folder/"external",b"t"+key)
         else:
             dst = ProtectedQueue(Session(folder/"target",data[1-j]),b"t"+key)
         c = Control(log,src,dst,source=b"store",consumer=consumer)
