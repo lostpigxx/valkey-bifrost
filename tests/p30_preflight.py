@@ -1,5 +1,7 @@
 """Cold recovery of a damaged target with valid receipts and progress markers."""
 from contextlib import closing, contextmanager
+from hashlib import sha256
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -7,9 +9,9 @@ from p24_restore import (cluster, queues, restored, probe, Session, Dynamic, pub
                          Isolated, fails, install, score, markers)
 from p25_bundle import save
 from p25_operations import change
-from bifrost_bundle import verify
-from bifrost_control import marker
-from bifrost_failover import plan, fence, activate, status
+from bifrost_bundle import verify, seal
+from bifrost_control import marker, pack
+from bifrost_failover import plan, fence, activate, status, _sequence
 
 
 @contextmanager
@@ -42,6 +44,26 @@ def replace_balance(route, value):
     assert score(route) == value
 
 
+def contradict(old, new, path, files):
+    # Valid file digests and freeze tips alone do not prove semantic agreement.
+    for field in ("members", "history", "head"):
+        data = json.loads(files["report"].read_bytes())
+        del data["digest"]
+        if field == "members":
+            next(iter(data["members"].values()))["status"] = "exited"
+        elif field == "history":
+            data["history"][-1]["status"] = "delivered"
+        else:
+            data["head"] = "00" * 40
+        altered = path.with_suffix("."+field)
+        report = altered.with_suffix("."+field+".report")
+        report.write_bytes(pack(dict(data, digest=sha256(pack(data)).hexdigest())))
+        subset = dict(files, report=report)
+        pin = seal(altered, **subset)
+        error = fails(Isolated, lambda: plan(old, new, altered, pin, subset))
+        assert field in str(error)
+
+
 def exercise(old, new, path, pin, files):
     opening = markers(new)
     assert score(new[2]) == b"25"
@@ -52,6 +74,7 @@ def exercise(old, new, path, pin, files):
     before = [c.current() for c in old + new]
     fails(Isolated, lambda: plan(old, new, path, pin, files))
     replace_balance(new[2], b"25")
+    contradict(old, new, path, files)
     proposal = plan(old, new, path, pin, files)
     doc, approval = proposal["plan"], proposal["approval"]
     args = (old, new, path, files, doc, approval)
@@ -64,6 +87,15 @@ def exercise(old, new, path, pin, files):
         fails(Isolated, lambda: fence(*args))
         assert score(route) == b"11"
         replace_balance(route, b"25")
+    # A foreign, otherwise unreferenced fence does not change the visible balance.
+    inbox = new[2].sites[1].inbox
+    row = (inbox.namespace, b"foreign", bytes(16), b"other")
+    with closing(inbox._connect()) as db:
+        with db:
+            db.execute("INSERT INTO relay_retired VALUES(?,?,?,?)", row)
+        assert "business data differs" in str(fails(Isolated, lambda: fence(*args)))
+        with db:
+            assert db.execute("DELETE FROM relay_retired WHERE ns=? AND k=?", row[:2]).rowcount == 1
     assert [c.current() for c in old + new] == before and markers(new) == opening
     receipt = fence(*args)
     replace_balance(new[2], b"99")
@@ -76,5 +108,9 @@ def exercise(old, new, path, pin, files):
 
 
 if __name__ == "__main__":
+    for retired, statuses in (({"a"}, ["frozen"]*3), ({"p"}, ["active","frozen","frozen"]),
+                              ({"p","a","b"}, ["changing","active","frozen"]),
+                              ({"p","a","b"}, ["active","frozen","active"])):
+        fails(Isolated, lambda: _sequence("p", "abp", retired, dict(zip("abp", statuses))))
     with TemporaryDirectory() as tmp, deployments(Path(tmp)) as args:
         exercise(*args)

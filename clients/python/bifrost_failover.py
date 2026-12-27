@@ -130,6 +130,18 @@ def _inventory(files, manifest):
     return json.loads(raw)
 
 
+def _sequence(producer, keys, retired, statuses):
+    """Recovery can only resume a prefix of the approved global order."""
+    members = sorted(set(keys)-{producer})
+    if set(retired) != set([producer, *members][:len(retired)]):
+        raise Isolated("unexpected retirement order")
+    blocked = len(retired) != len(keys)
+    for key in [*members, producer]:
+        if blocked and statuses[key] != "frozen":
+            raise Isolated("out-of-order activation")
+        blocked = statuses[key] != "active"
+
+
 def _group(old, new, path, files, plan, approval):
     _validate(plan, approval)
     manifest = verify(path, plan["bundle"], **files)
@@ -151,6 +163,7 @@ def _group(old, new, path, files, plan, approval):
             if tips[0][key] != retired[key]:
                 raise Isolated("unexpected retirement history")
         statuses[key] = _target(right[key], file, meta, entry)
+    _sequence(inventory["producer"][4], left, retired, statuses)
     audit = reconcile(inventory, left, right, plan["targets"], tips)
     if pack(audit) != pack(plan["audit"]):
         raise Isolated("stale reconciliation approval")
