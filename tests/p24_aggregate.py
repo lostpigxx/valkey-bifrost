@@ -1,5 +1,7 @@
 """Outstanding events from earlier rosters do not block a new publication or disappear."""
-from p21_stream import routes, both, fails, Isolated, PEOPLE, Stream
+from contextlib import ExitStack
+
+from p21_stream import Raw, routes, both, fails, Isolated, PEOPLE, Stream
 from p21_independent import publish, CREDIT, MAIL, score, Pending
 from bifrost_dynamic import Dynamic
 from bifrost_p20 import ProtectedQueue
@@ -7,7 +9,13 @@ from bifrost_evidence import Evidence
 
 
 def check(root,ports):
-    p,a,b,c = routes(root,ports,queue_type=ProtectedQueue,consumers=(*PEOPLE,b"late"))
+    with ExitStack() as stack:
+        peers = [stack.enter_context(Raw(port)) for port in ports]
+        exercise(root,peers)
+
+
+def exercise(root,peers):
+    p,a,b,c = routes(root,[],peers=peers,queue_type=ProtectedQueue,consumers=(*PEOPLE,b"late"))
     s = Stream.enroll(p,[b,a])
     first = publish(s,b"A")
     assert s.subscribe(a).deliver(first,60000,**CREDIT)

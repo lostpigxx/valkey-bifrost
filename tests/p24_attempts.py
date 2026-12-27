@@ -1,4 +1,6 @@
 """Leases and pending aggregate attempts remain tied to an older event."""
+from contextlib import ExitStack
+
 from p21_stream import routes, both, fails, Isolated, lost, answer, Unresolved, inspect, resolve, Raw
 from p21_independent import CREDIT, MAIL, score, Pending, LostLease, publish
 from p18_guard import intercept
@@ -8,7 +10,13 @@ from stack import wait
 
 
 def check(root,ports):
-    p,a,b = routes(root,ports,queue_type=ProtectedQueue,external=False)
+    with ExitStack() as stack:
+        peers = [stack.enter_context(Raw(port)) for port in ports]
+        exercise(root,ports,peers)
+
+
+def exercise(root,ports,peers):
+    p,a,b = routes(root,[],peers=peers,queue_type=ProtectedQueue,external=False)
     s = Dynamic.enroll(p,[a,b])
     eid = publish(s)
     x,y = s.subscribe(a),s.subscribe(b)
