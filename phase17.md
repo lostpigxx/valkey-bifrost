@@ -49,3 +49,65 @@ Inbox.consume 在一次 APPLYV 中写入永久消费结果、检查本次尝试�
 [独立模型](tests/p17_model.py) 内存与切分 TiKV 各跑种子 17001～17004，每条 12,500 步，共 100,000 步通过。逐步查看原始源端任务计数、事件、租约和投递记录，独立核对目标积分、二进制意图与收件箱状态。两后端每个种子对应的确认数和积分相同。固定测试连接独立于生产 SDK。
 
 [并发历史](tests/p17_history.py) 用两个 Valkey、四个客户端、种子 1771 执行 2,048 组、32,768 个调用。实际准备的同请求重试、不同请求竞争、封存、另一事件更新同一余额、回执与快照查询都通过目标槽的有界线性化检查。检查器拒绝 5 组非法历史。首轮其中 1,196 组确认在源端完成，852 组目标封存成功且源端保持未确认。实际分布随调度变化。跨槽只检查状态转换与确认条件。
+
+## 投递与恢复
+
+[订单示例](README.md#跨槽订单与积分) 使用标准库 Python 3.10+、P16 模块和两个独立客户端日志。受控命名空间内，源队列用 `Worker(orders, Inbox(points), source=b"store", consumer=b"credit")` 创建投递器。也可从 `bifrost_sqlite` 导入 `SQLiteInbox`，把 `Inbox(points)` 替换为 `SQLiteInbox("consumer.sqlite", b"points")`，用 `inbox.value(b"score")` 读取本地结果。SQLite 适配器只管理自己的三张表，业务变更支持 SetValue、Adjust 和 Check，不执行外部回调。
+
+### 接入前
+
+- 每条源队列只分配一个逻辑消费者。来源要在目标端唯一且在交接、重启和恢复后保持不变。完整事件 ID 已含队列、业务操作 ID 和序号。目标身份由适配器类型和队列名或 SQLite 命名空间决定，地址和本地路径可变化。运行者必须确保同名目标始终指向同一逻辑数据集。
+- 使用独立空队列，避免混用 P16 的手动投递确认。保留源端 `route`、`relay:` 和目标端 `inbox:`、`retired:` 以及 P16 内部键。业务数据用目标队列的 `business_key` 定位。本阶段修复了模块内 TiKV 客户端的残留悲观锁处理，需重建并更新模块与工具。TiKV 前缀与归档版本保持不变。
+- 一次只提交同一目标内的 0～10 个不同业务键。条件、动作顺序和结果都参与幂等比较。积分等金额应从不可变事件和固定业务规则生成。超限时在登记前拒绝编码。保留旧意图和去重记录，不能直接删除后复用 ID。
+- 生产端、消费端分别保管本地持久化日志。示例客户端使用 DB 0、可信明文端点，不会自动跟随 MOVED/ASK。运维切换端点后，核实目标身份与授权再查询历史记录。
+
+### 正常投递与接管
+
+用 `orders.outbox.pending()` 获取候选，传给 `relay.deliver(eid, ms, changes=..., result=...)`。返回 Intent 表示已核实目标且源事件已确认，None 表示本次没有取得租约。需要显式接管时先 `d = orders.outbox.claim(eid, ms)`，只有 d 非空时才能处理。处理期间可调用 `orders.outbox.renew(d, ms)` 并替换句柄。LostLease 后立即停止旧句柄。目标的原子去重和封存条件独立于源端租约，旧持有者迟到也无法重复入账。
+
+| `relay.audit(eid)` | 含义与操作 |
+|---|---|
+| new | 源事件尚未登记，持有者可调用 `relay.process(d, changes=..., result=...)` |
+| pending | 已登记 S，目标未查到。禁止盲目重发，先查两端日志和业务结果，保留不确定性 |
+| confirmable | 目标已保存匹配意图，持有者用 `relay.resume(d)` 核实内容后仅确认源事件 |
+| retired | 已核实旧尝试在目标封存，源端为 R。业务允许时持有者可以同一意图显式启动新尝试 |
+| delivered | 已确认 D，保留双方永久记录 |
+| absent | 当前没有两端记录，不能推断是否曾经提交 |
+| orphan_target、untracked_target、untracked_ack | 目标单边存在或缺少对应源端登记，停流并核对历史 |
+| missing_target、missing_fence、lost_both | 目标证据、封存记录或两端历史缺失，隔离差异并从独立证据核对 |
+
+收到 Unresolved、断连或超时时，先使用各自 `client.reconcile()` 或 `client.resolve(ticket.id, refresh=True)`。已知目标请求可用 `inbox.recover(intent, ticket)`。请求回执和永久业务事实分开确认。用 `relay.attempt(eid)` 查源端意图，用 `relay.lookup(eid)` 查目标事实。未知的领取或续期可用 P16 的 `orders.outbox.recover(eid, ticket)` 验证原始版本。禁止把 MISSING、过期、0 或本地历史成功等同于当前事件结果。
+
+若源端为 S，已排除备份回退、目标切换错误和数据丢失，但旧请求可能还在途中，须经业务决定才可用 `relay.retire(d, attempt.nonce)`。该操作仅针对该次尝试。若消费已经生效，核对结果并完成确认。否则先在目标端封存旧尝试，再把源端转为 R。两次写入之间崩溃仍可能显示 pending，先查回执并重新核对封存事实。封存不撤销任何已成功的消费。参数变化、记录损坏、缺失证据分别触发 OperationConflict、InvalidRecord/InvalidState 或 Diverged，避免自动补写。
+
+### 备份与只读对账
+
+1. 先停止所有生产、投递和消费写入，保存独立的已提交 Intent 清单，例如记录 `intent.encode()` 的二进制内容并在核对时用 `bifrost_inbox.decode(raw)` 恢复。备份两个存储系统和客户端日志，SQLite 需一致备份。
+2. 单独核验并恢复两份备份到隔离环境。在恢复目标上调用 `relay.reconcile(expected=committed_intents, page_size=32)`。系统合并源端 op、event、delivery、relay、目标 Inbox 和外部清单中的候选，逐事件核对。无清单时无法发现已从两端同时消失的记录。冲突、损坏或扫描时版本改变会中止本次检查。
+3. 按事件 ID 核对订单、收件箱、外部清单和业务账目。已确认的历史业务数据可能被后续订单修改，审计没有从余额反推历史。差异项须在恢复业务流量前处理，旧的租约须等过期后重新领取。没有自动跨端补偿、自动重投或删除。
+
+## P17.9 提交故障、三副本恢复与本地合并验收
+
+[故障矩阵](tests/p17_faults.py) 从真实 SDK 日志与协议帧出发。发布、领取、续期、释放、首次登记、已有路由登记、积分入账、12 键入账、条件冲突、目标封存、源端允许新尝试、再次登记、再次入账、确认和失效确认共 15 类。分别在 1PC、锁后、暂存、预写、丢失确认、主键提交、部分次级提交处注入故障。最终保留原始的 45 个提交前中断一起恢复，默认超时下 105 个组合全部通过。逐项检查回执、完整键值及版本、积分、事件、TTL、缓存、两槽物理记录和独立新写入。本机三个投票副本的多数派丢失与 Leader 切换测试通过。最终一轮目标入账查询为 COMMITTED，另一个用例的源端 ACK 查询为 MISSING，均保留已入账、可确认的事实。写入回复未确认时按实际回执与目标事实核对，不重放待查请求。
+
+### 发现与修复
+
+- [双端恢复](tests/p17_restore.py) 补测发现源端 R 无法证明目标封存记录仍在，已加入缺失记录拒绝与只读报告。
+- 多个持锁进程中断后，新的独立写入曾超时返回 UNKNOWN。延长测试超时、分组注入仍有失败。诊断记录显示拿锁未完成，状态查询和 Region 清锁反复出现。对 [TiKV 客户端](vendor/tikv-client/src/transaction/lock.rs) 的修复仅处理事务状态已确认回滚的普通悲观锁。逐键传入原事务版本和更新上界执行 PessimisticRollback，避免将整区扫描当成所有内存锁已清除的证据。活跃锁、文件事务、异步提交和预写变更保留原判断。修复后恢复原验收条件，所有组合重跑通过。
+- 第一版只对悲观锁逐键回滚，P17 的 105 项通过，P5 的 HINCRBY 在暂存中断后的独立写入仍超时。复现后恢复了同一事务的 Region 回滚，保留对整区扫描可能遗漏的悲观锁的逐键处理。原失败用例中，独立写入将 40 更新到 50，P5 整套回归通过。
+- [锁回归](tests/locked.rs) 在同一 Region 与跨 Region 环境检查多个遗留次级锁、心跳仍在的相邻事务、服务端拒绝旧锁预写和已提交锁的快照清理。首次测试误将较早启动的等待者收到 WriteConflict 判为失败，修正后只接受确切新值或键与两端时间戳均符合的原事务冲突，另用新事务复查最终值。
+- 初始临时 Rust 缓存缺失，按 Cargo.lock 恢复依赖后离线运行。P9 差分逐项通过但末尾固定拓扑断言失败，改为复用 P10 的指定分隔边界验证，允许 TiKV 额外切分。最终一轮同时观察到 `0200000000000000F8` 与新切分点，RESP2/3 和两个后端共 10,000 步差分均通过。未修改存储参数。
+
+### 本地复现与结论
+
+按 [环境说明](README.md#正确性验收) 准备 Rust、Python 3.10+、Valkey、PD 和 TiKV。在仓库根目录依次运行下列入口。全部只使用本机临时目录、回环地址和临时数据库。未使用 GitHub Actions。
+
+| 验收入口 | 结果 |
+|---|---|
+| [bash tests/phase17.sh](tests/phase17.sh) | 通过。格式、Clippy、Rust 单测及锁测试、负对照、双后端、真实 Cluster、SQLite、进程中断、恢复、README 示例、模型、历史和故障矩阵。最终一轮并发历史为 1,237 组完成确认、811 组完成封存，共 2,048 组 |
+| [bash tests/correctness.sh](tests/correctness.sh) 和 [python3 tests/leader.py](tests/leader.py) | P3 通过，含 18 项依赖 TiKV 的库测试与 5 项锁测试，单 Region 与切分环境各执行一次 |
+| [bash tests/phase4.sh --seed 460 --rounds 32 --steps 128](tests/phase4.sh) | P4 通过，含 4,096 步与 32 次故障注入 |
+| 依次执行 `bash tests/phase5.sh` 至 `bash tests/phase10.sh` | P5～P10 通过 |
+| [bash tests/conditional.sh](tests/conditional.sh) 与 [bash tests/phase16.sh](tests/phase16.sh) | P11～P16 通过。P16 含 50,000 步模型、1,024 组并发历史和 70 项 SDK 提交故障测试 |
+
+测试覆盖有限历史和指定故障，不保证任意外部系统恰好一次。实际外部数据库仅验证本机 SQLite。未覆盖多订阅者、跨机房隔离、整机掉电、自动补偿、自动回收和外部系统独立丢失数据后的自动修复。

@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md) 和 [Phase 16](phase16.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md) 和 [Phase 17](phase17.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -248,7 +248,9 @@ HGET 和 SISMEMBER 每次先用新快照检查授权、版本与期限，按含�
 
 ### 读快照遇到锁
 
-主键确认后，后台提交次级键之前可能仍有锁可见。GET 使用的 Get 和 BatchGet 均在原快照重读。SDK 先判断事务状态。已确认提交、提交版本大于零、普通 Put / Del / Insert 锁才可把遇到的编码键填入 ResolveLock。即使同一 Region 内有多个相同事务的锁，也不能把一次单键清理记成整区清理。重试重新路由该键。活跃锁、回滚、文件事务和异步提交锁沿用原 SDK 分支。该选项不会改变写事务、管理工具的快照或其他 SDK 调用。
+主键确认后，后台提交次级键之前可能仍有锁可见。GET 使用的 Get 和 BatchGet 均在原快照重读。SDK 先判断事务状态。已确认提交、提交版本大于零、普通 Put / Del / Insert 锁才可把遇到的编码键填入 ResolveLock。即使同一 Region 内有多个相同事务的锁，也不能把一次单键清理记成整区清理。重试重新路由该键。活跃锁、预写回滚、文件事务和异步提交锁沿用原 SDK 分支。该选项不会改变写事务、管理工具的快照或其他 SDK 调用。
+
+P17 另行处理故障遗留的普通悲观锁。Region 回滚扫描不一定能清除驻留内存的悲观次级锁。只有事务状态查询已明确回滚时，[事务客户端](vendor/tikv-client/src/transaction/lock.rs) 才会对该锁调用 PessimisticRollback，绑定原事务开始版本、编码键和锁的 for_update_ts 上界，未提供上界时用本次解析取得的 PD 时间戳。单键回滚不标记整个 Region 为已清理。保留同一事务的 Region 回滚，清理尚未逐一遇到的持久化次级锁。仍活跃的事务保留心跳和预写校验。单独的超时、主键缺失或回执缺失均不足以作此判定。
 
 ### 先封闭批次，再申请快照
 
@@ -386,6 +388,12 @@ sequenceDiagram
 [APPLYV](src/storage/collection/keys/compare.rs) 支持 12 个动作。读写范围仍由同一参数布局确定。计划从已加锁且校验过的版本获取 CHECK 结果，从本次提交的业务变更和键水位生成写目标版本。03 的 FFFA 回执包含动作数、0/1、成功时的逐键版本、规范请求和 CRC。读取时校验版本身份、类型、期限及同分区写入顺序。回执确认时的内容可以和当前状态不同。
 
 [业务层](clients/python/bifrost_business.py) 复用同槽 String。队列内 data 保存应用数据，op 永久保存有序业务意图、任务 ID、结果和事件正文。每个事件对应 event 投递状态和 delivery 租约。生产事务大小为五个任务键、一个 op、业务键和每个事件两个键。首次发布要求两个事件键都不存在。[消费事务](clients/python/bifrost_outbox.py) 核对原始 op、事件状态和投递租约，删除租约并写入 delivered，可在同一槽附带本地业务动作。跨系统副作用由消费端利用稳定的事件 ID 去重。
+
+### 跨槽收件箱
+
+[Worker](clients/python/bifrost_relay.py) 把同槽事务按顺序连接。源端 route 绑定稳定来源、逻辑消费者和目标。relay 保存带 CRC 的业务意图、阶段和随机尝试号。登记和确认都在锁后复核事件、原始业务记录、路由和投递租约。目标端 [Inbox](clients/python/bifrost_inbox.py) 的 inbox 键与本次 retired 键分别作为消费和封存的写目标，两者互为检查条件。封存操作与迟到消费之间只会有一方先成功。
+
+目标提交后，源端还要复核回执内容才能写 delivered。中间状态可见，没有跨槽事务。客户端失去确认后优先读取永久记录。SQLite 目标在自己的事务中实现同样的互斥。升级仅新增应用键名，沿用 v8 与现有服务端命令。恢复时先停止两端写流，按 [双端核对流程](phase17.md#投递与恢复) 检查各自快照和独立留存的完成证据。
 
 ### 部署与恢复
 
