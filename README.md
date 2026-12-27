@@ -2,7 +2,7 @@
 
 一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持 String、Hash、Set、ZSet、List、请求结果查询、[同槽键空间操作](#同槽键空间操作)和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
-**[项目架构与设计思想](architecture.md)** · [Phase 29 组合验收](phase29.md) · [Phase 28 冷恢复](phase28.md) · [Phase 27 保留](phase27.md) · [Phase 26 补发](phase26.md) · [Phase 25 成员变更查证](phase25.md) · [Phase 24 动态订阅](phase24.md) · [Phase 23 系统故障验收](phase23.md) · [Phase 22 历史归档](phase22.md) · [Phase 21 多订阅](phase21.md) · [Phase 20 服务端隔离](phase20.md) · [Phase 19 共享控制库](phase19.md) · [Phase 18 恢复与接管](phase18.md) · [Phase 17 跨槽投递与收件箱](phase17.md) · [Phase 16 业务事务与发件箱](phase16.md) · [Phase 15 租约队列](phase15.md) · [Phase 14 Python 客户端](phase14.md) · [Phase 13 混合事务](phase13.md) · [Phase 12 条件续期](phase12.md) · [Phase 11 多类型快照](phase11.md) · [Phase 10 条件写](phase10.md) · [Phase 9 同槽键空间](phase9.md) · [Phase 8 列表与队列](phase8.md) · [Phase 7 有序集合](phase7.md) · [Phase 6 Set 与同槽事务](phase6.md) · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
+**[项目架构与设计思想](architecture.md)** · [Phase 34 候选评审](phase34.md) · [Phase 33 分区](phase33.md) · [Phase 32 长期一致性](phase32.md) · [Phase 31 分批重建](phase31.md) · [Phase 30 封存前对账](phase30.md) · [Phase 29 组合验收](phase29.md) · [Phase 28 冷恢复](phase28.md) · [Phase 27 保留](phase27.md) · [Phase 26 补发](phase26.md) · [Phase 25 成员变更查证](phase25.md) · [Phase 24 动态订阅](phase24.md) · [Phase 23 系统故障验收](phase23.md) · [Phase 22 历史归档](phase22.md) · [Phase 21 多订阅](phase21.md) · [Phase 20 服务端隔离](phase20.md) · [Phase 19 共享控制库](phase19.md) · [Phase 18 恢复与接管](phase18.md) · [Phase 17 跨槽投递与收件箱](phase17.md) · [Phase 16 业务事务与发件箱](phase16.md) · [Phase 15 租约队列](phase15.md) · [Phase 14 Python 客户端](phase14.md) · [Phase 13 混合事务](phase13.md) · [Phase 12 条件续期](phase12.md) · [Phase 11 多类型快照](phase11.md) · [Phase 10 条件写](phase10.md) · [Phase 9 同槽键空间](phase9.md) · [Phase 8 列表与队列](phase8.md) · [Phase 7 有序集合](phase7.md) · [Phase 6 Set 与同槽事务](phase6.md) · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 
 **升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。从 Phase 4 及以前升级时确认 `04` 和 `05` 前缀空闲。Phase 6 复用 Phase 5 的集合布局，并新增 Set 标记、头部和转移结果。升级到 Phase 7 前还要确认 `06` 前缀空闲，用于有序集合的分数索引。升级到 Phase 8 前确认 `07` 前缀空闲，用于 List 元素。Phase 9 复用 01～07，新增整键回执和归档 v6，先统一升级模块和工具。Phase 10 需要独占 `08` 前缀保存本地键版本和恢复代次。Phase 12、13 沿用 v7 并引入新的条件动作，读写端需同时升级。Phase 16 新增 APPLYV、版本回执与归档 v8。排空旧租约并核对未决日志，更新全部模块、工具和 SDK。旧版无法识别新记录，禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。Phase 17 沿用 v8，更新模块和工具以启用残留悲观锁的恢复修复。投递前阅读[队列与目标的绑定要求](phase17.md#接入前)。
 
@@ -11,6 +11,8 @@
 **P24 可选升级**  固定流继续用 P21。动态流要求 P20 保护的源队列，目标为受保护队列或 SQLite。先停写、对账、备份并统一升级所有 Python 客户端和管理工具，再启用新协议。不要在使用 B24 完成记录后降级。迁移要求见[动态订阅操作手册](phase24.md#操作手册)。
 
 **P25～P29 升级**  先按 [P24](phase24.md#操作手册) 核对历史并升级客户端。启用管理操作 ID、R26 独立重建或旧端封存前先统一更新所有 Python 工具。继续使用原有 V9 和控制格式。审批依赖可信配置、独立保存的最新摘要和外部授权，不能靠旧客户端回退。
+
+**P30～P34 升级**  存储和 V9 格式不变。统一更新 Python 客户端和运维工具。按 [P30](phase30.md) 停写、等待租约到期、隔离旧入口并核对 D30 审批。完整保留所有原始日志和原端可读性。新工具拒绝 D28，已经部分切换的旧部署不能中途更换协议。旧 R26 可继续，超过 128 个事件或需要按编码边界切批时用 [P31](phase31.md)。[候选评审](phase34.md) 记录上线条件和残余风险。
 
 ## 快速运行
 
@@ -219,6 +221,11 @@ python3 clients/python/bifrost_authority.py 127.0.0.1 17379 6f7264657273
 | 保留外部备份引用、回收可验证的冗余段 | [P27 保留策略](phase27.md) |
 | 封存原部署、恢复一组生产和订阅数据集 | [P28 冷恢复](phase28.md) |
 | 重现管理、投递、归档与重建的交叠故障 | [P29 组合验收](phase29.md) |
+| 比较冻结的新旧业务、核验切换进度 | [P30 封存前对账](phase30.md) |
+| 分批登记、接续及重建长历史 | [P31 重建工具](phase31.md) |
+| 重现单一数据集跨多次迁移与恢复 | [P32 长生命周期](phase32.md) |
+| 复现多数丢失、控制端失联及迟到帧 | [P33 分区演练](phase33.md) |
+| 检查新旧工具兼容性及发布风险 | [P34 候选评审](phase34.md) |
 
 ### 动态订阅
 
@@ -460,7 +467,7 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 ## 正确性验收
 
-当前只在本地验证，GitHub Actions 已停用。每项记录复现方法、通过情况、失败与未覆盖风险。按快速运行章节准备工具后，在仓库根目录运行 `bash tests/regression.sh` 串行执行 P3～P29，或用 `bash tests/regression.sh 25 26 27 28 29` 只跑指定套件。P11～P15 共用参数 `11-15`。脚本在 `target/regression.*` 逐项保留日志，任一步失败即停。不会自动重放不确定的写入。
+当前只在本地验证，GitHub Actions 已停用。每项记录复现方法、通过情况、失败与未覆盖风险。按快速运行章节准备工具后，在仓库根目录运行 `bash tests/regression.sh` 串行执行 P3～P34 共 28 套，或用 `bash tests/regression.sh 30 31 32 33 34` 只跑指定套件。P11～P15 共用参数 `11-15`。脚本在 `target/regression.*` 逐项保留日志，任一步失败即停。不会自动重放不确定的写入。[P34](phase34.md) 需要本地保留基线提交 `bb2306d` 的 Git 对象和支持 `--no-lazy-fetch` 的 Git。
 
 也可按快速运行章节导出 release 模块路径，分别运行以下命令。
 
@@ -489,6 +496,11 @@ bash tests/phase26.sh
 bash tests/phase27.sh
 bash tests/phase28.sh
 bash tests/phase29.sh
+bash tests/phase30.sh
+bash tests/phase31.sh
+bash tests/phase32.sh
+bash tests/phase33.sh
+bash tests/phase34.sh
 ```
 
 [Phase 3](phase3.md) 的入口重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。单独运行的 `tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。
@@ -519,7 +531,9 @@ P19～P23 入口在本机分别验证独立控制集群、服务端写入隔离�
 
 [Phase 24](phase24.md) 的 `bash tests/phase24.sh` 验证动态版本、过期发布者、历史汇总、独立恢复、并发与故障。
 
-P25～P29 验证可查证的管理操作、独立重建、保留策略、多个部署之间的冷切换和随机故障。请串行运行，避免多组隔离的 PD 和短连接同时耗尽本机资源。详见 [末轮验收](phase29.md)。
+P25～P29 验证可查证的管理操作、独立重建、保留策略、多个部署之间的冷切换和随机故障。请串行运行，避免多组隔离的 PD 和短连接同时耗尽本机资源。详见 [P29 组合验收](phase29.md)。
+
+P30～P34 依次验证封存前完整性、分批历史重建、单一数据集的长生命周期、双三副本故障与旧版升级。五套日志齐全时自动运行 [P34 日志核验](tests/p34_verify.py)。使用方法和候选结论见 [P34](phase34.md)。
 
 ## 分项复现
 

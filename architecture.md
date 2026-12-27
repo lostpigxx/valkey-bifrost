@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md)、[Phase 18](phase18.md)、[Phase 19](phase19.md)、[Phase 20](phase20.md)、[Phase 21](phase21.md)、[Phase 22](phase22.md)、[Phase 23](phase23.md)、[Phase 24](phase24.md)、[Phase 25](phase25.md)、[Phase 26](phase26.md)、[Phase 27](phase27.md)、[Phase 28](phase28.md) 和 [Phase 29](phase29.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md)、[Phase 18](phase18.md)、[Phase 19](phase19.md)、[Phase 20](phase20.md)、[Phase 21](phase21.md)、[Phase 22](phase22.md)、[Phase 23](phase23.md)、[Phase 24](phase24.md)、[Phase 25](phase25.md)、[Phase 26](phase26.md)、[Phase 27](phase27.md)、[Phase 28](phase28.md)、[Phase 29](phase29.md)、[Phase 30](phase30.md)、[Phase 31](phase31.md)、[Phase 32](phase32.md)、[Phase 33](phase33.md) 和 [Phase 34](phase34.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -458,6 +458,14 @@ C 可以先完成。即使积分已退出，A 和 B 的查询仍须提供原积�
 [P27](phase27.md) 以完整的 C19 作为外部对照，在 SQLite 写锁内核对现有段和备份保留引用。只允许移除与在用历史逐行相同、处于保留窗口以外且未被引用的多余文件，不删除逻辑去重记录。多文件清理可中断，剩余清单要重新确认。
 
 [P28](phase28.md) 用独立保存的 B25 摘要关联业务快照、每条控制历史、SQLite 目标和审计结果。D28 计划绑定原控制端、新位置和全部换代条件。旧端逐一写入 retired28，F28 回执须与各原控制库同时核对。只有旧端全组封存后才按成员在前、生产者在后的顺序轮换，并核实恢复后每笔责任与入账。不同部署间没有分布式事务，外部停流和隔离是接管前提。[P29](phase29.md) 验证从命令行到逐笔恢复的完整过程。
+
+### 封存前的证据和分批重建
+
+[P30](phase30.md) 以 D30 取代 D28。先固定控制末端、模式、位置与标记，按历史名单重算投递、汇总和余额，再核对两套完整业务命名空间。冻结视图不开放控制编辑。每次封存及激活都要重查，所有操作者先争用同一旧生产者，目标生产者最后开放。即使 F28 文件完全一致，也须原始控制历史实际提交了全部封存。切换中断时维持外部隔离，按同一批准核对已完成部分，最终再次执行全组核验。
+
+[P31](phase31.md) 保留 R26 小计划，新增 R31 固定全量选择摘要和批次边界。根及每个有序 B31 都是新流的独立完成记录。登记中断按原审批补齐连续前缀，投递按独立收件、投影与确认进度推进。每批最多 128 个事件并服从单条编码边界，不跨批重新排序或重置余额。原始责任仍由原流处理。
+
+[P32](phase32.md) 在连续使用的同一组数据集上检查以上边界。[P33](phase33.md) 将控制和业务多数丢失与实际回环连接中断组合验证。[P34](phase34.md) 列出架构评审、兼容矩阵及尚未验证的灾难场景。
 
 ### 部署与恢复
 

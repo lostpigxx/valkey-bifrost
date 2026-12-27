@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md)、[Phase 17 跨槽投递](phase17.md)、[Phase 18 故障恢复](phase18.md)、[Phase 19 共享控制库](phase19.md)、[Phase 20 服务端隔离](phase20.md)、[Phase 21 多订阅](phase21.md)、[Phase 22 归档](phase22.md)、[Phase 23 系统验收](phase23.md)、[Phase 24 动态订阅](phase24.md)、[Phase 25 操作查证](phase25.md)、[Phase 26 重建](phase26.md)、[Phase 27 保留](phase27.md)、[Phase 28 切换](phase28.md) 与 [Phase 29 组合验收](phase29.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md)、[Phase 17 跨槽投递](phase17.md)、[Phase 18 故障恢复](phase18.md)、[Phase 19 共享控制库](phase19.md)、[Phase 20 服务端隔离](phase20.md)、[Phase 21 多订阅](phase21.md)、[Phase 22 归档](phase22.md)、[Phase 23 系统验收](phase23.md)、[Phase 24 动态订阅](phase24.md)、[Phase 25 操作查证](phase25.md)、[Phase 26 重建](phase26.md)、[Phase 27 保留](phase27.md)、[Phase 28 切换](phase28.md)、[Phase 29 组合验收](phase29.md)、[Phase 30 封存前校验](phase30.md)、[Phase 31 分批重建](phase31.md)、[Phase 32 长生命周期](phase32.md)、[Phase 33 多节点分区](phase33.md) 与 [Phase 34 候选验收](phase34.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -64,6 +64,11 @@
 | P27 历史保留 | 备份引用、行数窗口与冗余段回收 | [保留](clients/python/bifrost_retention.py)、[回收](tests/p27_retention.py) |
 | P28 部署接管 | 绑定新部署、全组封存原控制库、成员优先恢复 | [切换](clients/python/bifrost_failover.py)、[演练](tests/p28_failover.py) |
 | P29 组合验收 | 逐单查证、原名单汇总、归档后重建 | [随机历史](tests/p29_soak.py)、[双集群](tests/p29_system.py) |
+| P30 恢复前校验 | 原端和目标逐项比对、绑定审批、生产者优先封存且最后激活 | [损坏](tests/p30_preflight.py)、[并发与中断](tests/p30_faults.py) |
+| P31 分批重建 | 固定选择、逐页编码上限、顺序接续、原义务不变 | [边界](tests/p31_bounds.py)、[跨批](tests/p31_rebuild.py) |
+| P32 长期一致性 | 同一组原始身份跨多个代次、迁移、重启和恢复 | [生命周期](tests/p32_lifetime.py) |
+| P33 多节点故障 | 两套三投票副本、多数丢失、过期授权、原帧查证 | [分区恢复](tests/p33_partition.py) |
+| P34 候选验收 | 新旧工具、回执与实际封存、全量正确性 | [升级](tests/p34_upgrade.py)、[串行回归](tests/regression.sh)、[评审](phase34.md) |
 
 ## 历史原型范围
 
