@@ -32,7 +32,7 @@ def matches(frame, stage):
     if stage == "publish":
         return b":lease:" in first and frame[4] == b"DEL"
     if stage == "project":
-        return b":done:" in first
+        return b":done:" in first and len(first.rsplit(b":", 1)[1]) == 64
     if stage in ("consume", "summary"):
         return b":inbox:" in first
     return b":relay:" in first and frame[5][:1] == b"D"
@@ -146,6 +146,8 @@ def scenario(root, ports, peers, point):
 
     for c, options in ((a, CREDIT), (b, MAIL)):
         sub = stream.subscribe(c)
+        key = sub._projection(eid)[1]
+        wait(lambda: (state := sub._flow.box.state(key)) is None or state.owner is None)
         phase = sub.audit(eid)
         if c is actor and not preparing:
             expected = {"project": ("unstarted", "new"), "consume": ("pending", "confirmable"),
@@ -156,7 +158,6 @@ def scenario(root, ports, peers, point):
         if phase in ("new", "unstarted"):
             assert sub.deliver(eid, 60000, **options)
         else:
-            wait(lambda: sub._flow.box.state(sub._read(eid)[1]).owner is None)
             handle = sub.claim(eid, 60000)
             if phase == "confirmable":
                 sub.resume(handle)
@@ -166,11 +167,11 @@ def scenario(root, ports, peers, point):
                 assert sub.retire(handle, sub.attempt(eid).nonce) is None
                 sub.process(handle, **options)
 
+    wait(lambda: stream.queue.outbox.state(eid).owner is None)
     state = stream.audit(eid, [a, b])
     if stage in ("summary", "final"):
         expected = {"summary": ("pending", "confirmable"), "final": ("confirmable", "delivered")}
         assert state == expected[stage][when == "after"]
-        wait(lambda: stream.queue.outbox.state(eid).owner is None)
         if state == "pending":
             assert not stream.retire(eid, [a, b], stream.attempt(eid).nonce, 60000)
     assert stream.confirm(eid, [a, b], 60000)

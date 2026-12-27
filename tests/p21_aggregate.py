@@ -26,9 +26,9 @@ def check(root, ports):
     assert inspect(p).outcome == "committed"
     resolve(p, inspect(p))
     assert p.sites[1].queue.client.resolve(ticket.id).applied
+    wait(lambda: stream.queue.outbox.state(eid).owner is None)
     assert stream.audit(eid, [a, b]) == "confirmable"
     saved = (a.current(), b.current(), p.sites[1].read())
-    wait(lambda: stream.queue.outbox.state(eid).owner is None)
     assert Stream(p).confirm(eid, [b, a], 60000)
     assert stream.audit(eid, [a, b]) == "delivered"
     final = p.current()
@@ -44,11 +44,11 @@ def check(root, ports):
     p.freeze()
     p.rotate(p.preview()["plan"])
     stream = Stream(p)
+    wait(lambda: stream.queue.outbox.state(two).owner is None)
     fails(Pending, lambda: stream.confirm(two, [a, b], 60000))
     assert stream.audit(two, [a, b]) == "pending"
     nonce = stream.attempt(two).nonce
     fails(Isolated, lambda: stream.retire(two, [a, b], b"wrong", 60000))
-    wait(lambda: stream.queue.outbox.state(two).owner is None)
     assert not stream.retire(two, [a, b], nonce, 60000)
     assert stream.audit(two, [a, b]) == "retired"
     with Raw(ports[-1]) as raw:

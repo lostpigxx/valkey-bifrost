@@ -42,7 +42,8 @@ def check(root, ports):
     assert x.audit(eid) == "retired" and y.audit(eid) == "delivered"
     x.nack(renewed)
     assert x.claim(eid, 60)
-    wait(lambda: x._flow.box.state(x._read(eid)[1]).owner is None)
+    key = x._projection(eid)[1]
+    wait(lambda: x._flow.box.state(key).owner is None)
     with answer(a.sites[0].queue.client, lost):
         ticket = fails(Unresolved, lambda: x.claim(eid, 60000)).ticket
     assert inspect(a).outcome == "committed" and y.audit(eid) == "delivered"

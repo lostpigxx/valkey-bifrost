@@ -38,7 +38,8 @@ def check(root, ports):
     x = stream.subscribe(a)
     fails(LostLease, lambda: x.resume(lease))
     assert x.audit(eid) == "pending" and score(a) is None
-    wait(lambda: x._flow.box.state(x._read(eid)[1]).owner is None)
+    key = x._projection(eid)[1]
+    wait(lambda: x._flow.box.state(key).owner is None)
     current = x.claim(eid, 60000)
     fails(Pending, lambda: x.resume(current))
     assert x.retire(current, x.attempt(eid).nonce) is None

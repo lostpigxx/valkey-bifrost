@@ -11,7 +11,8 @@ import sqlite3
 import sys
 import zlib
 
-from p21_stream import routes, Stream, Raw, valkey, tikv, split, fails
+from p21_stream import routes, Stream, Raw, valkey, tikv, fails
+from regions import split, assert_boundary
 from p21_publish import publish
 from p21_independent import CREDIT, MAIL, LostLease, Pending
 from bifrost_p20 import ProtectedQueue
@@ -176,8 +177,10 @@ if __name__ == "__main__":
         seen = run(port)
     if "--memory" not in sys.argv:
         with tikv() as pd:
-            divided = split(pd)
+            split(pd)
             with valkey(f"pd_endpoints={pd}", "cache_entries=32") as port:
                 assert run(port) == seen
-            assert divided()
+            # TiKV may further split the populated ranges; the required
+            # boundary between authorization and data must remain in place.
+            assert_boundary(pd)
         print("P21 models 4096 steps passed")

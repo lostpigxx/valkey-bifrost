@@ -12,7 +12,7 @@ from p18_guard import Relay
 from p18_resolve import inspect, resolve, Unresolved, answer, lost
 from bifrost_subscriptions import Stream, Isolated
 from stack import tikv
-from regions import split
+from regions import split, assert_boundary
 
 PEOPLE = (b"credit\0", b"notify\xff")
 
@@ -44,12 +44,12 @@ def fixture(call, *, memory=True):
             ports = [stack.enter_context(valkey("backend=memory"))]
         else:
             pd = stack.enter_context(tikv())
-            divided = split(pd)
+            split(pd)
             ports = [stack.enter_context(valkey(f"pd_endpoints={pd}", f"cache_entries={i}"))
                      for i in (0, 64)]
         call(tmp, ports)
         if not memory:
-            assert divided()
+            assert_boundary(pd)
 
 
 def both(call):
