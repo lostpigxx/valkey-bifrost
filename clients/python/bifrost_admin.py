@@ -17,13 +17,16 @@ from bifrost_recovery import inspect, resolve
 from bifrost_sqlite import SQLiteInbox
 
 
-def connect(config, *, create=False, ledger_factory=None):
+def connect(config, *, create=False, ledger_factory=None, attach=False):
     path = Path(config).absolute()
     cfg = json.loads(path.read_bytes())
 
-    def file(name, tables):
+    if attach and (create or not isinstance(cfg["control"],dict)):
+        raise ValueError("attach requires an existing shared authority")
+
+    def file(name, tables, *, journal=False):
         p = (path.parent/name).resolve()
-        if not create:
+        if not create and not (attach and journal):
             # A status check with a typo must not create an empty destination or journal.
             with closing(sqlite3.connect(p.as_uri()+"?mode=ro", uri=True)) as db:
                 names = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
@@ -32,7 +35,7 @@ def connect(config, *, create=False, ledger_factory=None):
         return p
 
     def queue(desc):
-        client = Client(file(desc["journal"], ["writes", "grants"]),
+        client = Client(file(desc["journal"], ["writes", "grants"], journal=True),
                         host=desc.get("host", "127.0.0.1"), port=desc["port"])
         protected = desc.get("protected", False)
         if type(protected) is not bool:
@@ -47,7 +50,7 @@ def connect(config, *, create=False, ledger_factory=None):
         if ledger_factory is not None or desc.get("backend") != "tikv":
             raise ValueError("unknown or ambiguous authority")
         from bifrost_authority import Authority
-        client = Client(file(desc["journal"], ["writes", "grants"]),
+        client = Client(file(desc["journal"], ["writes", "grants"], journal=True),
                         host=desc.get("host", "127.0.0.1"), port=desc["port"])
         control = Authority(client, bytes.fromhex(desc["name"]), desc["location"])
     elif ledger_factory is not None:
@@ -95,6 +98,13 @@ def confirmation(control, eid, approval=None, ms=60000):
 def command(c, op, args):
     if op == "enroll":
         return {"plan": c.provision()}
+    if op == "attach":
+        state, _ = c.check()
+        return dict(mode=state["mode"],generation=state["generation"])
+    if op in ("control-pending","control-result"):
+        from bifrost_authority import Authority
+        if not isinstance(c.log,Authority):
+            raise ValueError("requires a TiKV control journal")
     if op == "control-pending":
         return {"requests": [ticket.id.decode() for ticket in c.log.client.pending()
                              if ticket.key == c.log.head]}
@@ -135,7 +145,7 @@ def main(argv=None, *, ledger_factory=None):
     p = ArgumentParser(description=__doc__)
     p.add_argument("config")
     subs = p.add_subparsers(dest="op", required=True)
-    for op in ("enroll", "status", "audit", "freeze", "plan", "control-pending"):
+    for op in ("enroll", "attach", "status", "audit", "freeze", "plan", "control-pending"):
         subs.add_parser(op)
     for op in ("apply", "resume", "resolve", "control-result"):
         subs.add_parser(op).add_argument("token")
@@ -147,7 +157,7 @@ def main(argv=None, *, ledger_factory=None):
     ack.add_argument("token")
     args = p.parse_args(argv)
     try:
-        c = connect(args.config, create=args.op == "enroll", ledger_factory=ledger_factory)
+        c = connect(args.config, create=args.op == "enroll", ledger_factory=ledger_factory, attach=args.op == "attach")
         print(json.dumps(command(c, args.op, args), sort_keys=True))
     except Exception as exc:
         # Configuration and records may contain application data. Do not echo payloads.

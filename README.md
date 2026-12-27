@@ -178,6 +178,36 @@ python3 clients/python/bifrost_admin.py flow.json audit
 
 重复运行 Python 段应显示 `delivered`，积分保持 10。SQLite 目标可以用 `{"sqlite":"consumer.sqlite","name":"706f696e74733138"}` 替换整个 target 配置，须在登记前决定。所有生产和投递操作均通过同一控制库及 Relay 创建的队列完成。禁止混用未受保护客户端。遇到未决、证据缺口或切换实例，按 [恢复手册](phase18.md#恢复手册) 先停流并查询。
 
+## 共享控制库与服务端写入隔离
+
+以下配置用于新建流。业务端示例端口为 16379。控制端示例端口为 17379，须连接**另一套独立 PD/TiKV**。使用统一升级后的模块与工具。仅在新流中启用 `protected`，须先确认历史键未占用 `{bfq20:` 前缀。P20 的受保护数据要求 v9 归档读取器。
+
+```json
+{
+  "control": {"backend":"tikv","port":17379,"name":"6f7264657273","journal":"ctl.sqlite","location":"REPLACE_WITH_PIN"},
+  "origin":"73746f7265",
+  "consumer":"637265646974",
+  "source":{"port":16379,"name":"6f72646572733139","journal":"src.sqlite","protected":true},
+  "target":{"port":16379,"name":"706f696e74733139","journal":"dst.sqlite","protected":true}
+}
+```
+
+在可信配置中固定集群和恢复标识。首次配置用下列命令读取，核实身份后将输出替换上面的占位符，保存为 `flow.json`。不要在每次重启或读失败时重新探测和改写绑定。
+
+```sh
+python3 clients/python/bifrost_authority.py 127.0.0.1 17379 6f7264657273
+```
+
+在停流的空命名空间仅执行一次 `python3 clients/python/bifrost_admin.py flow.json enroll`。其他工作节点使用同一可信绑定和各自独立的本机请求日志，执行 `python3 clients/python/bifrost_admin.py flow.json attach`。它只初始化本地日志并检查远端是否可用。之后可以使用上一节的 Python 示例。SQLite 业务目标须使用同一真实文件，无法跨主机单独复制后继续写。
+
+| 目的 | 说明 |
+|---|---|
+| 迁移或查询不确定结果 | [P19 运行手册](phase19.md#运行手册) |
+| 拒绝绕开队列标记的旧命令 | [P20 服务端规则](phase20.md) |
+| 为多个订阅者维护独立确认 | [P21 示例](phase21.md#使用示例) |
+| 回收 SQLite 在线历史并校验归档 | [P22 操作手册](phase22.md#操作手册) |
+| 重现各阶段组合故障 | [P23 系统验收](phase23.md) |
+
 ## 同槽键空间操作
 
 以下示例使用独立测试槽中的新键。复制会保留原列表，重命名后用**原始源键**查询结果。在空槽中应依次得到 2、1、OK、带 OK 的 COMMITTED、2 和包含两个列表名的扫描结果。
