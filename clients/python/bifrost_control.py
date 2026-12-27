@@ -240,6 +240,8 @@ class Control:
         state, _ = self.current()
         for site, side in zip(self.sites, state["sides"]):
             site.read().require(marker(side["stamp"]), side["at"])
+        from bifrost_evidence import Evidence
+        Evidence(self).require_consistent()
         with self.log.edit() as now:
             if now != state or now["plan"] != plan or now["mode"] not in ("enrolling", "changing"):
                 raise InFlight("recheck plan")

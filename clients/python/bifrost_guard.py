@@ -82,6 +82,8 @@ class BoundClient(Guard):
             raise ValueError("1..11 actions inside one guarded queue required")
         first = terms[0]
         data = first[-1] if label.startswith((b"inbox:", b"retire:", b"relay:")) else b""
+        if label.startswith(b"complete:"):
+            data = next(t[-1] for t in terms if t[0].startswith(self.site.queue.prefix+b"op:"))
         view, new, pending = self.prepare(label, first[0], data)
         answer = self.transport.applyv(*terms, self.site.term(view, new), label=label)
         self.finish(pending, answer.applied)
