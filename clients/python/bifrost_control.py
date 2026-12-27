@@ -108,15 +108,25 @@ class Control:
         self.route = [name(source).decode(), name(consumer).decode(), *(s.name.hex() for s in self.sites)]
         files = [self.log.path, source_queue.client.path,
                  destination.path if isinstance(target, SQLiteSite) else destination.client.path]
-        if len(set(p.resolve() for p in files)) != len(files):
+        existing = [p.stat() for p in files if p.exists()]
+        if (len(set(p.resolve() for p in files)) != len(files)
+                or len({(s.st_dev, s.st_ino) for s in existing}) != len(existing)):
             raise ValueError("independent storage and client journals required")
+        self._datasets = None
         if self.log.path.exists():
             for state in self.log.history():
                 self._route(state)
 
     def _route(self, state):
-        if state["route"] != self.route:
+        if state["route"] != self.route or len(state["sides"]) != 2:
             raise Isolated("different route")
+        stamps = [marker(side["stamp"]) for side in state["sides"]]
+        datasets = tuple(s.dataset for s in stamps)
+        if datasets[0] == datasets[1] or self._datasets not in (None, datasets):
+            raise Isolated("authority dataset changed")
+        self._datasets = datasets
+        if state["mode"] != "changing" and any(s.generation != state["generation"] for s in stamps):
+            raise Isolated("inconsistent generation")
 
     def current(self):
         state, tip = self.log.snapshot()
