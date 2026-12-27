@@ -892,7 +892,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .unwrap_or_else(|| first_key.clone());
         let for_update_ts = self.rpc.clone().get_timestamp().await?;
         self.options.push_for_update_ts(for_update_ts.clone());
-        let mut request = new_pessimistic_lock_request(
+        let request = new_pessimistic_lock_request(
             keys.clone().into_iter(),
             primary_lock,
             self.timestamp.clone(),
@@ -900,20 +900,17 @@ impl<PdC: PdClient> Transaction<PdC> {
             for_update_ts.clone(),
             need_value,
         );
-        // The previous lock batch encountered a confirmed rollback. More
-        // in-memory locks may remain outside the Region scan. Ask TiKV to
-        // report conflicts immediately so every one is checked before the
-        // caller's deadline. This is not permission to take a live lock:
-        // CheckTxnStatus, live-lock backoff and prewrite checks still apply.
-        if self.recovered_orphan.load(atomic::Ordering::Relaxed) {
-            request.wait_timeout = -1;
-        }
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
             .resolve_pessimistic_lock(
                 self.timestamp.clone(),
                 self.options.retry_options.lock_backoff.clone(),
                 self.keyspace,
                 self.recovered_orphan.clone(),
+                // After a confirmed rollback more in-memory locks may remain
+                // outside the Region scan. Ask TiKV to report each conflict
+                // immediately. Status checks, live-lock backoff and prewrite
+                // checks still apply, including during retries of this batch.
+                |dispatch| dispatch.request.wait_timeout = -1,
             )
             .preserve_shard()
             .retry_multi_region_preserve_results(self.options.retry_options.region_backoff.clone())

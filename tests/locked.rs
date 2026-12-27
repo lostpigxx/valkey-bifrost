@@ -207,7 +207,7 @@ async fn expired_secondaries_do_not_release_a_live_neighbor() {
         assert!(tokio::time::timeout(Duration::from_millis(500), &mut wait)
             .await
             .is_err());
-        use tikv_client::{Error, TimestampExt};
+        use tikv_client::TimestampExt;
         live.batch_mutate_locked([put(first, 8), put("relay:guard", 9)])
             .unwrap();
         let start = live.start_timestamp().version();
@@ -216,25 +216,7 @@ async fn expired_secondaries_do_not_release_a_live_neighbor() {
         // conflict with the exact transaction that just committed.
         match wait.await {
             Ok(value) => assert_eq!(value, Some(vec![9])),
-            Err(Error::PessimisticLockError {
-                inner,
-                success_keys,
-            }) => {
-                assert!(success_keys.is_empty());
-                let Error::MultipleKeyErrors(errors) = *inner else {
-                    panic!("expected a key conflict");
-                };
-                let [Error::KeyError(err)] = errors.as_slice() else {
-                    panic!("expected a single key error");
-                };
-                let conflict = err.conflict.as_ref().expect("expected a write conflict");
-                assert_eq!(conflict.key, b"relay:guard");
-                assert_eq!(
-                    (conflict.conflict_ts, conflict.conflict_commit_ts),
-                    (start, commit)
-                );
-            }
-            Err(e) => panic!("unexpected lock error {e:?}"),
+            Err(e) => expect_live_conflict(e, b"relay:guard", start, commit),
         }
     }
     other.rollback().await.unwrap();
@@ -310,5 +292,130 @@ async fn independent_expired_locks_cannot_strand_a_recovery_transaction() {
     for key in keys {
         assert_eq!(observer.get_for_update(key).await.unwrap(), Some(vec![18]));
     }
+    observer.rollback().await.unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires a private TiKV and real pessimistic lock expiration"]
+async fn one_batch_rechecks_expired_locks_without_taking_a_live_key() {
+    let client = connect().await;
+    // Keep all contenders on one Region. Each abandoned transaction has a
+    // different start version so resolving one cannot clean its neighbors.
+    let keys: Vec<_> = (0..7).map(|i| format!("batch-recovery:{i}")).collect();
+    let mut live = client.begin_pessimistic().await.unwrap();
+    live.get_for_update(keys[6].clone()).await.unwrap();
+    for key in &keys[..6] {
+        let options = TransactionOptions::new_pessimistic()
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(CheckLevel::Warn);
+        let mut abandoned = client.begin_with_options(options).await.unwrap();
+        abandoned.get_for_update(key.clone()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(21)).await;
+    let mut next = client
+        .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+        .await
+        .unwrap();
+    // A single request is reissued by ResolveLock. No outer call rebuilding
+    // this transaction's lock plan will observe the first confirmed rollback.
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let batch = next.batch_get_for_update(keys.clone());
+        tokio::pin!(batch);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1700), &mut batch)
+                .await
+                .is_err()
+        );
+        live.rollback().await.unwrap();
+        let values = tokio::time::timeout_at(deadline, batch)
+            .await
+            .expect("same-shard orphan batch stranded at the module deadline")
+            .unwrap();
+        assert!(values.is_empty());
+    }
+    next.batch_mutate_locked(keys.iter().map(|k| put(k, 21)))
+        .unwrap();
+    assert!(next.commit().await.unwrap().is_some());
+    let mut observer = client.begin_pessimistic().await.unwrap();
+    for key in keys {
+        assert_eq!(observer.get_for_update(key).await.unwrap(), Some(vec![21]));
+    }
+    observer.rollback().await.unwrap();
+}
+
+fn expect_live_conflict(error: tikv_client::Error, key: &[u8], start: u64, commit: u64) {
+    use tikv_client::Error;
+    match error {
+        Error::PessimisticLockError {
+            inner,
+            success_keys,
+        } => {
+            assert!(success_keys.is_empty());
+            let Error::MultipleKeyErrors(errors) = *inner else {
+                panic!("expected a key conflict");
+            };
+            let [Error::KeyError(err)] = errors.as_slice() else {
+                panic!("expected a single key error");
+            };
+            let conflict = err.conflict.as_ref().expect("expected a write conflict");
+            assert_eq!(conflict.key, key);
+            assert_eq!(
+                (conflict.conflict_ts, conflict.conflict_commit_ts),
+                (start, commit)
+            );
+        }
+        e => panic!("unexpected lock error {e:?}"),
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires a private TiKV and real pessimistic lock expiration"]
+async fn one_abandoned_transaction_leaves_a_batch_beside_a_live_writer() {
+    use tikv_client::{KvPair, TimestampExt};
+    let client = connect().await;
+    let keys: Vec<_> = (0..8).map(|i| format!("roster-recovery:{i}")).collect();
+    let guard = &keys[7];
+    let mut live = client.begin_pessimistic().await.unwrap();
+    live.get_for_update(guard.clone()).await.unwrap();
+    // Unlike the independent-orphans case, these locks all share a primary.
+    let options = TransactionOptions::new_pessimistic()
+        .heartbeat_option(HeartbeatOption::NoHeartbeat)
+        .drop_check(CheckLevel::Warn);
+    let mut abandoned = client.begin_with_options(options).await.unwrap();
+    abandoned
+        .batch_get_for_update(keys[..7].to_vec())
+        .await
+        .unwrap();
+    drop(abandoned);
+    tokio::time::sleep(Duration::from_secs(21)).await;
+
+    let mut next = client.begin_pessimistic().await.unwrap();
+    {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let batch = next.batch_get_for_update(keys.clone());
+        tokio::pin!(batch);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(1700), &mut batch)
+                .await
+                .is_err()
+        );
+        live.batch_mutate_locked([put(guard, 21)]).unwrap();
+        let start = live.start_timestamp().version();
+        let commit = live.commit().await.unwrap().unwrap().version();
+        match tokio::time::timeout_at(deadline, batch)
+            .await
+            .expect("batch stuck")
+        {
+            Ok(values) => assert_eq!(values, [KvPair(guard.clone().into(), vec![21])]),
+            Err(e) => expect_live_conflict(e, guard.as_bytes(), start, commit),
+        }
+    }
+    next.rollback().await.unwrap();
+    let mut observer = client.begin_pessimistic().await.unwrap();
+    assert_eq!(
+        observer.batch_get_for_update(keys.clone()).await.unwrap(),
+        [KvPair(guard.clone().into(), vec![21])]
+    );
     observer.rollback().await.unwrap();
 }

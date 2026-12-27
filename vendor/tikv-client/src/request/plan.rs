@@ -596,8 +596,14 @@ impl<P: Plan, Pr: Process<P::Result>> Plan for ProcessResponse<P, Pr> {
 #[derive(Clone, Copy, Debug)]
 pub struct DefaultProcessor;
 
+#[derive(Clone)]
+pub(crate) struct PessimisticRecovery<P: Plan> {
+    pub(crate) confirmed: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) report_conflicts: fn(&mut P),
+}
+
 pub struct ResolveLock<P: Plan, PdC: PdClient> {
-    pub(crate) recovered_orphan: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub(crate) recovery: Option<PessimisticRecovery<P>>,
     pub(crate) reads: Option<Arc<crate::transaction::ReadLocks>>,
     pub inner: P,
     pub timestamp: Timestamp,
@@ -609,7 +615,7 @@ pub struct ResolveLock<P: Plan, PdC: PdClient> {
 impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
     fn clone(&self) -> Self {
         ResolveLock {
-            recovered_orphan: self.recovered_orphan.clone(),
+            recovery: self.recovery.clone(),
             reads: self.reads.clone(),
             inner: self.inner.clone(),
             timestamp: self.timestamp.clone(),
@@ -628,9 +634,20 @@ where
     type Result = P::Result;
 
     async fn execute(&self) -> Result<Self::Result> {
-        let mut result = self.inner.execute().await?;
-        let mut clone = self.clone();
+        let mut inner = self.inner.clone();
+        let mut backoff = self.backoff.clone();
         loop {
+            // One shard may report only the first conflicting key. Recheck
+            // after each resolution, even when this batch is the first one.
+            if let Some(recovery) = &self.recovery {
+                if recovery
+                    .confirmed
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    (recovery.report_conflicts)(&mut inner);
+                }
+            }
+            let mut result = inner.execute().await?;
             let locks = result.take_locks();
             if locks.is_empty() {
                 return Ok(result);
@@ -643,22 +660,17 @@ where
             let pd_client = self.pd_client.clone();
             let live_locks = resolve_locks(
                 self.reads.as_deref(),
-                self.recovered_orphan.as_deref(),
+                self.recovery.as_ref().map(|r| r.confirmed.as_ref()),
                 locks,
                 self.timestamp.clone(),
                 pd_client.clone(),
                 self.keyspace,
             )
             .await?;
-            if live_locks.is_empty() {
-                result = self.inner.execute().await?;
-            } else {
-                match clone.backoff.next_delay_duration() {
+            if !live_locks.is_empty() {
+                match backoff.next_delay_duration() {
                     None => return Err(Error::ResolveLockError(live_locks)),
-                    Some(delay_duration) => {
-                        sleep(delay_duration).await;
-                        result = clone.inner.execute().await?;
-                    }
+                    Some(delay_duration) => sleep(delay_duration).await,
                 }
             }
         }
@@ -967,7 +979,7 @@ mod test {
     async fn test_err() {
         let plan = RetryableMultiRegion {
             inner: ResolveLock {
-                recovered_orphan: None,
+                recovery: None,
                 reads: None,
                 inner: ErrPlan,
                 timestamp: Timestamp::default(),
