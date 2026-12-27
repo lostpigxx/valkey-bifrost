@@ -7,7 +7,7 @@ from bifrost_control import marker, pack
 from bifrost_dataset import Isolated, InFlight
 from bifrost_evidence import Evidence
 from bifrost_guard import BoundQueue, Relay
-from bifrost_inbox import name
+from bifrost_inbox import EventKey, Intent, name
 
 
 _ROSTER = b"\0p21:roster"
@@ -40,9 +40,11 @@ def _record(op, body, events=()):
 
 def _check(queue, expected):
     """One immutable record checked in the same transaction as the dependent write."""
-    key = queue._operation_key(expected.operation_id)
+    # Check the permanent done marker. P18 uses the unique op: action
+    # of each complete transaction to capture independent evidence.
+    key = queue._keys(expected.job)[3]
     raw, version = queue.client.read("BR.GETV", key)
-    if raw != business.encode(expected):
+    if raw != expected.result:
         raise Isolated("membership changed")
     return key, version, "CHECK"
 
@@ -79,6 +81,37 @@ def _verify(relay, record):
     proof = Evidence(relay.control)
     if not found or found[0] != record or proof.completions.get(record.operation_id) != record:
         raise Isolated("membership evidence missing")
+
+
+class _Publisher(BoundQueue):
+    def __init__(self, flow, roster):
+        super().__init__(flow.queue.client, flow.queue.name)
+        self._roster = roster
+
+    def enqueue(self, job, *args, **kwargs):
+        if job in (_READY, _ROSTER):
+            raise ValueError("reserved job")
+        return super().enqueue(job, *args, **kwargs)
+
+    def _finish_terms(self, lease, result, changes):
+        return [*super()._finish_terms(lease, result, changes), _check(self, self._roster)]
+
+    def ack(self, *args, **kwargs):
+        raise Isolated("publish via complete")
+
+    def complete(self, lease, *, operation_id, events, result=b"", changes=()):
+        events, changes = tuple(events), tuple(changes)
+        if (operation_id in (_READY, _ROSTER) or lease.job in (_READY, _ROSTER)
+                or not events or len(changes)+2*len(events) > 4):
+            raise ValueError("invalid publication or too many actions")
+        # Leave room for the longest downstream identity and the 35-byte
+        # summary. A publisher cannot know the consumers' optional changes.
+        for i, event in enumerate(events):
+            eid = self.outbox.event_id(operation_id, i)
+            business.encode(_record(bytes(32), eid, (event,)))
+            Intent(EventKey(bytes(128), bytes(128), bytes(600)), event, (), bytes(35)).encode()
+        return super().complete(lease, operation_id=operation_id, events=events,
+                                result=result, changes=changes)
 
 
 class Stream:
@@ -126,6 +159,7 @@ class Stream:
         self._ready = _record(_READY, self._digest)
         _verify(self._flow, self._roster)
         _verify(self._flow, self._ready)
+        self.queue = _Publisher(self._flow, self._roster)
 
     @property
     def consumers(self):
@@ -138,3 +172,17 @@ class Stream:
         flow = Relay(control)
         _verify(flow, self._roster)
         return flow
+
+    def complete(self, *args, **kwargs):
+        return self.queue.complete(*args, **kwargs)
+
+    def _source(self, eid):
+        _, op, index = self.queue.outbox._keys(eid)
+        checked = self.queue.audit(op)
+        if not checked or index >= len(checked[0].events):
+            raise Isolated("unknown publication")
+        return checked[0].events[index], checked[1][index]
+
+    def pending(self, *, page_size=32):
+        """Not yet confirmed in aggregate. This is a candidate scan only."""
+        yield from self.queue.outbox.pending(page_size=page_size)
