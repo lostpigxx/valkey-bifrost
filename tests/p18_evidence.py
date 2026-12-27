@@ -44,9 +44,10 @@ def check(root, ports):
                 assert raw("BR.DEL", w.inbox.fence(old.intent.key, old.nonce)) == 1
         assert proof.audit()[b] == "missing_fence" and c.current() == before
         c.freeze()
-        plan = c.preview()["plan"]
-        fails(Isolated, lambda: c.rotate(plan))
-        assert c.current()[0]["mode"] == "changing" and score(c) == b"10"
+        before = [s.read() for s in c.sites]
+        fails(Isolated, c.preview)
+        assert c.current()[0]["mode"] == "frozen" and score(c) == b"10"
+        assert before == [s.read() for s in c.sites]
         fails(Isolated, lambda: Relay(c))
         print("Independent evidence, stale/corrupt manifests and missing historical fence rejected", ext)
 

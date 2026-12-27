@@ -178,6 +178,15 @@ class Control:
             if view.stamp is None or view.stamp.encode().hex() not in self._choices(side):
                 raise Isolated("missing, foreign or rolled-back dataset")
             bases.append([view.location, view.stamp.encode().hex()])
+        # Account for a proven but not yet locally settled remote transition.
+        from bifrost_evidence import Evidence
+        proof = Evidence(self)
+        for index, (side, (_, observed)) in enumerate(zip(state["sides"], bases)):
+            if observed != side["stamp"]:
+                proof._include(index, side["pending"])
+        proof.require_consistent()
+        if self.current()[1] != tip:
+            raise InFlight("authority changed during planning")
         return dict(plan=sha256(pack([tip, bases])).hexdigest(), tip=tip, bases=bases,
                     generation=state["generation"]+1)
 
