@@ -80,6 +80,7 @@ def _replay(flow):
     facts = Evidence(flow.control)
     q = flow.queue
     chain = Timeline(_identity(flow.control))
+    chain.plans, chain.decisions = {}, {}
     events = {}
     ready = False
     roster = facts.completions.get(_ROSTER)
@@ -98,7 +99,8 @@ def _replay(flow):
             elif op != _ROSTER:
                 if not ready:
                     raise Isolated("membership before bootstrap")
-                chain.observe(record)
+                from bifrost_managed import observe
+                observe(chain, record)
         elif record.events:
             if not ready:
                 raise Isolated("publication before enrollment")
@@ -230,8 +232,11 @@ class Dynamic:
         _verify(peer,registration)
         return self._activate(proposed)
 
+    def _change(self, record):
+        return record
+
     def _activate(self, proposed):
-        _install(self._flow, proposed.record, self._active.token, proposed.token)
+        _install(self._flow, self._change(proposed.record), self._active.token, proposed.token)
         fresh = Dynamic(self._flow.control)
         if fresh._active.token != proposed.token:
             raise InFlight("read the current producer history")
@@ -282,6 +287,7 @@ class Dynamic:
             raise InFlight("evidence changed during exit")
         if chain.status(row) != "exited":
             token = _expect(self.queue,chain.head)
+            record = self._change(record)
             _append(self.queue, record, extra=[(_head(self.queue),token,"CHECK")])
             _verify(self._flow,record)
         return True
