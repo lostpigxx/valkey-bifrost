@@ -85,7 +85,19 @@ class BoundClient(Guard):
         if label.startswith(b"complete:"):
             data = next(t[-1] for t in terms if t[0].startswith(self.site.queue.prefix+b"op:"))
         view, new, pending = self.prepare(label, first[0], data)
-        answer = self.transport.applyv(*terms, self.site.term(view, new), label=label)
+        groups = (*terms, self.site.term(view, new))
+
+        def bind(ticket):
+            with self.control.log.edit() as state:
+                side = state["sides"][self.index]
+                if (state["mode"] != "active" or state["generation"] != self.generation
+                        or side["pending"] != pending):
+                    raise InFlight("admission revoked before send")
+                pending.update(request=ticket.id.hex(), keys=[t[0].hex() for t in groups])
+                side["pending"] = pending
+                state["event"] = ["ticket", self.index]
+
+        answer = self.transport.applyv(*groups, label=label, before_send=bind)
         self.finish(pending, answer.applied)
         return answer
 

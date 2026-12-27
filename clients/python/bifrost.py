@@ -186,7 +186,7 @@ class Client:
             raise Unresolved(ticket, exc) from exc
         return Result(ticket, bool(value), versions)
 
-    def write(self, command, *args, label=b"", retention_ms=3600000):
+    def write(self, command, *args, label=b"", retention_ms=3600000, before_send=None):
         name = _bytes(command).upper()
         if name not in self._writes:
             raise ValueError("unsupported write")
@@ -207,6 +207,10 @@ class Client:
                 if not 1 <= width <= 12:
                     raise ValueError("expected 1..12 actions")
                 db.execute("INSERT INTO grants(id,width) VALUES (?,?)", (rid, width))
+        # The recovery authority can bind this exact ticket after local durability.
+        # If it refuses, leave the ticket unresolved and never open the socket.
+        if before_send is not None:
+            before_send(ticket)
         try:
             value = self._request((name, *parts, b"ID", rid))
         except ServerError as exc:
