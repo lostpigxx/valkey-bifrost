@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 
+from bifrost_business import Completion
 from bifrost_control import pack
 from bifrost_dataset import Isolated
 from bifrost_subscriptions import _manifest, _record
@@ -41,7 +42,7 @@ def _route(route):
 class Version:
     number: int
     token: bytes
-    record: object
+    record: Completion
     members: dict
 
 

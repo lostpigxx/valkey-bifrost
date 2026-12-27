@@ -87,7 +87,17 @@ def _verify(relay, record):
         raise Isolated("membership evidence missing")
 
 
+def _require_fixed(control):
+    # A missing head after corruption must never reactivate the old writer.
+    key = b"\0p24:v:"+(1).to_bytes(8,"big")
+    activated = Evidence(control).completions.get(key)
+    if activated and not activated.events and activated.result.startswith(b"V24"):
+        raise Isolated("membership already migrated")
+
+
 class _Publisher(BoundQueue):
+    _token = None
+
     def __init__(self, flow, roster):
         super().__init__(flow.queue.client, flow.queue.name)
         self.prefix = flow.queue.prefix
@@ -98,12 +108,25 @@ class _Publisher(BoundQueue):
             raise ValueError("reserved job")
         return super().enqueue(job, *args, **kwargs)
 
+    def _transition(self, job, state, actions, label, *, grant=False):
+        # Even an enqueue from a stale fixed publisher could occupy a future
+        # version's reserved job ID. Check the head again in the transaction.
+        key = self.prefix+b"head24"
+        value, version = self.client.read("BR.GETV", key)
+        if value != self._token:
+            raise Isolated("publisher membership changed")
+        if self._token is None:
+            _require_fixed(self.client.control)
+        terms = self._terms(job,state,actions)
+        return self.client.applyv(*terms, (key,version,"CHECK"), label=label)
+
     def _finish_terms(self, lease, result, changes):
         terms = super()._finish_terms(lease, result, changes)
         key = self._keys(self._roster.job)[3]
         (raw, version), (active, _) = self.client.read("BR.MGETV", key, self.prefix+b"head24")
         if raw != self._roster.result or active is not None:
             raise Isolated("fixed roster no longer active")
+        _require_fixed(self.client.control)
         return [*terms, (key, version, "CHECK")]
 
     def ack(self, *args, **kwargs):
@@ -155,6 +178,7 @@ class Stream:
         self._flow = Relay(producer)
         if self._flow.queue.client.read("BR.GETV", self._flow.queue.prefix+b"head24")[0] is not None:
             raise Isolated("use the dynamic subscription reader")
+        _require_fixed(producer)
         record = self._flow.queue.lookup(_ROSTER)
         if not record:
             raise Isolated("missing subscription plan")

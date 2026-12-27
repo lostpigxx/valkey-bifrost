@@ -24,6 +24,7 @@ def check(root, ports):
     fails(ConditionFailed,lambda:s.complete(lease,operation_id=job,events=events))
     assert ready and not legacy.lookup(job)
     fails(Isolated,lambda:Stream(p))
+    fails(Isolated,lambda:legacy.enqueue(b"\0p24:v:"+(2).to_bytes(8,"big"),b"stale"))
     fails(Isolated,lambda:s.complete(lease,operation_id=job,events=events))
     current = ready[0]
     assert current.version_of(old)==1

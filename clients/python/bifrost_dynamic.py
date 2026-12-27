@@ -2,7 +2,8 @@
 from dataclasses import replace
 from hashlib import sha256
 
-from bifrost_business import Completion, OperationConflict
+from bifrost_business import Completion, OperationConflict, InvalidRecord
+from bifrost_queue import InvalidState
 from bifrost_control import marker, pack
 from bifrost_dataset import InFlight, Isolated
 from bifrost_evidence import Evidence
@@ -44,7 +45,7 @@ def _install(flow, record, previous, token, bootstrap=None):
 class _VersionedPublisher(_Publisher):
     def __init__(self, flow, token):
         super().__init__(flow, None)
-        self._token = token
+        self._flow, self._token = flow, token
 
     def enqueue(self, job, *args, **kwargs):
         if job.startswith(RESERVED):
@@ -58,6 +59,7 @@ class _VersionedPublisher(_Publisher):
     def _completion(self, operation_id, job, result, changes, events):
         if operation_id.startswith(RESERVED) or job.startswith(RESERVED):
             raise ValueError("reserved membership identity")
+        _, _, facts = _replay(self._flow)
         requested = Completion(operation_id, job, result, changes, events, self._token)
         # An identical completed business request always refers to its original
         # publication, even if the caller opened a newer membership meanwhile.
@@ -65,9 +67,11 @@ class _VersionedPublisher(_Publisher):
         if existing is not None:
             if replace(existing, membership=self._token) != requested:
                 raise OperationConflict(operation_id)
-            if Evidence(self.client.control).completions.get(operation_id) != existing:
+            if facts.completions.get(operation_id) != existing:
                 raise Isolated("unverified publication")
             return existing
+        if operation_id in facts.completions:
+            raise Isolated("missing original publication")
         return requested
 
 
@@ -81,7 +85,10 @@ def _replay(flow):
     roster = facts.completions.get(_ROSTER)
     for op, record in facts.completions.items():
         if op in (_ROSTER, _READY) or op.startswith(RESERVED):
-            saved = q.audit(op)
+            try:
+                saved = q.audit(op)
+            except (InvalidState, InvalidRecord) as exc:
+                raise Isolated("damaged membership evidence") from exc
             if not saved or saved[0] != record:
                 raise Isolated("missing or changed membership record")
             if op == _READY:
