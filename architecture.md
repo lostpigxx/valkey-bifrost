@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md) 和 [Phase 18](phase18.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md)、[Phase 18](phase18.md)、[Phase 19](phase19.md)、[Phase 20](phase20.md)、[Phase 21](phase21.md)、[Phase 22](phase22.md) 和 [Phase 23](phase23.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -412,6 +412,30 @@ sequenceDiagram
 [控制库](clients/python/bifrost_control.py) 用 SQLite 写事务决定登记和切换顺序。远端调用不持有该事务。旧请求和切换操作对同一个进度键做条件更新。如果原请求先提交，切换必须保留它的结果。如果切换先提交，旧帧的条件会失效。两条分支使用不同的后继标记，切换中断后可据此重建先后关系。仅靠旧备份中的计数无法提供这种独立证据。
 
 [独立证据](clients/python/bifrost_evidence.py) 保存实际提交的业务意图、消费和封存事实，按事件核对各自的持久记录。控制库自身须单独保管，校验码与摘要只用于发现损坏。此协议要求可信写者、共享的单一控制库和独占的业务命名空间。无法强制关闭不遵守协议的原始写者或隔离另一份仍在运行的物理副本。
+
+### 多节点控制与服务端隔离
+
+```mermaid
+flowchart LR
+    W[工作节点及本机请求日志] --> C[独立控制集群]
+    C --> L[追加历史和末端]
+    W --> P[受保护的发布队列]
+    W --> A[订阅 A 队列]
+    W --> B[订阅 B 队列]
+    A --> I[目标 A 的收件箱与业务]
+    B --> J[目标 B 的收件箱与业务]
+    I -.消费证据.-> T[汇总核对]
+    J -.消费证据.-> T
+    T -.全部完成才确认.-> P
+```
+
+[共享控制库](clients/python/bifrost_authority.py) 经 Bifrost 访问独立 TiKV。每条流在自己的槽内以原末端的 V1 和下一序号的空记录为条件，同时写入新末端和历史页。竞争失败不重跑编辑体。接入点可以不同，各节点必须持有相同的可信集群绑定。网络中断后查询原控制请求，再检查业务端。已允许发出的业务命令仍可能提交。控制端丧失多数派时禁止切换到另一本地库继续写入。
+
+[服务端](src/storage/protection.rs) 按 `{bfq20:` 保留前缀约束全部写入键，包括移动和存储命令的次键。只允许同一保护范围内带 ID 的 APPLYV，以永久 DS18 标记结尾。锁后按初始化、普通写和代次切换分别检查，保留提交前校验及回执。该规则可拒绝不懂协议的旧程序。仍须通过授权、网络与运维手段限制能构造合法协议帧的写者，并从外部隔离旧物理副本。含保护数据的归档要求 BFRST009。
+
+[固定订阅](clients/python/bifrost_subscriptions.py) 由一条发布流和每名消费者各自的一条流组成。登记原始身份和数据集，发布事务核对成员记录。订阅按需建立事件副本，各自维护租约、封存、消费证据和确认，允许部分完成。汇总前读取全部成员的源记录与目标意图并检查控制历史是否变化，缺项、冲突和未决均不能记为全部完成。确认不等于多个系统在同一时刻原子生效。
+
+[历史分段](clients/python/bifrost_archive.py) 处理冻结的 SQLite 控制库。先落盘、核验不可变段，再将段引用与在线行回收在一个 SQLite 事务内生效。分段前后保留相同的逻辑序号、历史和末端，可生成逐字节相同的 [C19 迁移文件](clients/python/bifrost_transfer.py)。恢复到另一控制集群还需要独立保存的最新摘要、隔离旧实例以及业务两端的代次切换。不能从当前余额或可回退的历史单独判断哪个副本最新。
 
 ### 部署与恢复
 

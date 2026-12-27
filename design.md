@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md)、[Phase 17 跨槽投递](phase17.md) 与 [Phase 18 故障恢复](phase18.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md)、[Phase 17 跨槽投递](phase17.md)、[Phase 18 故障恢复](phase18.md)、[Phase 19 共享控制库](phase19.md)、[Phase 20 服务端隔离](phase20.md)、[Phase 21 多订阅](phase21.md)、[Phase 22 归档](phase22.md) 与 [Phase 23 系统验收](phase23.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -53,6 +53,11 @@
 | P18.0～P18.3 身份与隔离 | 独立登记，进度与业务同事务，旧命令不得越过代次 | [身份](tests/p18_identity.py)、[旧请求](tests/p18_guard.py) |
 | P18.4～P18.6 证据与接管 | 只读检查、按原回执结算、显式条件切换、恢复可续接 | [证据](tests/p18_evidence.py)、[接管](tests/p18_admin.py) |
 | P18.7～P18.9 恢复验收 | 双集群、独立备份、进程死亡、并发历史与三副本 | [恢复](tests/p18_restore.py)、[本地入口](tests/phase18.sh) |
+| P19 共享控制库 | 追加与末端同事务、冻结阻止后续登记、丢失确认查原记录、仅可信最新检查点可恢复 | [并发](tests/p19_history.py)、[三方恢复](tests/p19_restore.py)、[本地入口](tests/phase19.sh) |
+| P20 服务端隔离 | 主键和次键均检查，标记永不过期，锁后限制代次及进度，含保护数据时归档 v9 | [协议](tests/p20_commands.py)、[本地入口](tests/phase20.sh) |
+| P21 多订阅 | 发布绑定完整成员表，独立消费、领取与确认，汇总前逐人核实 | [独立消费](tests/p21_independent.py)、[本地入口](tests/phase21.sh) |
+| P22 控制历史归档 | 冻结后先持久化历史段再回收在线前缀，缺段时拒绝，恢复后原末端保持不变 | [中断](tests/p22_crash.py)、[本地入口](tests/phase22.sh) |
+| P23 系统验收 | 迁移保留部分进度，入口与存储故障不产生额外消费，最终逐单核对 | [随机演练](tests/p23_campaign.py)、[本地入口](tests/phase23.sh) |
 
 ## 历史原型范围
 
