@@ -14,6 +14,7 @@ mod cross;
 mod hash;
 mod metrics;
 mod object;
+mod protection;
 mod receipt;
 mod stamp;
 mod string;
@@ -258,6 +259,7 @@ impl Store {
     }
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
+        protection::admit(&req)?;
         match &req.op {
             Operation::Compare(op, _) => return self.conditional(&req, op).await,
             Operation::Versioned(read) => return self.versioned(&req, read).await,

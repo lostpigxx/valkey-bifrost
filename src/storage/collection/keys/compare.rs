@@ -89,6 +89,7 @@ impl Plan<'_> {
             }
             inputs.push(live);
         }
+        protection::transition(req, op, self.view, matches)?;
         if !matches {
             return Ok(0);
         }

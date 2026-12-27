@@ -44,6 +44,9 @@ impl Plan<'_> {
             let version = self.version(name, &live, cluster)?;
             let token = Reply::Value(Some(version.encode(name)));
             let value = match (read, live) {
+                (VersionRead::Protection, _) => {
+                    Reply::Number(if protection::reserved(name) { 20 } else { 0 })
+                }
                 (VersionRead::Type | VersionRead::Metadata(_), value) => Reply::Type(match value {
                     None => "none",
                     Some(Live::String(_)) => "string",

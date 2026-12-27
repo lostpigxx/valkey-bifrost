@@ -38,6 +38,7 @@ pub enum Error {
     SnapshotExpired,
     NotEmpty,
     Fenced,
+    Protected,
     IdConflict,
     IdExpired,
     Unavailable,
@@ -66,6 +67,7 @@ impl Error {
             Self::Corrupt => "ERR invalid Bifrost record",
             Self::IdConflict => "IDCONFLICT different request for this key and ID",
             Self::IdExpired => "IDEXPIRED result unavailable, do not replay",
+            Self::Protected => "PROTECTED queue requires a guarded APPLYV transaction",
             Self::Fenced => "FENCED slot owner or epoch mismatch",
             Self::Unavailable => "ERR storage unavailable",
             Self::Unknown => "UNKNOWN write outcome uncertain, do not replay blindly",
@@ -112,6 +114,7 @@ pub enum KeyOp {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VersionRead {
+    Protection,
     Type,
     Get,
     Many(Vec<Vec<u8>>),
@@ -455,6 +458,9 @@ impl Request {
                 || cmd.eq_ignore_ascii_case(b"BR.HCAS") =>
             {
                 Compare::single(cmd, key, tail)?
+            }
+            [] if cmd.eq_ignore_ascii_case(b"BR.PROTECTION") => {
+                Operation::Versioned(VersionRead::Protection)
             }
             [] if cmd.eq_ignore_ascii_case(b"BR.VERSION") => {
                 Operation::Versioned(VersionRead::Type)

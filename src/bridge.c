@@ -175,7 +175,7 @@ int bf_init(void *ctx) {
 int bf_register(void *ctx, int fd) {
     disconnected = timed_out = 0;
     const char *write = "write blocking deny-script";
-    const char *reads[] = {"br.version", "br.getv", "br.hgetv", "br.hmgetv", "br.get", "br.result", "br.ttl", "br.pttl", "br.type",
+    const char *reads[] = {"br.protection", "br.version", "br.getv", "br.hgetv", "br.hmgetv", "br.get", "br.result", "br.ttl", "br.pttl", "br.type",
                            "br.hget", "br.hexists", "br.hlen", "br.hstrlen", "br.hmget",
                            "br.hgetall", "br.hkeys", "br.hvals", "br.hscan",
                            "br.sismember", "br.scard", "br.smembers", "br.smismember", "br.sscan",
