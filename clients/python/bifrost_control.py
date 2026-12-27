@@ -6,6 +6,7 @@ import json
 import secrets
 import sqlite3
 
+from bifrost import Unresolved
 from bifrost_dataset import Isolated, InFlight, Stamp, Site, SQLiteSite
 from bifrost_inbox import name
 from bifrost_sqlite import SQLiteInbox
@@ -247,9 +248,20 @@ class Control:
             if actual in mapping:
                 if initial and not site.empty():
                     raise Isolated("namespace became nonempty")
-                if not site.replace(view, marker(mapping[actual])):
-                    raise InFlight("marker race, inspect plan again")
-                actual = site.read().require(marker(mapping[actual]), at).stamp.encode().hex()
+                successor = marker(mapping[actual])
+                try:
+                    applied = site.replace(view, successor)
+                except Unresolved:
+                    # An exact, planned nonce on the approved instance proves
+                    # the metadata transition. Never retry the send here.
+                    seen = site.read()
+                    if seen.location != at or seen.stamp != successor:
+                        raise
+                else:
+                    if not applied:
+                        raise InFlight("marker race, inspect plan again")
+                    site.read().require(successor, at)
+                actual = mapping[actual]
             reverse = {v: k for k, v in mapping.items()}
             if actual not in reverse:
                 raise Isolated("unexpected recovery branch")
