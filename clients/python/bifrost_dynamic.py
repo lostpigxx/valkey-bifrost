@@ -239,6 +239,46 @@ class Dynamic:
         record = chain.propose(r for r in self._active.members.values() if r != row)
         return self._activate(chain.observe(record))
 
+    def _view(self, eid, data=None):
+        data = data or _replay(self._flow)
+        version, record = self._publication(eid, data)
+        return _Historical(self._flow, data[0], version, record.membership)
+
+    def subscribe(self, control):
+        return Member(self, control)
+
+    def exit(self, control):
+        """Retire a draining dataset only after proving every original delivery."""
+        data = self._current()
+        chain, events, facts = data
+        row = _identity(control)
+        record = chain.exit_record(row)
+        _verify(Relay(control), _registration(chain,row))
+        evidence = Evidence(control)
+        actual = evidence.require_consistent()
+        expected = set()
+        for op, number in events.items():
+            if chain.versions[number-1].members.get(control.consumer) != row:
+                continue
+            for index in range(len(facts.completions[op].events)):
+                eid = self.queue.outbox.event_id(op,index)
+                sub = self._view(eid,data).subscribe(control)
+                _, key, status = sub._read(eid)
+                if status != "delivered":
+                    raise Pending(eid)
+                if actual.get(key) != status or sub.lookup(eid) != evidence.accepted.get(key):
+                    raise Isolated("unverified delivery")
+                expected.add(key)
+        if set(actual) != expected:
+            raise Isolated("foreign subscription deliveries")
+        if control.current()[1] != evidence.tip or self._flow.control.current()[1] != facts.tip:
+            raise InFlight("evidence changed during exit")
+        if chain.status(row) != "exited":
+            token = _expect(self.queue,chain.head)
+            _append(self.queue, record, extra=[(_head(self.queue),token,"CHECK")])
+            _verify(self._flow,record)
+        return True
+
 
 def _join(chain, row):
     return _record(_ROSTER, pack(["J24",chain.producer,row]))
@@ -248,3 +288,82 @@ def _registration(chain,row):
     if chain.joined[row[4]] == 1:
         return _record(_ROSTER, _manifest(chain.producer,list(chain.versions[0].members.values())))
     return _join(chain,row)
+
+
+class _Historical(Stream):
+    """P21 transport with the event's own roster, including pre-upgrade projections."""
+    def __init__(self, flow, chain, version, membership):
+        self._flow, self._chain = flow, chain
+        self.queue = flow.queue
+        self._members = version.members
+        self._membership = membership
+        if membership:
+            self._digest = sha256(b"P24"+membership).digest()
+        else:
+            self._digest = sha256(_manifest(chain.producer,list(version.members.values()))).digest()
+
+    def subscribe(self, control):
+        row = _identity(control)
+        if self._members.get(control.consumer) != row:
+            raise Isolated("not subscribed to this publication")
+        flow = Relay(control)
+        registration = _registration(self._chain,row)
+        _verify(flow,registration)
+        return Subscription(self,flow,registration=registration)
+
+
+class Member:
+    """Bind each operation to the event's original version and the worker generation."""
+    def __init__(self, stream, control):
+        self.stream = stream
+        self._flow = Relay(control)
+        self.consumer = control.consumer
+        self._row = _identity(control)
+        if stream.status(control) in ("absent","joining"):
+            raise Isolated("subscriber not activated")
+
+    def _select(self, eid):
+        self._flow.control.check(self._flow.generation)
+        sub = self.stream._view(eid).subscribe(self._flow.control)
+        if sub._flow.generation != self._flow.generation:
+            raise Isolated("subscription changed during lookup")
+        return sub
+
+    def pending(self, *, page_size=32):
+        for eid in self.stream.pending(page_size=page_size):
+            view = self.stream._view(eid)
+            if view._members.get(self.consumer) == self._row and self.audit(eid) != "delivered":
+                yield eid
+
+    def audit(self, eid):
+        return self._select(eid).audit(eid)
+
+    def lookup(self, eid):
+        return self._select(eid).lookup(eid)
+
+    def attempt(self, eid):
+        return self._select(eid).attempt(eid)
+
+    def claim(self, eid, ms):
+        return self._select(eid).claim(eid,ms)
+
+    def recover(self, eid, ticket):
+        return self._select(eid).recover(eid,ticket)
+
+    def renew(self, handle, ms):
+        return self._select(handle.event_id).renew(handle,ms)
+
+    def nack(self, handle):
+        return self._select(handle.event_id).nack(handle)
+
+    def process(self, handle, *, changes=(), result=b""):
+        return self._select(handle.event_id).process(handle, changes=changes, result=result)
+
+    def deliver(self, eid, ms, *, changes=(), result=b""):
+        return self._select(eid).deliver(eid,ms,changes=changes,result=result)
+
+    def resume(self, handle):
+        return self._select(handle.event_id).resume(handle)
+
+    def retire(self, handle, nonce):
+        return self._select(handle.event_id).retire(handle,nonce)

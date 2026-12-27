@@ -188,10 +188,12 @@ class Stream:
     def complete(self, *args, **kwargs):
         return self.queue.complete(*args, **kwargs)
 
+    _membership = b""
+
     def _source(self, eid):
         _, op, index = self.queue.outbox._keys(eid)
         checked = self.queue.audit(op)
-        if not checked or checked[0].membership or index >= len(checked[0].events):
+        if not checked or checked[0].membership != self._membership or index >= len(checked[0].events):
             raise Isolated("unknown publication")
         if Evidence(self._flow.control).completions.get(op) != checked[0]:
             raise Isolated("publication disagrees with independent evidence")
@@ -291,8 +293,9 @@ class Delivery:
 class Subscription:
     """One protected source queue and Inbox per subscriber, addressed by producer event ID."""
 
-    def __init__(self, stream, flow):
+    def __init__(self, stream, flow, *, registration=None):
         self.stream, self._flow = stream, flow
+        self._registration = registration or stream._roster
         self.consumer = flow.consumer
 
     def _projection(self, eid):
@@ -341,7 +344,7 @@ class Subscription:
                 raise ValueError("at most nine business actions")
             Intent(self._flow.key(key), record.events[0], **options).encode()
         if status == "unstarted":
-            _append(self._flow.queue, record, binding=self.stream._roster)
+            _append(self._flow.queue, record, binding=self._registration)
         return key
 
     def _bind(self, eid, grant):
