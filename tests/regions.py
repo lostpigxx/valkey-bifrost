@@ -31,23 +31,48 @@ def assert_boundary(pd):
     print("Region boundaries", cuts[:12])
 
 
+def split_ready(regions):
+    # PD can publish the right daughter first. An import starts its scan at
+    # memcomparable 01, which still needs a routable lower Region.
+    lower = "0100000000000000F8"
+    ready = [r for r in regions if (r.get("leader") or {}).get("store_id")]
+    return (any(r["start_key"].upper() <= lower and r["end_key"].upper() == BOUNDARY
+                for r in ready)
+            and any(r["start_key"].upper() == BOUNDARY and
+                    (not r["end_key"] or r["end_key"].upper() >= "0440") for r in ready))
+
+
+def request_split(api, ready):
+    try:
+        api("regions/split", {"split_keys": [BOUNDARY]})
+    except TimeoutError:
+        # A lost PD response does not tell us if the split happened. Query
+        # topology only. The original deadline and exact conditions still apply.
+        print("PD split response timed out, checking both routes without resending")
+    wait(ready)
+
+
 def split(pd, replicas=1):
     api = local_api(pd)
 
-    def cuts():
-        return [r["start_key"].upper() for r in api("regions")["regions"]
+    def cuts(regions):
+        return [r["start_key"].upper() for r in regions
                 if "01" < r["start_key"].upper() < "0440"]
 
     def separated():
-        return cuts() == [BOUNDARY]
+        return cuts(api("regions")["regions"]) == [BOUNDARY]
+
+    def ready():
+        regions = api("regions")["regions"]
+        return cuts(regions) == [BOUNDARY] and split_ready(regions)
 
     # PD may already have split unrelated system key ranges.
     wait(lambda: api("regions")["count"] >= 1)
-    assert not cuts(), cuts()
+    before = cuts(api("regions")["regions"])
+    assert not before, before
     # Small test Regions are eligible for automatic merge during long trials.
     api("config", {"max-replicas": replicas, "merge-schedule-limit": 0})
-    api("regions/split", {"split_keys": [BOUNDARY]})
-    wait(separated)
+    request_split(api, ready)
     return separated
 
 
