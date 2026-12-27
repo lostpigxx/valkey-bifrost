@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md)、[Phase 17 跨槽投递](phase17.md)、[Phase 18 故障恢复](phase18.md)、[Phase 19 共享控制库](phase19.md)、[Phase 20 服务端隔离](phase20.md)、[Phase 21 多订阅](phase21.md)、[Phase 22 归档](phase22.md)、[Phase 23 系统验收](phase23.md) 与 [Phase 24 动态订阅](phase24.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md)、[Phase 17 跨槽投递](phase17.md)、[Phase 18 故障恢复](phase18.md)、[Phase 19 共享控制库](phase19.md)、[Phase 20 服务端隔离](phase20.md)、[Phase 21 多订阅](phase21.md)、[Phase 22 归档](phase22.md)、[Phase 23 系统验收](phase23.md)、[Phase 24 动态订阅](phase24.md)、[Phase 25 操作查证](phase25.md)、[Phase 26 重建](phase26.md)、[Phase 27 保留](phase27.md)、[Phase 28 切换](phase28.md) 与 [Phase 29 组合验收](phase29.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -59,6 +59,11 @@
 | P22 控制历史归档 | 冻结后先持久化历史段再回收在线前缀，缺段时拒绝，恢复后原末端保持不变 | [中断](tests/p22_crash.py)、[本地入口](tests/phase22.sh) |
 | P23 系统验收 | 迁移保留部分进度，入口与存储故障不产生额外消费，最终逐单核对 | [随机演练](tests/p23_campaign.py)、[本地入口](tests/phase23.sh) |
 | P24 动态订阅 | 发布原子绑定版本、原历史逐人确认、排空后退出、同名新身份 | [模型](tests/p24_model.py)、[历史](tests/p24_history.py)、[本地入口](tests/phase24.sh) |
+| P25 成员变更 | 计划永久登记、决议归因、跨流对账、备份集预检 | [管理](clients/python/bifrost_managed.py)、[双集群](tests/p25_outage.py) |
+| P26 补发与重建 | 独立目标、固定选择、按实际消费顺序接续 | [重建](clients/python/bifrost_replay.py)、[中断](tests/p26_replay.py) |
+| P27 历史保留 | 备份引用、行数窗口与冗余段回收 | [保留](clients/python/bifrost_retention.py)、[回收](tests/p27_retention.py) |
+| P28 部署接管 | 绑定新部署、全组封存原控制库、成员优先恢复 | [切换](clients/python/bifrost_failover.py)、[演练](tests/p28_failover.py) |
+| P29 组合验收 | 逐单查证、原名单汇总、归档后重建 | [随机历史](tests/p29_soak.py)、[双集群](tests/p29_system.py) |
 
 ## 历史原型范围
 

@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md)、[Phase 18](phase18.md)、[Phase 19](phase19.md)、[Phase 20](phase20.md)、[Phase 21](phase21.md)、[Phase 22](phase22.md)、[Phase 23](phase23.md) 和 [Phase 24](phase24.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md)、[Phase 18](phase18.md)、[Phase 19](phase19.md)、[Phase 20](phase20.md)、[Phase 21](phase21.md)、[Phase 22](phase22.md)、[Phase 23](phase23.md)、[Phase 24](phase24.md)、[Phase 25](phase25.md)、[Phase 26](phase26.md)、[Phase 27](phase27.md)、[Phase 28](phase28.md) 和 [Phase 29](phase29.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -448,6 +448,16 @@ flowchart LR
 | C 在移除积分后提交 | 库存、通知 | 两份原始确认 |
 
 C 可以先完成。即使积分已退出，A 和 B 的查询仍须提供原积分数据集。历史版本由生产者的独立控制记录和业务端永久记录交叉核对。离线升级前已发布的事件保留 B16 完成记录，沿用原始 P21 副本与汇总凭据。新事件使用 B24 完成记录，副本和汇总的标识包含版本信息。控制端和订阅端不共享全局事务，登记中断时应先查询原请求。
+
+### 从成员变更到恢复
+
+[P25](phase25.md) 为管理动作引入生产者范围的二进制操作 ID。P25 计划在生产源端以保留操作登记。成员版本或退出记录在提交时用 M25 绑定原 ID 和计划摘要，仍使用同一笔业务 APPLYV。先核对本地控制登记、业务回执和 DS18，再按可信历史重建版本与决议。一个加入动作最终回到的成员状态可能已是 exited，但它的决议仍然指向当初的生效版本。全组对账按每个成员的数据集身份核实原始投影和目标入账，用全部控制末端检查扫描期间的变化。
+
+[P26](phase26.md) 把补发放在新建的独立数据集。R26 记录固定事件列表、原始发布指纹和消费意图。确认依赖新流独立的目标收件凭据。原单有余额覆盖等非交换操作时，重建必须按原始目标真正入账的顺序执行。原事件汇总只查询原订阅者。
+
+[P27](phase27.md) 以完整的 C19 作为外部对照，在 SQLite 写锁内核对现有段和备份保留引用。只允许移除与在用历史逐行相同、处于保留窗口以外且未被引用的多余文件，不删除逻辑去重记录。多文件清理可中断，剩余清单要重新确认。
+
+[P28](phase28.md) 用独立保存的 B25 摘要关联业务快照、每条控制历史、SQLite 目标和审计结果。D28 计划绑定原控制端、新位置和全部换代条件。旧端逐一写入 retired28，F28 回执须与各原控制库同时核对。只有旧端全组封存后才按成员在前、生产者在后的顺序轮换，并核实恢复后每笔责任与入账。不同部署间没有分布式事务，外部停流和隔离是接管前提。[P29](phase29.md) 验证从命令行到逐笔恢复的完整过程。
 
 ### 部署与恢复
 
