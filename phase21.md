@@ -47,3 +47,69 @@
 ## P21.7 独立消费进度模型
 
 [独立模型](tests/p21_model.py) 使用 21001～21004 四个固定种子，每个种子 512 步。逐步独立核对 Valkey 中的事件、租约、投递记录、CRC、收件箱、积分，以及目标 SQLite 的原始记录。11 种操作覆盖提前汇总、重领、续租、释放、未消费、只补确认、封存、完成及重复投递。临时内存后端 2,048 步通过。
+
+## 使用示例
+
+在专用本机 Valkey 上加载 P20 及以后的模块。以下脚本使用 P18 控制库，控制库、客户端日志与消费者 SQLite 均须独立持久化。示例仅用于测试，请勿在生产数据目录运行。生产者与两名订阅者分别使用一条全新且独占的流，均先调用 `Control.provision()`。生产端和消费者有独立的源、目标和原始请求日志。首次登记在停流状态下执行，生产环境只有在确认使用全新流时才能建库。不要把已有库缺失当作首次启用。
+
+从仓库根目录执行。全部成功后可再次执行示例，输出相同，积分保持 10，邮件计数保持 1。
+
+```sh
+PYTHONPATH=clients/python python3 - <<'PY'
+from pathlib import Path
+from bifrost import Client
+from bifrost_business import Adjust, Event
+from bifrost_control import Control
+from bifrost_p20 import ProtectedQueue
+from bifrost_sqlite import SQLiteInbox
+from bifrost_subscriptions import Stream
+
+def open_flow(label):
+    path = Path("demo21") / label
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    client = Client(path/"journal", port=16379)
+    queue = ProtectedQueue(client, b"orders21-" + label.encode())
+    inbox = SQLiteInbox(path/"target", label.encode())
+    c = Control(path/"control", queue, inbox, source=b"store", consumer=label.encode())
+    if not c.log.exists():
+        c.provision()
+    return c
+
+p, a, b = map(open_flow, ("all", "points", "mail"))
+stream = Stream.enroll(p, [a, b])
+q, order = stream.queue, b"order-21"
+if q.lookup(order) is None and q.enqueue(order, b"invoice"):
+    h = q.claim(order, 60000)
+    if h:
+        stream.complete(h, operation_id=order, result=b"paid",
+                        changes=[Adjust(b"orders", 1)], events=[Event(b"paid", order)])
+eid = q.outbox.event_id(order, 0)
+for c, amount in [(a, 10), (b, 1)]:
+    sub = stream.subscribe(c)
+    if sub.audit(eid) in ("unstarted", "new"):
+        sub.deliver(eid, 60000, changes=[Adjust(b"count", amount)])
+stream.confirm(eid, [a, b], 60000)
+print(stream.audit(eid, [a, b]))
+print(a.sites[1].inbox.value(b"count"), b.sites[1].inbox.value(b"count"))
+PY
+```
+
+重开使用 `Stream(p)`，随后按需 `subscribe(c)`。同一批次的订阅集合不可变，禁止对同一专属流调用裸队列、手动 ACK 或不带订阅检查的 Relay 接口。P21 预留任务与业务 ID `b"\0p21:roster"` 和 `b"\0p21:ready"`，每名订阅者的源队列只接收由 SDK 创建的事件副本。每个消费者最多 9 个业务动作，结果连同事件、消费动作和身份必须能用 P17 Intent 编码。
+
+## 查询、接管与边界
+
+`stream.pending()` 枚举尚未汇总的事件。单个订阅用 `sub.pending()`、`sub.audit(eid)` 和 `sub.lookup(eid)`。枚举仅提供候选，检查和领取均在实际操作时再读取。按事件分别推进，没有全局有序偏移量。汇总前使用 `stream.report(eid, controls)` 核对全部原始成员，另用 `stream.audit(eid, controls)` 查看生产端。汇总凭据绑定成员集合、原始事件 ID 以及各成员的完整消费意图。成员移除、添加或改变源和目标都须新建独立流，先处理旧事件，禁止用修改配置的方式跳过历史成员。
+
+| 订阅状态 | 正确操作 |
+|---|---|
+| unstarted | 已发布，尚未创建订阅副本。首次显式 claim 或 deliver 时有条件地物化 |
+| new | 仅有永久副本。领取时仍须检查是否有活跃租约 |
+| pending | 已登记尝试，尚无消费凭据。查询原结果，不能重发 |
+| confirmable | 目标已提交。通过新租约调用 resume，只补该订阅的源端确认 |
+| retired | 已明确封存特定旧尝试。仅在复核原意图后，显式开始同一意图的新尝试 |
+| delivered | 已有订阅确认和目标回执。其他订阅者可能仍在处理 |
+
+- `h = sub.claim(eid, ms)`，随后可调用 `sub.renew(h, ms)`、`sub.nack(h)` 或 `sub.process(h, changes=..., result=...)`。续租后必须使用新句柄。领取结果丢失，先按 [P18](phase18.md#恢复手册) 查明该流的控制状态，再用 `sub.recover(eid, ticket)` 取回仍有效的租约。
+- 进程退出、断连、UNKNOWN、MISSING、控制库故障或目标收件箱暂未查到均不证明写入失败。暂停受影响流，按 P18/P19 逐端确认原请求。目标已入账的事件只可通过 `sub.resume(h)` 补确认。确认目标未回退并在原协议允许的条件下，使用 `sub.retire(h, sub.attempt(eid).nonce)` 显式封存旧尝试后，才可重新批准同一意图。
+- `stream.confirm(eid, controls, ms)` 在成员集合不匹配或证据矛盾时拒绝，成员未全部完成或汇总仍未决时抛出 Pending。返回 False 表示此调用未领取到汇总租约，需要先读进度。若汇总尝试为 pending，先确认原始存储位置和独立历史完整，再显式调用 `stream.retire(eid, controls, stream.attempt(eid).nonce, ms)`。仅 retired 允许再次批准同一汇总。
+- 一条流的换代只能隔离该流自己的旧命令。整组切换须停止所有写入、隔离旧实例、分别核对所有控制库和目标，按原流程换代后重新打开全部句柄。独立事务之间允许部分完成，无法承诺不同消费者同步生效或协议外的外部副作用只发生一次。
