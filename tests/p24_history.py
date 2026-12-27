@@ -151,15 +151,20 @@ def instantiate(raw, index, plans, template):
     empty = dict(zip(template, raw("BR.MGETV", *keys), strict=True))
     assert all(value is None for value, _ in empty.values())
     stamp = Stamp.fresh()
-    ok, (token,) = raw(*apply((prefix+MARK, empty[MARK][1], "SET", stamp.encode())))
-    assert ok == 1
+    def initialize(stage, cmd):
+        with diagnose(raw, "membership", f"init/{index}/{stage}", (cmd[2], cmd[-1])):
+            reply = raw(*cmd)
+            assert isinstance(reply, list) and reply[0] == 1 and len(reply[1]) == cmd[1], reply
+            return reply[1]
+
+    token, = initialize("marker", apply((prefix+MARK, empty[MARK][1], "SET", stamp.encode())))
     init = []
     for k, (value, _) in template.items():
         if value is not None and k != MARK:
             put = ("PX", 600000, value) if k.startswith(b"lease:") else ("SET", value)
             init.append((prefix+k, empty[k][1], *put))
     stamp = stamp.advance()
-    assert raw(*apply(*init, (prefix+MARK, token, "SET", stamp.encode())))[0] == 1
+    initialize("template", apply(*init, (prefix+MARK, token, "SET", stamp.encode())))
     before = dict(zip(template, raw("BR.MGETV", *keys), strict=True))
     assert all(value == (stamp.encode() if k == MARK else template[k][0])
                for k, (value, _) in before.items())
