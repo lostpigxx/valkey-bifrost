@@ -194,6 +194,81 @@ class Stream:
     def subscribe(self, control):
         return Subscription(self, self._open(control))
 
+    def _proof(self, eid, controls):
+        peers = {}
+        for c in controls:
+            if c.consumer in peers:
+                raise Isolated("duplicate consumer")
+            peers[c.consumer] = c
+        if peers.keys() != self._members.keys():
+            raise Isolated("the complete original roster is required")
+
+        tips = [(c, c.current()[1]) for c in [self._flow.control, *peers.values()]]
+        event, _ = self._source(eid)
+        aggregate = Evidence(self._flow.control).require_consistent()[eid]
+        results, receipts = {}, []
+        for name in self.consumers:
+            control = peers[name]
+            sub = self.subscribe(control)
+            _, key, status = sub._read(eid)
+            facts = Evidence(control)
+            inventory = facts.require_consistent()
+            if inventory.get(key, "unstarted") != status:
+                raise Isolated("progress disagrees with the independent history")
+            results[name] = status
+            if status == "delivered":
+                intent = facts.accepted[key]
+                if intent.event != event or intent != sub.lookup(eid):
+                    raise Isolated("missing or different credit")
+                receipts.append([name.hex(), sha256(intent.encode()).hexdigest()])
+
+        summary = None
+        if len(receipts) == len(self._members):
+            body = pack([self._digest.hex(), eid.hex(), receipts])
+            summary = b"C21"+sha256(body).digest()
+        if aggregate != "new":
+            attempt = self._flow.attempt(eid)
+            if summary is None or not attempt or attempt.intent != Intent(
+                    self._flow.key(eid), event, (), summary):
+                raise Isolated("aggregate dispatch lacks matching subscriber confirmations")
+        for c, tip in tips:
+            c.check()
+            if c.current()[1] != tip:
+                raise InFlight("control changed during reconciliation")
+        return results, aggregate, summary
+
+    def report(self, eid, controls):
+        """Read-only. Reconcile all subscriber evidence and the aggregate before returning."""
+        return self._proof(eid, controls)[0]
+
+    def audit(self, eid, controls):
+        return self._proof(eid, controls)[1]
+
+    def confirm(self, eid, controls, ms):
+        """Publish a summary after all subscribers confirmed. Never replay a pending send."""
+        _, aggregate, summary = self._proof(eid, controls)
+        if aggregate == "delivered":
+            return True
+        if summary is None or aggregate == "pending":
+            raise Pending(eid)
+        return self._flow.deliver(eid, ms, result=summary) is not None
+
+    def attempt(self, eid):
+        return self._flow.attempt(eid)
+
+    def retire(self, eid, controls, nonce, ms):
+        """Fence an unconfirmed aggregate attempt before authorizing another one."""
+        _, aggregate, summary = self._proof(eid, controls)
+        if summary is None or aggregate != "pending" or self.attempt(eid).nonce != nonce:
+            raise Isolated("wrong aggregate attempt")
+        handle = self._flow.box.claim(eid, ms)
+        if handle is None:
+            raise InFlight("aggregate still leased")
+        if self._flow.retire(handle, nonce) is None:
+            self._flow.box.nack(handle)
+            return False
+        return True
+
 
 @dataclass(frozen=True)
 class Delivery:
