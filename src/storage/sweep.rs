@@ -5,6 +5,7 @@ use crate::protocol::MAX_KEY;
 pub(super) fn entry<'a>(key: &'a [u8], raw: &[u8]) -> Result<(&'a [u8], u64)> {
     match key {
         [2, _, _, name @ ..] if name.len() <= MAX_KEY => {
+            protection::check_value(name, raw)?;
             Ok((name, Record::decode(raw.to_vec())?.expires))
         }
         [3, _, _, hi, lo, body @ ..] => {
@@ -63,6 +64,9 @@ impl Store {
                     start.push(0);
                     if kind == 2 && object::is_collection(Some(&raw)) {
                         let name = &key[3..];
+                        if protection::reserved(name) {
+                            return Err(Error::Corrupt);
+                        }
                         let bytes = view
                             .get(object::header_key(slot, name))
                             .await

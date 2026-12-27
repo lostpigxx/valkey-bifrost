@@ -42,19 +42,10 @@ pub(super) fn admit(req: &Request) -> Result<()> {
             if !op.terms.iter().any(|t| reserved(&t.name)) {
                 return Ok(());
             }
-            let ns = namespace(&req.key)?;
-            let last = op.terms.last().ok_or(Error::Protected)?;
-            if id.is_none()
-                || op.form != CompareForm::ApplyVersioned
-                || last.name.strip_prefix(ns) != Some(MARKER)
-                || !op
-                    .terms
-                    .iter()
-                    .all(|t| t.name.starts_with(ns) && t.name.len() > ns.len())
-            {
+            if id.is_none() {
                 return Err(Error::Protected);
             }
-            return proposed(op).map(|_| ());
+            return guarded(&req.key, op);
         }
         Operation::MSet(map) => map.keys().any(|k| reserved(k)),
         Operation::Keys(op, _) => match op {
@@ -70,6 +61,56 @@ pub(super) fn admit(req: &Request) -> Result<()> {
     };
     if extra || reserved(&req.key) {
         return Err(Error::Protected);
+    }
+    Ok(())
+}
+
+fn guarded(key: &[u8], op: &Compare) -> Result<()> {
+    let ns = namespace(key)?;
+    let last = op.terms.last().ok_or(Error::Protected)?;
+    if op.form != CompareForm::ApplyVersioned
+        || last.name.strip_prefix(ns) != Some(MARKER)
+        || !op
+            .terms
+            .iter()
+            .all(|t| t.name.starts_with(ns) && t.name.len() > ns.len())
+    {
+        return Err(Error::Protected);
+    }
+    proposed(op).map(|_| ())
+}
+
+pub(super) fn marker_name(name: &[u8]) -> Result<Vec<u8>> {
+    let prefix = namespace(name).map_err(|_| Error::Corrupt)?;
+    Ok([prefix, MARKER].concat())
+}
+
+// Validate on the maintenance path as well. An invalid TTL on a protected
+// marker must never turn into a request to erase its identity during sweep.
+pub(super) fn check_value(name: &[u8], raw: &[u8]) -> Result<()> {
+    if reserved(name) && marker_name(name)? == name {
+        stored(raw)?;
+    }
+    Ok(())
+}
+
+pub(super) fn check_receipt(
+    name: &[u8],
+    op: &Compare,
+    current: &[u8],
+    success: bool,
+) -> Result<()> {
+    guarded(name, op).map_err(|_| Error::Corrupt)?;
+    let observed = stored(current)?;
+    if success {
+        let committed = proposed(op).map_err(|_| Error::Corrupt)?;
+        if committed.dataset != observed.dataset
+            || committed.generation > observed.generation
+            || committed.revision > observed.revision
+            || (committed.revision == observed.revision && committed != observed)
+        {
+            return Err(Error::Corrupt);
+        }
     }
     Ok(())
 }
@@ -185,6 +226,24 @@ mod tests {
             assert!(reserved(key));
             assert_eq!(namespace(key), Err(Error::Protected));
         }
+    }
+
+    #[test]
+    fn maintenance_cannot_treat_a_marker_as_an_expired_business_value() {
+        let marker = b"{bfq20:00}:dataset18";
+        let key = data_key(key_slot(marker), marker);
+        let mut record = Record {
+            expires: 0,
+            value: stamp(1, 0),
+        };
+        assert_eq!(
+            sweep::entry(&key, &record.encode()),
+            Ok((marker.as_slice(), 0))
+        );
+        record.expires = 1;
+        assert_eq!(sweep::entry(&key, &record.encode()), Err(Error::Corrupt));
+        let lease = data_key(key_slot(marker), b"{bfq20:00}:lease:ff");
+        assert_eq!(sweep::entry(&lease, &record.encode()).unwrap().1, 1);
     }
 
     #[tokio::test]

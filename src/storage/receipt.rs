@@ -149,6 +149,18 @@ fn decode(raw: &[u8]) -> Result<(Binding<'_>, Reply)> {
     Ok((binding, Reply::Number(result)))
 }
 
+pub(super) fn validate_protected(raw: &[u8], name: &[u8], current: &[u8]) -> Result<()> {
+    let (Binding::Compare(op), Reply::Array(response)) = decode(raw)? else {
+        return Err(Error::Corrupt);
+    };
+    protection::check_receipt(
+        name,
+        &op,
+        current,
+        response.first() == Some(&Reply::Number(1)),
+    )
+}
+
 pub(super) fn validate(raw: &[u8], slot: u16, name: &[u8]) -> Result<()> {
     match decode(raw)?.0 {
         Binding::Compare(op) if op.terms[0].name != name || key_slot(name) != slot => {

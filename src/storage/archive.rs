@@ -5,6 +5,7 @@ use super::*;
 use crate::protocol::key_slot;
 use std::collections::BTreeMap;
 
+const PROTECTED: &[u8; 8] = b"BFRST009";
 const LEGACY: &[u8; 8] = b"BFRST001";
 const VERSIONED: &[u8; 8] = b"BFRST008";
 const CONDITIONS: &[u8; 8] = b"BFRST007";
@@ -34,6 +35,13 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 
 impl Archive {
     fn magic(&self) -> &'static [u8; 8] {
+        if self
+            .rows
+            .keys()
+            .any(|k| matches!(k.as_slice(), [2, _, _, name @ ..] if protection::reserved(name)))
+        {
+            return PROTECTED;
+        }
         if self
             .rows
             .iter()
@@ -285,6 +293,18 @@ impl Archive {
             };
             if name.len() > crate::protocol::MAX_KEY || key_slot(name) != slot {
                 return Err(Error::Corrupt);
+            }
+            if protection::reserved(name) {
+                let marker = protection::marker_name(name)?;
+                let current = self
+                    .rows
+                    .get(&data_key(slot, &marker))
+                    .ok_or(Error::Corrupt)?;
+                match kind {
+                    2 if !object::is_collection(Some(raw)) => {}
+                    3 => receipt::validate_protected(raw, name, current)?,
+                    _ => return Err(Error::Corrupt),
+                }
             }
             let root = self.rows.get(&slot_key(slot)).ok_or(Error::Corrupt)?;
             // Legacy data may inherit a v1 revision even after another stripe
