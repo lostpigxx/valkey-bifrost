@@ -178,3 +178,64 @@ class Dynamic:
 
     def pending(self, *, page_size=32):
         yield from self.queue.outbox.pending(page_size=page_size)
+
+    def _current(self):
+        chain, events, facts = _replay(self._flow)
+        if chain.head != self._active.token:
+            raise Isolated("stale membership plan")
+        return chain, events, facts
+
+    def status(self, control):
+        chain, _, _ = _replay(self._flow)
+        row = _identity(control)
+        status = chain.status(row)
+        flow = Relay(control)
+        if status == "absent":
+            if flow.queue.lookup(_ROSTER) is None:
+                if _ROSTER in Evidence(control).completions:
+                    raise Isolated("missing join record")
+                return status
+            _verify(flow, _join(chain,row))
+            return "joining"
+        _verify(flow, _registration(chain,row))
+        return status
+
+    def add(self, control):
+        chain, _, _ = self._current()
+        row = _identity(control)
+        status = chain.status(row)
+        if status == "active":
+            _verify(Relay(control), _registration(chain,row))
+            return self
+        if status != "absent":
+            raise Isolated("never reassign a previous dataset")
+        record = chain.propose([*self._active.members.values(),row])
+        proposed = chain.observe(record)
+        # This reservation is local and permanent. Losing the producer CAS
+        # grants no deliveries. A later explicit plan can reuse the same join.
+        peer = Relay(control)
+        registration = _join(chain,row)
+        if peer.queue.lookup(_ROSTER) is None:
+            state, _ = control.check(peer.generation)
+            if any(marker(s["stamp"]).revision != state["generation"]-1 for s in state["sides"]):
+                raise Isolated("use a fresh subscription")
+            _append(peer.queue, registration)
+        _verify(peer,registration)
+        return self._activate(proposed)
+
+    def _activate(self, proposed):
+        _install(self._flow, proposed.record, self._active.token, proposed.token)
+        fresh = Dynamic(self._flow.control)
+        if fresh._active.token != proposed.token:
+            raise InFlight("read the current producer history")
+        return fresh
+
+
+def _join(chain, row):
+    return _record(_ROSTER, pack(["J24",chain.producer,row]))
+
+
+def _registration(chain,row):
+    if chain.joined[row[4]] == 1:
+        return _record(_ROSTER, _manifest(chain.producer,list(chain.versions[0].members.values())))
+    return _join(chain,row)
