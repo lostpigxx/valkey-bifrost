@@ -82,5 +82,5 @@ def check(producer, controls):
         if c.current()[1] != tip:
             raise InFlight("unstable reconciliation")
     report = dict(producer=chain.producer, version=stream.version, head=chain.head.hex(),
-                  members=members, history=history, tips=tips)
+                  members=members, history=history, frontier=dict(zip([chain.producer[4], *peers], tips)))
     return dict(report, digest=sha256(pack(report)).hexdigest())
