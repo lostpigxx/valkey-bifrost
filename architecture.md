@@ -4,7 +4,7 @@
 
 假设客户端通过节点 A 把计数器 `{demo}counter` 设为 41，随后运维方把这个键所在的槽交给节点 B。B 能从共享存储读到 41，下一次递增返回 42。即使 A 的缓存里还有 41，交接完成后发到 A 的新请求也不能再通过它读写这个槽。这个例子串起三个设计问题，分别是**数据放在哪里、谁有权访问、何时可以确认成功**。
 
-> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md) 和 [Phase 17](phase17.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
+> 本文沿用 Phase 2 的读写时序，补充后续命令和运维路径。完整协议、复现方法和验收限制见 [Phase 3](phase3.md)、[Phase 4](phase4.md)、[Phase 5](phase5.md)、[Phase 6](phase6.md)、[Phase 7](phase7.md)、[Phase 8](phase8.md)、[Phase 9](phase9.md)、[Phase 10](phase10.md)、[Phase 11](phase11.md)、[Phase 12](phase12.md)、[Phase 13](phase13.md)、[Phase 14](phase14.md)、[Phase 15](phase15.md)、[Phase 16](phase16.md)、[Phase 17](phase17.md) 和 [Phase 18](phase18.md)。未合入的实验与长期设想集中在文末。另见[初版架构与工程开发规范](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md)、[可行性评审](feasibility.md)和[四命令验收规范](design.md)。
 
 [设计取舍](#设计取舍) · [系统架构](#系统架构) · [命令契约](#命令契约) · [请求生命周期](#请求生命周期) · [数据模型](#数据模型) · [写入与合批](#写入与合批) · [读取与缓存](#读取与缓存) · [槽位交接](#槽位交接) · [故障与运维](#故障与运维) · [性能证据](#性能证据) · [演进方向](#演进方向)
 
@@ -252,6 +252,8 @@ HGET 和 SISMEMBER 每次先用新快照检查授权、版本与期限，按含�
 
 P17 另行处理故障遗留的普通悲观锁。Region 回滚扫描不一定能清除驻留内存的悲观次级锁。只有事务状态查询已明确回滚时，[事务客户端](vendor/tikv-client/src/transaction/lock.rs) 才会对该锁调用 PessimisticRollback，绑定原事务开始版本、编码键和锁的 for_update_ts 上界，未提供上界时用本次解析取得的 PD 时间戳。单键回滚不标记整个 Region 为已清理。保留同一事务的 Region 回滚，清理尚未逐一遇到的持久化次级锁。仍活跃的事务保留心跳和预写校验。单独的超时、主键缺失或回执缺失均不足以作此判定。
 
+P18 补充了连续遗留锁的情况。一次恢复可能依次碰到条带、数据、版本、槽根和头部的锁。仅在加锁过程中确认原事务已回滚且向 TiKV 成功执行单键悲观回滚后，当前事务才在后续批次设置 `wait_timeout = -1`，让 TiKV 直接报告冲突。客户端仍须逐个核实锁状态，遇到活跃持有者按原规则退避。该标记不跨事务传递，不改变读路径、请求期限、预写检查或提交确认。见[六把独立遗留锁和活跃持有者回归](tests/locked.rs)。
+
 ### 先封闭批次，再申请快照
 
 [Reads](src/reads.rs) 将最多 16 个已登记的请求合成一组，最多 8 组并行获取快照与首批数据。取得名额后固定成员并将键去重，随后才向 PD 申请读取时间戳。后到的读进入新组。如果允许新读加入已取时间戳的批次，它就可能在写入确认后仍读到写前快照。
@@ -395,6 +397,22 @@ sequenceDiagram
 
 目标提交后，源端还要复核回执内容才能写 delivered。中间状态可见，没有跨槽事务。客户端失去确认后优先读取永久记录。SQLite 目标在自己的事务中实现同样的互斥。升级仅新增应用键名，沿用 v8 与现有服务端命令。恢复时先停止两端写流，按 [双端核对流程](phase17.md#投递与恢复) 检查各自快照和独立留存的完成证据。
 
+### 数据集与恢复隔离
+
+[P18](phase18.md) 在 P17 的两个专属命名空间上增加独立持久化的控制库。源、目标各有一条身份记录，包含 dataset、generation、revision 和随机 nonce。普通槽交接改变 owner/epoch，保留业务身份。重新导入、SQLite 文件替换或实例接管需要对位置及进度重新核对。此处的 generation 表示投递流的恢复代次，与服务端令牌中的存储恢复标识分别校验。
+
+| 步骤 | 持久化内容 | 中断时可依赖的事实 |
+|---|---|---|
+| 准备 | 控制库保存预期前驱、随机后继、操作标签与业务证据 | 丢失请求不能据此推断失败 |
+| 发出 | SDK 先持久化本地请求，再把请求 ID 和完整键序列绑定到本次登记 | 可以只查原回执 |
+| 提交 | Bifrost 的 APPLYV 把版本条件和新标记追加到业务写集合，SQLite 在同一写事务内推进标记 | 精确后继与业务同生效 |
+| 结算 | 核对远端事实，在控制库确认结果 | 未结算时阻止下一笔登记 |
+| 切换 | 冻结新登记，对两个实际位置和进度生成计划，再逐端条件推进代次 | 只有两端及独立历史匹配才能重新开放 |
+
+[控制库](clients/python/bifrost_control.py) 用 SQLite 写事务决定登记和切换顺序。远端调用不持有该事务。旧请求和切换操作对同一个进度键做条件更新。如果原请求先提交，切换必须保留它的结果。如果切换先提交，旧帧的条件会失效。两条分支使用不同的后继标记，切换中断后可据此重建先后关系。仅靠旧备份中的计数无法提供这种独立证据。
+
+[独立证据](clients/python/bifrost_evidence.py) 保存实际提交的业务意图、消费和封存事实，按事件核对各自的持久记录。控制库自身须单独保管，校验码与摘要只用于发现损坏。此协议要求可信写者、共享的单一控制库和独占的业务命名空间。无法强制关闭不遵守协议的原始写者或隔离另一份仍在运行的物理副本。
+
 ### 部署与恢复
 
 1. 使用独立的 TiKV TxnKV 数据范围，所有计算节点和工具采用相同的键编码。当前前缀没有内置租户或集群 ID，不能让无关应用共享这些键。项目验证环境使用本机明文连接。
@@ -452,4 +470,5 @@ sequenceDiagram
 | Set、转移幂等和集合运算原子性 | [验收记录](phase6.md) · [完整回归](tests/phase6.sh) |
 | ZSet、双索引、浮点回执与完整性检查 | [验收记录](phase7.md) · [完整回归](tests/phase7.sh) |
 | List、队列守恒、结果状态和混合恢复 | [验收记录](phase8.md) · [完整回归](tests/phase8.sh) |
+| 恢复代次与旧请求隔离 | [验收记录](phase18.md) · [本地回归](tests/phase18.sh) |
 | 本地构建与结果复现 | [启动与验收](README.md) · [早期基线](performance-baseline.md) · [五项优化](performance.md) · [跨键合批](cross-performance.md) · [跨区实验](experiments/regions/README.md) |

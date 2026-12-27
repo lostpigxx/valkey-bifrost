@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md) 与 [Phase 17 跨槽投递](phase17.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md)、[Phase 17 跨槽投递](phase17.md) 与 [Phase 18 故障恢复](phase18.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -50,6 +50,9 @@
 | P17.3～P17.5 跨槽投递 | 先登记再发送，旧尝试封存后才允许再派发，ACK 必须有目标证据 | [Cluster](tests/p17_cluster.py)、[进程中断](tests/p17_crash.py) |
 | P17.6～P17.7 外部消费与恢复 | SQLite 独立事务、双端快照与只读差异检查 | [SQLite](tests/p17_sqlite.py)、[恢复](tests/p17_restore.py) |
 | P17.8～P17.9 故障验收 | 独立状态模型、目标事务线性化、跨槽状态核对和三副本 | [本地入口](tests/phase17.sh) |
+| P18.0～P18.3 身份与隔离 | 独立登记，进度与业务同事务，旧命令不得越过代次 | [身份](tests/p18_identity.py)、[旧请求](tests/p18_guard.py) |
+| P18.4～P18.6 证据与接管 | 只读检查、按原回执结算、显式条件切换、恢复可续接 | [证据](tests/p18_evidence.py)、[接管](tests/p18_admin.py) |
+| P18.7～P18.9 恢复验收 | 双集群、独立备份、进程死亡、并发历史与三副本 | [恢复](tests/p18_restore.py)、[本地入口](tests/phase18.sh) |
 
 ## 历史原型范围
 

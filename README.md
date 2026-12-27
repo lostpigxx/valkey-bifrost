@@ -2,7 +2,7 @@
 
 一个验证 Valkey 9.1 与 TiKV 存算分离的 Rust 模块。支持 String、Hash、Set、ZSet、List、请求结果查询、[同槽键空间操作](#同槽键空间操作)和[同槽 MGET/MSET](phase3.md#p34-同槽-mget-与-mset)。默认用 TiKV 悲观事务持久化数据，支持临时内存后端、可选的版本校验缓存和手动槽位交接。
 
-**[项目架构与设计思想](architecture.md)** · [Phase 17 跨槽投递与收件箱](phase17.md) · [Phase 16 业务事务与发件箱](phase16.md) · [Phase 15 租约队列](phase15.md) · [Phase 14 Python 客户端](phase14.md) · [Phase 13 混合事务](phase13.md) · [Phase 12 条件续期](phase12.md) · [Phase 11 多类型快照](phase11.md) · [Phase 10 条件写](phase10.md) · [Phase 9 同槽键空间](phase9.md) · [Phase 8 列表与队列](phase8.md) · [Phase 7 有序集合](phase7.md) · [Phase 6 Set 与同槽事务](phase6.md) · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
+**[项目架构与设计思想](architecture.md)** · [Phase 18 恢复与接管](phase18.md) · [Phase 17 跨槽投递与收件箱](phase17.md) · [Phase 16 业务事务与发件箱](phase16.md) · [Phase 15 租约队列](phase15.md) · [Phase 14 Python 客户端](phase14.md) · [Phase 13 混合事务](phase13.md) · [Phase 12 条件续期](phase12.md) · [Phase 11 多类型快照](phase11.md) · [Phase 10 条件写](phase10.md) · [Phase 9 同槽键空间](phase9.md) · [Phase 8 列表与队列](phase8.md) · [Phase 7 有序集合](phase7.md) · [Phase 6 Set 与同槽事务](phase6.md) · [Phase 5 多类型与 Hash](phase5.md) · [Phase 4 故障与一致性](phase4.md) · [Phase 3 协议与验收](phase3.md) · [原型设计](design.md) · [初版架构蓝图](https://github.com/lostpigxx/valkey-bifrost/blob/978ac7183d8c7d7e4d0999c7369afaaf594e8d6c/design.md) · [可行性评审](feasibility.md)
 
 **升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。从 Phase 4 及以前升级时确认 `04` 和 `05` 前缀空闲。Phase 6 复用 Phase 5 的集合布局，并新增 Set 标记、头部和转移结果。升级到 Phase 7 前还要确认 `06` 前缀空闲，用于有序集合的分数索引。升级到 Phase 8 前确认 `07` 前缀空闲，用于 List 元素。Phase 9 复用 01～07，新增整键回执和归档 v6，先统一升级模块和工具。Phase 10 需要独占 `08` 前缀保存本地键版本和恢复代次。Phase 12、13 沿用 v7 并引入新的条件动作，读写端需同时升级。Phase 16 新增 APPLYV、版本回执与归档 v8。排空旧租约并核对未决日志，更新全部模块、工具和 SDK。旧版无法识别新记录，禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。Phase 17 沿用 v8，更新模块和工具以启用残留悲观锁的恢复修复。投递前阅读[队列与目标的绑定要求](phase17.md#接入前)。
 
@@ -134,6 +134,49 @@ PY
 ```
 
 接管在途事件时使用 [恢复流程](phase17.md#投递与恢复)。`UNKNOWN`、断连和 `MISSING` 均不能证明失败。保持来源、消费者、目标和队列名称稳定，禁止在同一条流混用手动 ACK 和 Worker。使用 [SQLiteInbox](clients/python/bifrost_sqlite.py) 时积分和去重记录同写外部 SQLite，源端仍独立确认。
+
+## 受保护的投递与接管
+
+[P18](phase18.md) 适用于两个专属的空命名空间。启用前重新构建并统一更新模块、`bifrost-ctl` 和客户端，以包含连续遗留锁的恢复修复。每次写入都会把身份和进度标记放在业务事务内。另用一个独立的本机 SQLite 控制库记录准备、结果和切换步骤。普通重启保持代次，回退、未决写入和目标错接会阻止继续派发。保留原 P17 接口及服务端 v8 格式。P18 源端最多 `len(changes)+2*len(events)<=5`，目标端最多 9 个业务键。
+
+示例使用本机 16379 端口、两个新队列和独立的客户端日志。将以下 JSON 保存到空目录下的 `flow.json`。应用名均为十六进制字节串，文件路径相对配置文件解析。生产环境必须单独保管控制库，不能与任一业务库一起恢复到旧时间点。
+
+```json
+{
+  "control": "authority.sqlite",
+  "origin": "73746f7265",
+  "consumer": "637265646974",
+  "source": {"port": 16379, "name": "6f72646572733138", "journal": "source.sqlite"},
+  "target": {"port": 16379, "name": "706f696e74733138", "journal": "target.sqlite"}
+}
+```
+
+从仓库根目录执行，按实际位置填写配置路径。首次登记只执行一次。
+
+```sh
+python3 clients/python/bifrost_admin.py flow.json enroll
+python3 clients/python/bifrost_admin.py flow.json status
+PYTHONPATH=clients/python python3 - <<'PY'
+from bifrost_admin import connect
+from bifrost_guard import Relay
+from bifrost_business import Adjust, Event
+
+w = Relay(connect("flow.json"))
+q, job = w.queue, b"order-18"
+if q.lookup(job) is None and q.enqueue(job, b"invoice"):
+    lease = q.claim(job, 60000)
+    if lease:
+        q.complete(lease, operation_id=job, result=b"paid",
+                   changes=[Adjust(b"orders", 1)], events=[Event(b"paid", job)])
+eid = w.box.event_id(job, 0)
+if w.audit(eid) == "new":
+    w.deliver(eid, 60000, changes=[Adjust(b"score", 10)], result=b"credited")
+print(w.audit(eid))
+PY
+python3 clients/python/bifrost_admin.py flow.json audit
+```
+
+重复运行 Python 段应显示 `delivered`，积分保持 10。SQLite 目标可以用 `{"sqlite":"consumer.sqlite","name":"706f696e74733138"}` 替换整个 target 配置，须在登记前决定。所有生产和投递操作均通过同一控制库及 Relay 创建的队列完成。禁止混用未受保护客户端。遇到未决、证据缺口或切换实例，按 [恢复手册](phase18.md#恢复手册) 先停流并查询。
 
 ## 同槽键空间操作
 
@@ -363,6 +406,7 @@ bash tests/phase10.sh
 bash tests/conditional.sh
 bash tests/phase16.sh
 bash tests/phase17.sh
+bash tests/phase18.sh
 ```
 
 [Phase 3](phase3.md) 的入口重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。单独运行的 `tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。
@@ -386,6 +430,8 @@ bash tests/phase17.sh
 [Phase 17](phase17.md) 的 `bash tests/phase17.sh` 覆盖跨槽投递、事务收件箱、进程中断、独立恢复、状态模型、并发历史和三副本故障。测试使用本地临时实例，不需要配置线上端点。
 
 维护工具在检查、导出、比对、导入空库检查和过期清理时核对 PD 全局 GC 安全点。遇到 `ERR snapshot expired at PD GC safe point` 时丢弃过期扫描结果，用新快照重新核对。清理可能已提交前面的删除。导入遇到 UNKNOWN 或断连须先核实目标状态和原事务结果。
+
+[Phase 18](phase18.md) 的 `bash tests/phase18.sh` 验证身份、切换代次、证据、未决请求、进程中断、独立备份、并发与三副本恢复。
 
 ## 分项复现
 
