@@ -1,0 +1,249 @@
+"""Single-host recovery authority. Keep this database outside both restore domains."""
+from contextlib import closing, contextmanager
+from hashlib import sha256
+from pathlib import Path
+import json
+import secrets
+import sqlite3
+
+from bifrost_dataset import Isolated, InFlight, Stamp, Site, SQLiteSite
+from bifrost_inbox import name
+from bifrost_sqlite import SQLiteInbox
+
+
+def pack(value):
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode("ascii")
+
+
+def marker(raw):
+    return None if raw is None else Stamp.parse(bytes.fromhex(raw))
+
+
+def digest(index, parent, data):
+    return sha256(index.to_bytes(8, "big")+parent+data).digest()
+
+
+class Ledger:
+    """Each committed state has an ordinal, parent, payload checksum and separate tip."""
+
+    def __init__(self, path):
+        self.path = Path(path).absolute()
+
+    def _open(self):
+        db = sqlite3.connect(self.path.as_uri()+"?mode=rw", uri=True, timeout=15)
+        db.execute("PRAGMA synchronous=FULL")
+        if db.execute("PRAGMA journal_mode").fetchone()[0] in ("memory", "off"):
+            db.close()
+            raise Isolated("persistent control journal required")
+        return db
+
+    def create(self, state):
+        self.path.touch(mode=0o600, exist_ok=False)
+        with closing(self._open()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("CREATE TABLE history(n INTEGER PRIMARY KEY, prev BLOB, data BLOB, hash BLOB)")
+            db.execute("CREATE TABLE tip(k INTEGER PRIMARY KEY CHECK(k=1), n INTEGER, hash BLOB)")
+            self._append(db, 0, bytes(32), pack(state))
+
+    @staticmethod
+    def _append(db, index, parent, data):
+        link = digest(index, parent, data)
+        db.execute("INSERT INTO history VALUES(?,?,?,?)", (index, parent, data, link))
+        db.execute("INSERT OR REPLACE INTO tip VALUES(1,?,?)", (index, link))
+
+    @staticmethod
+    def _last(db):
+        row = db.execute("SELECT n,prev,data,hash FROM history ORDER BY n DESC LIMIT 1").fetchone()
+        if row is None:
+            raise Isolated("empty control history")
+        n, prev, data, link = row
+        if (digest(n, prev, data) != link
+                or db.execute("SELECT n,hash FROM tip").fetchall() != [(n, link)]):
+            raise Isolated("broken control tip")
+        return n, data, link
+
+    def history(self):
+        with closing(self._open()) as db, db:
+            db.execute("BEGIN")
+            end, _, head = self._last(db)
+            parent = bytes(32)
+            for i, (n, prev, data, link) in enumerate(db.execute("SELECT * FROM history ORDER BY n")):
+                if n != i or parent != prev or digest(n, prev, data) != link:
+                    raise Isolated("broken control history")
+                parent = link
+                yield json.loads(data)
+            if parent != head or end != i:
+                raise Isolated("truncated control history")
+
+    @contextmanager
+    def edit(self):
+        with closing(self._open()) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            n, raw, head = self._last(db)
+            state = json.loads(raw)
+            yield state
+            data = pack(state)
+            if data != raw:
+                self._append(db, n+1, head, data)
+
+    def snapshot(self):
+        with closing(self._open()) as db, db:
+            db.execute("BEGIN")
+            _, raw, head = self._last(db)
+            return json.loads(raw), head.hex()
+
+
+def _side(stamp, view):
+    return dict(stamp=stamp.encode().hex(), at=view.location, pending=None)
+
+
+class Control:
+    """One independent authority per route. No I/O to a peer inside a ledger transaction."""
+
+    def __init__(self, path, source_queue, destination, *, source, consumer):
+        self.log = Ledger(path)
+        target = SQLiteSite(destination) if isinstance(destination, SQLiteInbox) else Site(destination)
+        self.sites = (Site(source_queue), target)
+        self.source, self.consumer = source, consumer
+        self.route = [name(source).decode(), name(consumer).decode(), *(s.name.hex() for s in self.sites)]
+        files = [self.log.path, source_queue.client.path,
+                 destination.path if isinstance(target, SQLiteSite) else destination.client.path]
+        if len(set(p.resolve() for p in files)) != len(files):
+            raise ValueError("independent storage and client journals required")
+        if self.log.path.exists():
+            for state in self.log.history():
+                self._route(state)
+
+    def _route(self, state):
+        if state["route"] != self.route:
+            raise Isolated("different route")
+
+    def current(self):
+        state, tip = self.log.snapshot()
+        self._route(state)
+        return state, tip
+
+    def provision(self):
+        """Explicit offline creation only. Never adopt populated or unknown storage."""
+        if self.sites[0].name == self.sites[1].name:
+            raise ValueError("use distinct source and target queue names")
+        views = [site.read() for site in self.sites]
+        if any(v.stamp is not None or not s.empty() for s, v in zip(self.sites, views)):
+            raise Isolated("not an empty namespace")
+        plan = secrets.token_hex(16)
+        sides = [_side(Stamp.fresh(), v) for v in views]
+        self.log.create(dict(route=self.route, mode="enrolling", generation=1, sides=sides,
+                             plan=plan, event=["enroll"]))
+        self.resume(plan)
+        return plan
+
+    def check(self, generation=None):
+        state, tip = self.current()
+        if state["mode"] != "active" or generation not in (None, state["generation"]):
+            raise Isolated("inactive or old generation")
+        views = []
+        for site, side in zip(self.sites, state["sides"]):
+            if side["pending"] is not None:
+                raise InFlight("unsettled operation")
+            views.append(site.read().require(marker(side["stamp"]), side["at"]))
+        if self.current()[1] != tip:
+            raise InFlight("route changed during inspection")
+        return state, views
+
+    def freeze(self):
+        """Stop admissions. A previously sent write may still arrive at a peer."""
+        with self.log.edit() as state:
+            self._route(state)
+            if state["mode"] == "frozen":
+                return
+            if state["mode"] != "active":
+                raise Isolated("finish the current plan")
+            state.update(mode="frozen", event=["freeze"])
+
+    @staticmethod
+    def _choices(side):
+        options = [side["stamp"]]
+        if side["pending"]:
+            options.append(side["pending"]["after"])
+        return options
+
+    def preview(self):
+        """Read-only. The approval binds two observations to the exact control tip."""
+        state, tip = self.current()
+        if state["mode"] != "frozen":
+            raise Isolated("freeze first")
+        bases = []
+        for site, side in zip(self.sites, state["sides"]):
+            view = site.read()
+            if view.stamp is None or view.stamp.encode().hex() not in self._choices(side):
+                raise Isolated("missing, foreign or rolled-back dataset")
+            bases.append([view.location, view.stamp.encode().hex()])
+        return dict(plan=sha256(pack([tip, bases])).hexdigest(), tip=tip, bases=bases,
+                    generation=state["generation"]+1)
+
+    def rotate(self, plan):
+        state, _ = self.current()
+        if state["plan"] == plan and state["mode"] in ("changing", "active"):
+            return self.resume(plan)
+        approved = self.preview()
+        if plan != approved["plan"]:
+            raise Isolated("stale approval")
+        with self.log.edit() as state:
+            self._route(state)
+            if state["mode"] != "frozen" or state["generation"]+1 != approved["generation"]:
+                raise Isolated("plan superseded")
+            for side, (at, observed) in zip(state["sides"], approved["bases"]):
+                choices = self._choices(side)
+                # A prepared business command can win the CAS just before the
+                # fence. Distinct successors preserve which branch actually won.
+                side["next"] = {raw: marker(raw).advance(rotate=True).encode().hex()
+                                for raw in choices[choices.index(observed):]}
+                side["to"] = at
+            state.update(mode="changing", plan=plan, event=["rotate", plan])
+        return self.resume(plan)
+
+    def resume(self, plan):
+        """Only conditional metadata transitions. Never resubmit a business command."""
+        for i, site in enumerate(self.sites):
+            state, _ = self.current()
+            if plan != state["plan"] or state["mode"] not in ("enrolling", "changing", "active"):
+                raise Isolated("wrong plan")
+            if state["mode"] == "active":
+                return self.check()[0]["generation"]
+            side = state["sides"][i]
+            initial = state["mode"] == "enrolling"
+            if not initial and "next" not in side:
+                continue
+            mapping = {None: side["stamp"]} if initial else side["next"]
+            at = side["at"] if initial else side["to"]
+            view = site.read()
+            if view.location != at:
+                raise Isolated("switched storage during recovery")
+            actual = view.stamp and view.stamp.encode().hex()
+            if actual in mapping:
+                if initial and not site.empty():
+                    raise Isolated("namespace became nonempty")
+                if not site.replace(view, marker(mapping[actual])):
+                    raise InFlight("marker race, inspect plan again")
+                actual = site.read().require(marker(mapping[actual]), at).stamp.encode().hex()
+            reverse = {v: k for k, v in mapping.items()}
+            if actual not in reverse:
+                raise Isolated("unexpected recovery branch")
+            if not initial:
+                with self.log.edit() as now:
+                    if now["plan"] != plan:
+                        raise Isolated("plan changed")
+                    if now["sides"][i] == side:
+                        won = reverse[actual] != side["stamp"]
+                        now["sides"][i] = _side(marker(actual), view)
+                        now["event"] = ["fenced", i, won, side["pending"]]
+        state, _ = self.current()
+        for site, side in zip(self.sites, state["sides"]):
+            site.read().require(marker(side["stamp"]), side["at"])
+        with self.log.edit() as now:
+            if now != state or now["plan"] != plan or now["mode"] not in ("enrolling", "changing"):
+                raise InFlight("recheck plan")
+            if now["mode"] == "changing":
+                now["generation"] += 1
+            now.update(mode="active", event=["activated", plan])
+            return now["generation"]
