@@ -11,6 +11,7 @@ from bifrost_dataset import InFlight, Isolated
 from bifrost_inbox import name, scan
 
 PAGE = 900_000
+LOADING = b"LOAD19"
 # Format, PD + restore IDs, stream, ordinal, digest, append nonce, page count.
 HEADER = struct.Struct(">4s16s32sQ32s16sB")
 
@@ -71,7 +72,8 @@ class Authority:
         return self.prefix+struct.pack(">QB", n, page)
 
     def exists(self):
-        return self._read(self.head)[0][0] is not None
+        value = self._read(self.head)[0][0]
+        return value is not None and not value.startswith(LOADING)
 
     def _entry(self, n, first=None):
         if first is None:
@@ -120,7 +122,7 @@ class Authority:
             parent = self._header(header)[1]
             yield state
 
-    def _append(self, token, n, parent, state):
+    def _append(self, token, n, parent, state, *, loading=b""):
         data = pack(state)
         link = digest(n, parent, data)
         count = (HEADER.size+64+len(data)+PAGE-1)//PAGE
@@ -130,7 +132,7 @@ class Authority:
         frame = header+parent+data
         frame += sha256(frame).digest()
         keys = [self._key(n, page) for page in range(count)]
-        terms = [(self.head, token, "SET", header)]
+        terms = [(self.head, token, "SET", loading+header)]
         for i, (key, (raw, version)) in enumerate(zip(keys, self._read(*keys), strict=True)):
             if raw is not None:
                 raise InFlight("occupied control ordinal")
@@ -141,6 +143,7 @@ class Authority:
         for term, version in zip(terms, answer.versions, strict=True):
             if _identity(term[0], (term[3], version)) != self.location:
                 raise Isolated("unexpected control grant")
+        return answer.versions[0]
 
     def create(self, state):
         value, token = self._read(self.head)[0]
