@@ -17,7 +17,13 @@ class Pause(Worker):
         raise InterruptedError()
 
 
-def check(folder):
+def legacy(src, dst, *, pause=False):
+    if pause:
+        return Pause(src, Inbox(dst), source=b"store", consumer=b"credit")
+    return make(src, dst)
+
+
+def check(folder, worker=legacy):
     assert PD
     with ExitStack() as stack:
         nodes = cluster_ports()
@@ -32,12 +38,12 @@ def check(folder):
         s = slot(dst)
         assert 0 <= slot(src) < 5461 <= s < 10923
         assert "owner=2 epoch=2" in ctl(PD, s, 1, 1, 2)
-        eid = publish(src)
-        d = src.outbox.claim(eid, 60000)
-        w = Pause(src, Inbox(dst), source=b"store", consumer=b"credit")
+        w = worker(src, dst, pause=True)
+        eid = publish(w.queue)
+        d = w.box.claim(eid, 60000)
         fails(InterruptedError, lambda: w.process(d, **OPTIONS))
         assert values(dst, b"score") == [b"10"] and not src.outbox.state(eid).delivered
-        w = make(src, dst)
+        w = worker(src, dst)
         old, new = b("CLUSTER", "MYID"), c("CLUSTER", "MYID")
         assert c("CLUSTER", "SETSLOT", s, "IMPORTING", old) == "OK"
         assert "owner=3 epoch=3" in ctl(PD, s, 2, 2, 3)
@@ -49,7 +55,7 @@ def check(folder):
         wait(lambda: b("BR.GET", dst.business_key(b"score")).startswith("-MOVED "))
         assert str(fails(ServerError, lambda: w.resume(d))).startswith("MOVED ")
         moved = Queue(Client(folder/"dst", port=nodes[2]), dst.name)
-        assert make(src, moved).resume(d).result == b"yes"
+        assert worker(src, moved).resume(d).result == b"yes"
         assert src.outbox.state(eid).delivered and values(moved, b"score") == [b"10"]
         print("Cluster cross-slot target handoff, FENCED/ASK/MOVED and safe confirmation passed")
 
