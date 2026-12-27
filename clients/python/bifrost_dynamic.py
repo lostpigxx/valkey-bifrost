@@ -230,6 +230,15 @@ class Dynamic:
             raise InFlight("read the current producer history")
         return fresh
 
+    def remove(self, control):
+        chain, _, _ = self._current()
+        row = _identity(control)
+        if chain.status(row) != "active":
+            raise Isolated("not an active subscription")
+        _verify(Relay(control), _registration(chain,row))
+        record = chain.propose(r for r in self._active.members.values() if r != row)
+        return self._activate(chain.observe(record))
+
 
 def _join(chain, row):
     return _record(_ROSTER, pack(["J24",chain.producer,row]))
