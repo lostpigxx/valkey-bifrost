@@ -74,7 +74,10 @@ class Site:
         self.key = queue.prefix+b"dataset18"
 
     def read(self):
-        raw, token = self.queue.client.read("BR.GETV", self.key)
+        return self.decode(self.queue.client.read("BR.GETV", self.key))
+
+    def decode(self, row):
+        raw, token = row
         Client._versions(Ticket(b"", self.key, b"", b""), 1, [token], 1)
         body = bytes.fromhex(token.decode("ascii"))
         if any(body[42:50]) or bool(body[50]) != (raw is not None):

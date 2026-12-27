@@ -68,26 +68,30 @@ class SQLiteInbox:
                        (self.namespace, key, value))
 
     def _transaction(self, intent, attempt, retire):
-        data = intent.encode()
-        identity = (self.namespace, intent.key.encode(), check_attempt(attempt))
         with closing(self._connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
-            existing = match(intent, self._lookup(db, intent.key))
-            if existing is not None:
-                return existing
-            row = db.execute("SELECT record FROM relay_retired WHERE ns=? AND k=? AND attempt=?",
-                             identity).fetchone()
-            if row is not None:
-                match(intent, decode(row[0], intent.key))
-                if not retire:
-                    raise Retired(intent.key)
-                return None
-            if retire:
-                db.execute("INSERT INTO relay_retired VALUES(?,?,?,?)", (*identity, data))
-                return None
-            self._apply(db, intent)
-            db.execute("INSERT INTO relay_inbox VALUES(?,?,?)", (*identity[:2], data))
-            return intent
+            return self._inside(db, intent, attempt, retire)
+
+    def _inside(self, db, intent, attempt, retire):
+        """Caller owns the same write transaction through commit."""
+        data = intent.encode()
+        identity = (self.namespace, intent.key.encode(), check_attempt(attempt))
+        existing = match(intent, self._lookup(db, intent.key))
+        if existing is not None:
+            return existing
+        row = db.execute("SELECT record FROM relay_retired WHERE ns=? AND k=? AND attempt=?",
+                         identity).fetchone()
+        if row is not None:
+            match(intent, decode(row[0], intent.key))
+            if not retire:
+                raise Retired(intent.key)
+            return None
+        if retire:
+            db.execute("INSERT INTO relay_retired VALUES(?,?,?,?)", (*identity, data))
+            return None
+        self._apply(db, intent)
+        db.execute("INSERT INTO relay_inbox VALUES(?,?,?)", (*identity[:2], data))
+        return intent
 
     def consume(self, intent, attempt):
         return self._transaction(intent, attempt, False)
