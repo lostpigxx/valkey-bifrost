@@ -17,7 +17,7 @@ from bifrost_recovery import inspect, resolve
 from bifrost_sqlite import SQLiteInbox
 
 
-def connect(config, *, create=False):
+def connect(config, *, create=False, ledger_factory=None):
     path = Path(config).absolute()
     cfg = json.loads(path.read_bytes())
 
@@ -36,7 +36,10 @@ def connect(config, *, create=False):
                         host=desc.get("host", "127.0.0.1"), port=desc["port"])
         return Queue(client, bytes.fromhex(desc["name"]))
 
-    control = file(cfg["control"], ["history", "tip"])
+    if ledger_factory is not None:
+        control = ledger_factory((path.parent/cfg["control"]).resolve())
+    else:
+        control = file(cfg["control"], ["history", "tip"])
     src = queue(cfg["source"])
     dst = cfg["target"]
     if "sqlite" in dst:
@@ -107,7 +110,7 @@ def command(c, op, args):
     raise ValueError("unknown recovery action")
 
 
-def main():
+def main(argv=None, *, ledger_factory=None):
     p = ArgumentParser(description=__doc__)
     p.add_argument("config")
     subs = p.add_subparsers(dest="op", required=True)
@@ -121,9 +124,9 @@ def main():
     ack = subs.add_parser("ack")
     ack.add_argument("event")
     ack.add_argument("token")
-    args = p.parse_args()
+    args = p.parse_args(argv)
     try:
-        c = connect(args.config, create=args.op == "enroll")
+        c = connect(args.config, create=args.op == "enroll", ledger_factory=ledger_factory)
         print(json.dumps(command(c, args.op, args), sort_keys=True))
     except Exception as exc:
         # Configuration and records may contain application data. Do not echo payloads.

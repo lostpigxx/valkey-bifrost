@@ -1,7 +1,9 @@
-"""Single-host recovery authority. Keep this database outside both restore domains."""
+"""Recovery authority. Keep this database outside both restore domains."""
 from contextlib import closing, contextmanager
 from hashlib import sha256
 from pathlib import Path
+from os import PathLike
+from typing import ContextManager, Iterator, Protocol
 import json
 import secrets
 import sqlite3
@@ -24,11 +26,30 @@ def digest(index, parent, data):
     return sha256(index.to_bytes(8, "big")+parent+data).digest()
 
 
+class ControlLog(Protocol):
+    """An edit either extends its exact snapshot or fails. Never retry its body."""
+
+    @property
+    def files(self) -> tuple[Path, ...]: ...
+    def exists(self) -> bool: ...
+    def create(self, state: dict) -> None: ...
+    def history(self) -> Iterator[dict]: ...
+    def edit(self) -> ContextManager[dict]: ...
+    def snapshot(self) -> tuple[dict, str]: ...
+
+
 class Ledger:
     """Each committed state has an ordinal, parent, payload checksum and separate tip."""
 
     def __init__(self, path):
         self.path = Path(path).absolute()
+
+    @property
+    def files(self):
+        return (self.path,)
+
+    def exists(self):
+        return self.path.exists()
 
     def _open(self):
         db = sqlite3.connect(self.path.as_uri()+"?mode=rw", uri=True, timeout=15)
@@ -102,19 +123,19 @@ class Control:
     """One independent authority per route. No I/O to a peer inside a ledger transaction."""
 
     def __init__(self, path, source_queue, destination, *, source, consumer):
-        self.log = Ledger(path)
+        self.log: ControlLog = Ledger(path) if isinstance(path, (PathLike, str)) else path
         target = SQLiteSite(destination) if isinstance(destination, SQLiteInbox) else Site(destination)
         self.sites = (Site(source_queue), target)
         self.source, self.consumer = source, consumer
         self.route = [name(source).decode(), name(consumer).decode(), *(s.name.hex() for s in self.sites)]
-        files = [self.log.path, source_queue.client.path,
+        files = [*self.log.files, source_queue.client.path,
                  destination.path if isinstance(target, SQLiteSite) else destination.client.path]
         existing = [p.stat() for p in files if p.exists()]
         if (len(set(p.resolve() for p in files)) != len(files)
                 or len({(s.st_dev, s.st_ino) for s in existing}) != len(existing)):
             raise ValueError("independent storage and client journals required")
         self._datasets = None
-        if self.log.path.exists():
+        if self.log.exists():
             for state in self.log.history():
                 self._route(state)
 
