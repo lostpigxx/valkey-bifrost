@@ -29,3 +29,37 @@
 [进程中断](tests/p22_crash.py) 在真实 SQLite 控制库上覆盖发布文件前、发布后、SQL 已写未提交、提交后及恢复提交前后共 6 个断点。每次强制终止子进程，重开后核对批准、精确历史、目录、可见行数和实际入账。提交前保留原布局，提交后保留新布局，后续切换后重查同一单仍只有 10 分。归档与恢复分别启动 8 个进程竞争同一项批准，均仅 1 个进程成功，另 7 个拒绝。
 
 [物理布局模型](tests/p22_model.py) 使用 2201～2204 四个固定种子，共 1,024 步。独立维护原始记录列表、分段数量和在线起点，逐步从零重算完整末端。每个种子均覆盖追加、重新打开、归档、恢复、归档回滚与恢复回滚，检查全部原始行、随机序号和当前状态。以上本地验证通过。
+
+## P22.5 跨阶段核验与本地验收
+
+[跨阶段测试](tests/p22_cross.py) 在内存与切分 TiKV 上分别运行，使用 P20 专属队列和 P21 的两个消费者，两个消费目标分别使用 Bifrost 与 SQLite。已有一个消费者完成时对三条控制流分别归档并切换，缺少任一订阅的归档段都不能汇总确认。补回原段后汇总成功，第二次归档并恢复后再查积分保持 10 与 25。原始删除命令仍被拒绝。每轮操作前后的 C19 业务控制快照和摘要逐字节相同。
+
+在仓库根目录按 [本地环境说明](README.md#正确性验收) 准备依赖，运行 [bash tests/phase22.sh](tests/phase22.sh)。首次合并运行时 CLI 损坏测试从保留有旧段的目录任取一个文件，可能破坏已经不再引用的段。工具正确核验了当时的活动文件，测试未得到预期的损坏拒绝。已改为从刚创建的独立镜像准确识别活动段。使用独立 Cargo 构建目录完整重跑上述入口，全部 8 个脚本通过，未使用 GitHub Actions。
+
+## 操作手册
+
+适用于 P18 的单机 SQLite 控制库，使用 Python 3.10+。P20 队列沿用原 `protected` 配置，P21 的生产者与每个订阅者分别使用自己的控制库与目录。P19 的 TiKV 控制库和配置不能直接传给本工具。启用前停流，保存当前独立可信备份，确认所有写入进程都使用新的 ArchiveLedger，另一台机器上不能再运行原控制库的副本。为归档和镜像分别准备私有持久目录，要求支持 POSIX 硬链接、同步文件及目录。建议镜像放在独立的持久设备上。
+
+以下命令在仓库根目录执行，`flow.json` 使用 [P18 示例](README.md#受保护的投递与接管) 的格式。归档和镜像参数相对于当前工作目录，配置中的控制库路径则相对于配置所在目录。管理命令沿用 [P18 操作](phase18.md#恢复手册)。
+
+```sh
+python3 clients/python/bifrost_archive.py flow.json cold admin status
+python3 clients/python/bifrost_archive.py flow.json cold admin audit
+python3 clients/python/bifrost_archive.py flow.json cold admin freeze
+python3 clients/python/bifrost_archive.py flow.json cold plan-collect 2
+python3 clients/python/bifrost_archive.py flow.json cold collect 2 "$APPROVAL"
+python3 clients/python/bifrost_archive.py flow.json cold verify
+python3 clients/python/bifrost_archive.py flow.json cold at 0
+python3 clients/python/bifrost_archive.py flow.json cold mirror second
+python3 clients/python/bifrost_archive.py flow.json second verify
+```
+
+1. 冻结前先按原协议查清未决请求。检查归档计划中的 `tip`、`count`、`start`、`stop`、`locations`，确认后把输出的 `approval` 作为上方 `APPROVAL`。数字 2 表示 SQLite 中保留最新两行。数量不足时拒绝无效计划。
+2. `verify` 离线核对整条控制历史和末端，`at N` 查看第 N 行的事件类型、模式和代次。SDK 的 `c.log.record(N)` 返回完整状态，包含敏感业务内容。核验时必须对照单独保留的可信末端，不能仅凭本机文件证明这是最新的一份控制库。`mirror` 只复制已有目录中当前引用的段，绝不创建第二份可写控制库。
+3. 继续运行时通过 `admin plan`、`admin apply "$PLAN"` 按 P18 规则切换代次，业务客户端使用 `from bifrost_archive import connect` 和 `Relay(connect("flow.json", "cold"))`。原版 P18 直接连接会拒绝已归档的库。冻结后可用 `from bifrost_transfer import checkpoint` 和 `checkpoint(c, path)` 生成完整 C19 快照，独立保留摘要。
+4. 需要恢复到普通 SQLite 布局时，在停流、无未决、已冻结的前提下执行 `plan-restore`，核对后用 `restore "$APPROVAL"`。维护操作不会自动开放业务。`restore` 只改变记录的存放位置，原目录中的旧文件会继续保留。恢复后再核对原末端、业务证据及待处理事件。
+5. 进程退出或命令回复丢失时先重开原库核对 `tip`、`layout`、`archived` 与 `retained`。SQLite 热日志需由常规可写连接恢复，离线只读核验若因此报错，请先使用归档管理入口的 `admin status` 打开原库。旧批准失效时重新对账、生成并审批计划。原段损坏时隔离现场，使用独立镜像目录重新核验同一控制库，确认一致后才可恢复。缺少完整段和可信摘要时保持停流。
+
+### 边界
+
+回收指已验证的记录移出在线表，空闲页可由 SQLite 重用。不会自动压缩数据库文件、删除归档段或删除业务证据。未自动回收的文件可能仍被独立备份引用，进程退出也可能遗留未发布的临时文件。备份或迁移时应一并保存一致的在线库和全部引用段。目录需由可信运维方管理，禁止并发替换或回退。未验证整机断电、文件系统失信、同时丢失所有镜像或控制库与可信检查点共同回退。

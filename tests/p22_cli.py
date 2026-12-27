@@ -68,7 +68,10 @@ if __name__ == "__main__":
             assert cli(path, archive, "mirror", backup) == expected
             assert cli(path, backup, "verify") == expected
         assert all(p.read_bytes() == data for p, data in contents.items())
-        segment = next(archive.glob("*.bf22"))
+        # Restoration deliberately retained the older archive. Damage only
+        # the current catalog entry, identified by the newly created mirror.
+        [mirrored] = backup.glob("*.bf22")
+        segment = archive/mirrored.name
         segment.write_bytes(b"damaged")
         cli(path, archive, "verify", ok=False)
         assert cli(path, backup, "verify") == expected
