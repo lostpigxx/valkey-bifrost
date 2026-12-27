@@ -86,6 +86,7 @@ pub struct Transaction<PdC: PdClient = PdRpcClient> {
     options: TransactionOptions,
     keyspace: Keyspace,
     pub(super) read_locks: Option<Arc<super::ReadLocks>>,
+    recovered_orphan: Arc<atomic::AtomicBool>,
     is_heartbeat_started: bool,
     start_instant: Instant,
 }
@@ -110,6 +111,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             options,
             keyspace,
             read_locks: None,
+            recovered_orphan: Arc::new(atomic::AtomicBool::new(false)),
             is_heartbeat_started: false,
             start_instant: std::time::Instant::now(),
         }
@@ -890,7 +892,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             .unwrap_or_else(|| first_key.clone());
         let for_update_ts = self.rpc.clone().get_timestamp().await?;
         self.options.push_for_update_ts(for_update_ts.clone());
-        let request = new_pessimistic_lock_request(
+        let mut request = new_pessimistic_lock_request(
             keys.clone().into_iter(),
             primary_lock,
             self.timestamp.clone(),
@@ -898,11 +900,20 @@ impl<PdC: PdClient> Transaction<PdC> {
             for_update_ts.clone(),
             need_value,
         );
+        // The previous lock batch encountered a confirmed rollback. More
+        // in-memory locks may remain outside the Region scan. Ask TiKV to
+        // report conflicts immediately so every one is checked before the
+        // caller's deadline. This is not permission to take a live lock:
+        // CheckTxnStatus, live-lock backoff and prewrite checks still apply.
+        if self.recovered_orphan.load(atomic::Ordering::Relaxed) {
+            request.wait_timeout = -1;
+        }
         let plan = PlanBuilder::new(self.rpc.clone(), self.keyspace, request)
-            .resolve_lock(
+            .resolve_pessimistic_lock(
                 self.timestamp.clone(),
                 self.options.retry_options.lock_backoff.clone(),
                 self.keyspace,
+                self.recovered_orphan.clone(),
             )
             .preserve_shard()
             .retry_multi_region_preserve_results(self.options.retry_options.region_backoff.clone())

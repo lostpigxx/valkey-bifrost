@@ -83,6 +83,7 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
         PlanBuilder {
             pd_client: self.pd_client.clone(),
             plan: ResolveLock {
+                recovered_orphan: None,
                 reads: None,
                 inner: self.plan,
                 timestamp,
@@ -92,6 +93,21 @@ impl<PdC: PdClient, P: Plan, Ph: PlanBuilderPhase> PlanBuilder<PdC, P, Ph> {
             },
             phantom: PhantomData,
         }
+    }
+
+    pub(crate) fn resolve_pessimistic_lock(
+        self,
+        timestamp: Timestamp,
+        backoff: Backoff,
+        keyspace: Keyspace,
+        recovered_orphan: Arc<std::sync::atomic::AtomicBool>,
+    ) -> PlanBuilder<PdC, ResolveLock<P, PdC>, Ph>
+    where
+        P::Result: HasLocks,
+    {
+        let mut builder = self.resolve_lock(timestamp, backoff, keyspace);
+        builder.plan.recovered_orphan = Some(recovered_orphan);
+        builder
     }
 
     pub(crate) fn resolve_read_lock(

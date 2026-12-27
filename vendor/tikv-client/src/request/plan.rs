@@ -597,6 +597,7 @@ impl<P: Plan, Pr: Process<P::Result>> Plan for ProcessResponse<P, Pr> {
 pub struct DefaultProcessor;
 
 pub struct ResolveLock<P: Plan, PdC: PdClient> {
+    pub(crate) recovered_orphan: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub(crate) reads: Option<Arc<crate::transaction::ReadLocks>>,
     pub inner: P,
     pub timestamp: Timestamp,
@@ -608,6 +609,7 @@ pub struct ResolveLock<P: Plan, PdC: PdClient> {
 impl<P: Plan, PdC: PdClient> Clone for ResolveLock<P, PdC> {
     fn clone(&self) -> Self {
         ResolveLock {
+            recovered_orphan: self.recovered_orphan.clone(),
             reads: self.reads.clone(),
             inner: self.inner.clone(),
             timestamp: self.timestamp.clone(),
@@ -641,6 +643,7 @@ where
             let pd_client = self.pd_client.clone();
             let live_locks = resolve_locks(
                 self.reads.as_deref(),
+                self.recovered_orphan.as_deref(),
                 locks,
                 self.timestamp.clone(),
                 pd_client.clone(),
@@ -964,6 +967,7 @@ mod test {
     async fn test_err() {
         let plan = RetryableMultiRegion {
             inner: ResolveLock {
+                recovered_orphan: None,
                 reads: None,
                 inner: ErrPlan,
                 timestamp: Timestamp::default(),

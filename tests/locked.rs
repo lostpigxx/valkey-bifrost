@@ -252,3 +252,63 @@ async fn expired_secondaries_do_not_release_a_live_neighbor() {
     );
     check.rollback().await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires a private TiKV and real pessimistic lock expiration"]
+async fn independent_expired_locks_cannot_strand_a_recovery_transaction() {
+    let client = connect().await;
+    // One transaction can visit stripe, data, version, root and header
+    // separately. Independent abandoned transactions ensure a Region scan
+    // for the first lock cannot accidentally release the remaining locks.
+    let keys: Vec<_> = [1u8, 2, 8, 1, 4, 3]
+        .into_iter()
+        .enumerate()
+        .map(|(i, space)| format!("{}recovery:{i}", char::from(space)))
+        .collect();
+    let mut live = client.begin_pessimistic().await.unwrap();
+    live.get_for_update("recovery:live".to_owned())
+        .await
+        .unwrap();
+    for key in &keys {
+        let opts = TransactionOptions::new_pessimistic()
+            .heartbeat_option(HeartbeatOption::NoHeartbeat)
+            .drop_check(CheckLevel::Warn);
+        let mut abandoned = client.begin_with_options(opts).await.unwrap();
+        abandoned.get_for_update(key.clone()).await.unwrap();
+    }
+    tokio::time::sleep(Duration::from_secs(21)).await;
+
+    let mut next = client
+        .begin_with_options(TransactionOptions::new_pessimistic().drop_check(CheckLevel::Warn))
+        .await
+        .unwrap();
+    // This is the unmodified module request deadline, including all locks.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for key in &keys {
+            assert_eq!(next.get_for_update(key.clone()).await.unwrap(), None);
+        }
+    })
+    .await
+    .expect("unresolved abandoned lock set at the module deadline");
+
+    // Even after orphan resolution, a live owner still protects the key.
+    {
+        let waiter = next.get_for_update("recovery:live".to_owned());
+        tokio::pin!(waiter);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(300), &mut waiter)
+                .await
+                .is_err()
+        );
+        live.rollback().await.unwrap();
+        assert_eq!(waiter.await.unwrap(), None);
+    }
+    next.batch_mutate_locked(keys.iter().map(|k| put(k, 18)))
+        .unwrap();
+    assert!(next.commit().await.unwrap().is_some());
+    let mut observer = client.begin_pessimistic().await.unwrap();
+    for key in keys {
+        assert_eq!(observer.get_for_update(key).await.unwrap(), Some(vec![18]));
+    }
+    observer.rollback().await.unwrap();
+}

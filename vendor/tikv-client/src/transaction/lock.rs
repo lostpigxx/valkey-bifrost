@@ -80,6 +80,7 @@ impl ReadLocks {
 /// rolled back), then use `ResolveLock` to resolve the remaining locks in the transaction.
 pub async fn resolve_locks(
     reads: Option<&ReadLocks>,
+    recovered_orphan: Option<&std::sync::atomic::AtomicBool>,
     locks: Vec<kvrpcpb::LockInfo>,
     timestamp: Timestamp,
     pd_client: Arc<impl PdClient>,
@@ -182,6 +183,9 @@ pub async fn resolve_locks(
                     .plan()
                     .execute()
                     .await?;
+                if let Some(progress) = recovered_orphan {
+                    progress.store(true, Relaxed);
+                }
                 if let Some(stats) = reads {
                     stats.resolves.fetch_add(1, Relaxed);
                 }
@@ -826,6 +830,7 @@ mod tests {
         lock.lock_ttl = 100; // not expired under MockPdClient's Timestamp::default()
 
         let live_locks = resolve_locks(
+            None,
             None,
             vec![lock],
             Timestamp::default(),
