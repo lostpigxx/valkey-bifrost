@@ -7,7 +7,7 @@ from p16_history import capture
 from p18_control import control, fixture, fails, Isolated
 from p17_relay import publish, OPTIONS, values, LostLease, Check, ConditionFailed
 from bifrost_guard import Relay
-from bifrost_business import SetValue
+from bifrost_business import Event, SetValue
 
 
 def score(c):
@@ -37,6 +37,19 @@ def check(root, ports):
         c.provision()
         w = Relay(c)
         q, box = w.queue, w.box
+        # Completion costs six terms before the identity marker. Confirm
+        # rejection before registering a proposal, then exercise the limit.
+        job = b"at-limit"
+        assert q.enqueue(job, job)
+        lease = q.claim(job, 120000)
+        changes = [SetValue(b"limit"+bytes([i]), b"ok") for i in range(2)]
+        events = [Event(b"paid", job), Event(b"second", job)]
+        before = c.current()
+        fails(ValueError, lambda: q.complete(lease, operation_id=job, changes=changes, events=events))
+        assert c.current() == before and q.lookup(job) is None
+        receipt = q.complete(lease, operation_id=job, changes=changes[:1], events=events)
+        assert q.audit(job) == (receipt, ("pending", "pending"))
+        assert values(q, changes[0].name, changes[1].name) == [b"ok", None]
         a = publish(q)
         assert w.deliver(a, 60000, **OPTIONS) and score(c) == b"10"
         assert w.audit(a) == "delivered" and not w.deliver(a, 60000, **OPTIONS)

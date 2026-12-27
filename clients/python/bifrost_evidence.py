@@ -72,10 +72,19 @@ class Evidence:
             else:
                 raise Isolated("inconsistent consumption and retirement")
 
+    def _current_bytes(self):
+        # A caller may hold this snapshot across subsequent transactions.
+        # Re-read the complete chain, including rows preceding an intact tip.
+        data = self.encode()
+        if Evidence(self.control).encode() != data:
+            raise Isolated("stale evidence snapshot")
+        return data
+
     def export(self, path):
         """Exclusive creation. A truncated or older copy cannot authorize a rotation."""
+        data = self._current_bytes()
         with Path(path).open("xb") as out:
-            out.write(self.encode())
+            out.write(data)
             out.flush()
             os.fsync(out.fileno())
 
@@ -91,7 +100,7 @@ class Evidence:
         return body+b"\n"+sha256(body).hexdigest().encode()+b"\n"
 
     def verify(self, path):
-        if Path(path).read_bytes() != self.encode():
+        if Path(path).read_bytes() != self._current_bytes():
             raise Isolated("evidence differs from independent history")
 
     def audit(self):
@@ -99,15 +108,21 @@ class Evidence:
         w = self.worker
         report = w.reconcile(self.accepted.values())
         for op, expected in self.completions.items():
-            if w.queue.lookup(op) != expected:
+            actual = w.queue.lookup(op)
+            if actual != expected:
                 if not expected.events:
                     raise Isolated("lost source operation")
                 for i in range(len(expected.events)):
-                    report.setdefault(w.box.event_id(op, i), "missing_source")
+                    eid = w.box.event_id(op, i)
+                    if actual is not None:
+                        report[eid] = "source_conflict"
+                    else:
+                        report.setdefault(eid, "missing_source")
         for eid, a in self.attempts.items():
             if w.attempt(eid) != a:
                 status = report.get(eid)
-                if status not in {"missing_target", "orphan_target", "untracked_target", "lost_both"}:
+                if status not in {"missing_target", "orphan_target", "untracked_target", "lost_both",
+                                  "source_conflict"}:
                     report[eid] = "missing_dispatch"
         for (eid, nonce), intent in self.fences.items():
             if not w.inbox.retired(intent, nonce):
