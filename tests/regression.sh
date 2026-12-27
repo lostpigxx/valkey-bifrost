@@ -10,13 +10,13 @@ case "$(uname -s)" in
     *) exit 2 ;;
 esac
 export BIFROST_MODULE="$CARGO_TARGET_DIR/release/libbifrost.$ext"
-suites=(3 4 5 6 7 8 9 10 11-15 16 17 18 19 20 21 22 23 24 25 26 27 28 29)
+suites=(3 4 5 6 7 8 9 10 11-15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34)
 if (( $# == 0 )); then
     set -- "${suites[@]}"
 fi
 for suite in "$@"; do
     case "$suite" in
-        [3-9]|10|11-15|1[6-9]|2[0-9]) ;;
+        [3-9]|10|11-15|1[6-9]|2[0-9]|3[0-4]) ;;
         *) echo "Expected one or more of ${suites[*]}" >&2; exit 2 ;;
     esac
 done
@@ -43,4 +43,10 @@ done
 if [[ -f "$logs/p25.log" && -f "$logs/p29.log" ]]; then
     trap - ERR
     python3 tests/p29_verify.py "$logs/p25.log" "$logs/p29.log"
+fi
+
+if [[ -f "$logs/p30.log" && -f "$logs/p31.log" && -f "$logs/p32.log" &&
+      -f "$logs/p33.log" && -f "$logs/p34.log" ]]; then
+    trap - ERR
+    python3 tests/p34_verify.py "$logs"/p{30,31,32,33,34}.log
 fi
