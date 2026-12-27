@@ -250,10 +250,13 @@ class Queue:
         from bifrost_outbox import Outbox
         return Outbox(self)
 
+    def _completion(self, operation_id, job, result, changes, events):
+        return business.Completion(operation_id, job, result, changes, events)
+
     def complete(self, lease, *, operation_id, changes=(), result=b"", events=()):
         if lease.queue != self.name:
             raise LostLease(lease.job)
-        outcome = business.Completion(operation_id, lease.job, result, tuple(changes), tuple(events))
+        outcome = self._completion(operation_id, lease.job, result, tuple(changes), tuple(events))
         data = business.encode(outcome)
         key = self._operation_key(operation_id)
 

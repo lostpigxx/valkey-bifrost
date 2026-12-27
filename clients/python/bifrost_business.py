@@ -124,6 +124,7 @@ class Completion:
     result: bytes
     changes: tuple
     events: tuple[Event, ...] = ()
+    membership: bytes = b""
 
 
 def _wire(change):
@@ -166,16 +167,22 @@ def encode(completion):
                 raise ValueError("invalid event")
             events.append([event.topic.hex(), binary(event.payload).hex()])
         row.append(events)
+    if binary(c.membership,40):
+        if len(c.membership)!=40 or not any(c.membership[:8]) or not c.events:
+            raise ValueError("invalid event membership")
+        row[0] = "B24"
+        row.append(c.membership.hex())
     return binary(json.dumps(row, separators=(",", ":")).encode("ascii"))
 
 
 def decode(operation_id, raw):
     try:
-        _, name, job, result, rows, *rest = json.loads(raw)
+        tag, name, job, result, rows, *rest = json.loads(raw)
+        membership = bytes.fromhex(rest[1]) if tag=="B24" and len(rest)==2 else b""
         events = tuple(Event(bytes.fromhex(t), bytes.fromhex(p))
                        for t, p in (rest[0] if rest else []))
         c = Completion(bytes.fromhex(name), bytes.fromhex(job), bytes.fromhex(result),
-                       tuple(map(_change, rows)), events)
+                       tuple(map(_change, rows)), events, membership)
         if operation_id != c.operation_id or encode(c) != raw:
             raise ValueError("noncanonical record")
         return c

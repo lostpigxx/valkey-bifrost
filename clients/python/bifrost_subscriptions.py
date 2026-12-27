@@ -52,7 +52,7 @@ def _check(queue, expected):
     return key, version, "CHECK"
 
 
-def _append(queue, record, *, binding=None):
+def _append(queue, record, *, binding=None, extra=()):
     """Create a terminal record directly, without an intermediate work item.
 
     Reserved registration records and projections have no independent business actions.
@@ -75,6 +75,7 @@ def _append(queue, record, *, binding=None):
         terms.extend(queue.outbox.stage(record))
     if binding:
         terms.append(_check(queue, binding))
+    terms.extend(extra)
     if not queue.client.applyv(*terms, label=b"complete:"+op).applied:
         raise InFlight("publication raced")
 
@@ -98,7 +99,12 @@ class _Publisher(BoundQueue):
         return super().enqueue(job, *args, **kwargs)
 
     def _finish_terms(self, lease, result, changes):
-        return [*super()._finish_terms(lease, result, changes), _check(self, self._roster)]
+        terms = super()._finish_terms(lease, result, changes)
+        key = self._keys(self._roster.job)[3]
+        (raw, version), (active, _) = self.client.read("BR.MGETV", key, self.prefix+b"head24")
+        if raw != self._roster.result or active is not None:
+            raise Isolated("fixed roster no longer active")
+        return [*terms, (key, version, "CHECK")]
 
     def ack(self, *args, **kwargs):
         raise Isolated("publish via complete")
@@ -147,6 +153,8 @@ class Stream:
 
     def __init__(self, producer):
         self._flow = Relay(producer)
+        if self._flow.queue.client.read("BR.GETV", self._flow.queue.prefix+b"head24")[0] is not None:
+            raise Isolated("use the dynamic subscription reader")
         record = self._flow.queue.lookup(_ROSTER)
         if not record:
             raise Isolated("missing subscription plan")
@@ -183,7 +191,7 @@ class Stream:
     def _source(self, eid):
         _, op, index = self.queue.outbox._keys(eid)
         checked = self.queue.audit(op)
-        if not checked or index >= len(checked[0].events):
+        if not checked or checked[0].membership or index >= len(checked[0].events):
             raise Isolated("unknown publication")
         if Evidence(self._flow.control).completions.get(op) != checked[0]:
             raise Isolated("publication disagrees with independent evidence")
