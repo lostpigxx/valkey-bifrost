@@ -126,6 +126,16 @@ def check(root, ports):
         apply(c, plan(c, keep=3)["approval"], keep=3)
         expect_layout(c, states, 2, 3)
         assert Evidence(c).require_consistent() == expected
+        stale = plan(c)
+        mirror = cfg.parent/"mirror"
+        mirror.mkdir()
+        assert c.log.mirror(mirror) == c.log.verify()
+        for segment in cold.glob("*.bf22"):
+            segment.unlink()
+        fails(Isolated, c.current)
+        c = connect(cfg, mirror)
+        expect_layout(c, states, 2, 3)
+        fails(Isolated, lambda: apply(c, stale["approval"]))
         before = plan(c)
         assert before["action"] == "restore" and before["stop"] == len(states)-3
         apply(c, before["approval"])

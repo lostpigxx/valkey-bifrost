@@ -1,11 +1,14 @@
 """Archive verified history prefixes of a frozen P18 SQLite authority."""
+from argparse import ArgumentParser, REMAINDER
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from itertools import chain
 from pathlib import Path
+import json
 import secrets
 import sqlite3
+import sys
 
 import bifrost_admin
 from bifrost_control import Ledger, digest, marker, pack
@@ -104,6 +107,27 @@ class ArchiveLedger(Ledger):
     def verify(self):
         with self._transaction(readonly=True) as (_, history):
             return history.describe()
+
+    def mirror(self, destination):
+        """Copy immutable segments only. The database remains the sole authority."""
+        destination = Path(destination).resolve(strict=True)
+        if not destination.is_dir() or self.directory.samefile(destination):
+            raise ValueError("use a separate existing archive directory")
+        with self._transaction(readonly=True) as (_, h):
+            if not h.segments:
+                raise ValueError("nothing to mirror")
+            parent = bytes(32)
+            for start, stop, seal in h.segments:
+                entries = read(self.directory, seal, start, stop, parent)
+
+                def source():
+                    nonlocal parent
+                    for n, _, data, parent in entries:
+                        yield n, data
+
+                if publish(destination, start, stop, parent, source()) != seal:
+                    raise Isolated("inconsistent mirror")
+            return h.describe()
 
     def record(self, index):
         """Look up the original state by ordinal only after verifying the whole chain."""
@@ -214,3 +238,53 @@ def apply(control, approval, *, keep=None):
         if p["approval"] != approval:
             raise Isolated("stale archive approval")
         return log._move(db, h, p["stop"] if keep is not None else None)
+
+
+def main(argv=None):
+    parser = ArgumentParser(description=__doc__)
+    parser.add_argument("config", type=Path)
+    parser.add_argument("directory", type=Path)
+    cmds = parser.add_subparsers(dest="op", required=True)
+    cmds.add_parser("verify")
+    cmds.add_parser("at").add_argument("ordinal", type=int)
+    cmds.add_parser("mirror").add_argument("destination", type=Path)
+    for name in ("plan-collect", "collect", "plan-restore", "restore"):
+        p = cmds.add_parser(name)
+        if name.endswith("collect"):
+            p.add_argument("keep", type=int)
+        if not name.startswith("plan-"):
+            p.add_argument("approval")
+    cmds.add_parser("admin").add_argument("admin_command", nargs=REMAINDER)
+    args = parser.parse_args(argv)
+    if args.op == "admin":
+        return bifrost_admin.main([str(args.config), *args.admin_command],
+                                  ledger_factory=lambda p: ArchiveLedger(p, args.directory))
+    try:
+        if args.op in ("verify", "at", "mirror"):
+            # Offline queries must open neither business endpoints nor their journals.
+            control = json.loads(args.config.read_bytes())["control"]
+            log = ArchiveLedger((args.config.parent/control).resolve(strict=True), args.directory)
+            if args.op == "verify":
+                report = log.verify()
+            elif args.op == "mirror":
+                report = log.mirror(args.destination)
+            else:
+                row = log.record(args.ordinal)
+                report = dict(ordinal=args.ordinal, generation=row["generation"],
+                              mode=row["mode"], event=row["event"][0])
+        else:
+            c = connect(args.config, args.directory)
+            keep = getattr(args, "keep", None)
+            if args.op.startswith("plan-"):
+                report = plan(c, keep=keep)
+            else:
+                report = apply(c, args.approval, keep=keep)
+        print(json.dumps(report, sort_keys=True))
+        return 0
+    except Exception as exc:
+        print(json.dumps(dict(error=type(exc).__name__, operation=args.op)), file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
