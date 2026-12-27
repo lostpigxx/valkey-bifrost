@@ -70,7 +70,8 @@ class Site:
 
     def __init__(self, queue):
         self.queue = queue
-        self.name = Inbox(queue).destination
+        # Bind protected and legacy queues separately even if their user names match.
+        self.name = getattr(queue, "route_name", Inbox(queue).destination)
         self.key = queue.prefix+b"dataset18"
 
     def read(self):

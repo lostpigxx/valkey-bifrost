@@ -199,6 +199,11 @@ class BoundOutbox(Outbox):
 
 
 class BoundQueue(Queue):
+    def __init__(self, client, name):
+        super().__init__(client, name)
+        # Keep the selected namespace, including server-protected P20 queues.
+        self.prefix = client.site.queue.prefix
+
     def _handle(self, *args):
         h = super()._handle(*args)
         return BoundLease(**vars(h), generation=self.client.generation)

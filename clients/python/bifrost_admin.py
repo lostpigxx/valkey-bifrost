@@ -34,6 +34,12 @@ def connect(config, *, create=False, ledger_factory=None):
     def queue(desc):
         client = Client(file(desc["journal"], ["writes", "grants"]),
                         host=desc.get("host", "127.0.0.1"), port=desc["port"])
+        protected = desc.get("protected", False)
+        if type(protected) is not bool:
+            raise ValueError("protected must be a boolean")
+        if protected:
+            from bifrost_p20 import ProtectedQueue
+            return ProtectedQueue(client, bytes.fromhex(desc["name"]))
         return Queue(client, bytes.fromhex(desc["name"]))
 
     if isinstance(cfg["control"], dict):
@@ -51,6 +57,8 @@ def connect(config, *, create=False, ledger_factory=None):
     src = queue(cfg["source"])
     dst = cfg["target"]
     if "sqlite" in dst:
+        if "protected" in dst:
+            raise ValueError("SQLite uses its own transaction guard")
         target = SQLiteInbox(file(dst["sqlite"], ["relay_inbox", "relay_retired", "relay_data"]),
                              bytes.fromhex(dst["name"]))
     else:
