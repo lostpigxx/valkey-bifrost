@@ -199,7 +199,13 @@ impl RetryClientTrait for RetryClient<Cluster> {
     }
 
     async fn get_timestamp(self: Arc<Self>) -> Result<Timestamp> {
-        retry!(self, "get_timestamp", |cluster| cluster.get_timestamp())
+        // Drop the shared cluster guard on a stalled TSO stream so that
+        // the existing leader discovery path can acquire its write lock.
+        retry!(self, "get_timestamp", |cluster| async {
+            tokio::time::timeout(self.timeout, cluster.get_timestamp())
+                .await
+                .map_err(|_| crate::internal_err!("PD timestamp request timed out"))?
+        })
     }
 
     async fn update_safepoint(self: Arc<Self>, safepoint: u64) -> Result<bool> {

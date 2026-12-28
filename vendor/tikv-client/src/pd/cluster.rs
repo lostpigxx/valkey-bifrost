@@ -219,27 +219,34 @@ impl Connection {
     async fn connect(
         &self,
         addr: &str,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<(
         pdpb::pd_client::PdClient<Channel>,
         keyspacepb::keyspace_client::KeyspaceClient<Channel>,
         pdpb::GetMembersResponse,
     )> {
-        let mut client = self
-            .security_mgr
-            .connect(addr, pdpb::pd_client::PdClient::<Channel>::new)
-            .await?;
-        let keyspace_client = self
-            .security_mgr
-            .connect(
-                addr,
-                keyspacepb::keyspace_client::KeyspaceClient::<Channel>::new,
-            )
-            .await?;
-        let resp: pdpb::GetMembersResponse = client
-            .get_members(pdpb::GetMembersRequest::default())
-            .await?
-            .into_inner();
+        // Bound the handshake and GetMembers together. A stopped leader can
+        // keep an established socket open without returning an RPC error.
+        let (client, keyspace_client, resp) = tokio::time::timeout(timeout, async {
+            let mut client = self
+                .security_mgr
+                .connect(addr, pdpb::pd_client::PdClient::<Channel>::new)
+                .await?;
+            let keyspace_client = self
+                .security_mgr
+                .connect(
+                    addr,
+                    keyspacepb::keyspace_client::KeyspaceClient::<Channel>::new,
+                )
+                .await?;
+            let resp: pdpb::GetMembersResponse = client
+                .get_members(pdpb::GetMembersRequest::default())
+                .await?
+                .into_inner();
+            Ok::<_, Error>((client, keyspace_client, resp))
+        })
+        .await
+        .map_err(|_| internal_err!("timed out connecting to PD member {}", addr))??;
         if let Some(err) = resp
             .header
             .as_ref()
