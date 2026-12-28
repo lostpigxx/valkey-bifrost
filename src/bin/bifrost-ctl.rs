@@ -1,19 +1,17 @@
 //! Offline control plane. Intentionally not registered as Valkey commands.
 use bifrost::{
-    storage::{Archive, Store, MAX_ARCHIVE_BYTES},
+    storage::{shards, Archive, Store, MAX_ARCHIVE_BYTES},
     Owner,
 };
 use std::{env, process::ExitCode, time::Duration};
-use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
-    os::unix::fs::OpenOptionsExt,
-};
-
+use std::{fs::File, io::Read, path::Path};
 const USAGE: &str = "usage: bifrost-ctl PD[,PD...] SLOT [EXPECTED_OWNER EXPECTED_EPOCH NEW_OWNER | sweep OWNER EPOCH | check OWNER EPOCH]
        bifrost-ctl export PD FILE
        bifrost-ctl verify [PD] FILE
-       bifrost-ctl import PD FILE";
+       bifrost-ctl import PD FILE
+       bifrost-ctl export-shards PD FILE
+       bifrost-ctl resume-export PD FILE
+       bifrost-ctl resume-import PD FILE";
 
 fn owner_number(s: &str) -> Result<u64, &'static str> {
     s.parse().ok().filter(|n| *n > 0).ok_or(USAGE)
@@ -31,19 +29,52 @@ fn load(path: &str) -> Result<Archive, String> {
     Archive::decode(&data).map_err(|e| e.message().into())
 }
 
+fn sharded(path: &str) -> bool {
+    let mut header = [0; 8];
+    File::open(path)
+        .and_then(|mut f| f.read_exact(&mut header))
+        .is_ok()
+        && &header == shards::MAGIC
+}
+
 async fn run(args: &[String]) -> Result<(), String> {
     match args {
+        [op, pd, path] if op == "export-shards" || op == "resume-export" => {
+            let count = connect(pd)
+                .export_shards(Path::new(path), op == "resume-export")
+                .await?;
+            println!("exported records={count}");
+        }
+        [op, path] if op == "verify" && sharded(path) => {
+            let image = shards::load(Path::new(path))?;
+            println!("verified file records={}", image.count());
+        }
+        [op, pd, path]
+            if (op == "verify" || op == "import") && sharded(path) || op == "resume-import" =>
+        {
+            let image = shards::load(Path::new(path))?;
+            if op == "verify" {
+                if !connect(pd)
+                    .verify_shards(&image)
+                    .await
+                    .map_err(|e| e.message())?
+                {
+                    return Err("ERR snapshot differs from target".into());
+                }
+                println!("verified target records={}", image.count());
+            } else {
+                connect(pd)
+                    .restore_shards(&image, op == "resume-import")
+                    .await
+                    .map_err(|e| e.message())?;
+                println!("restored records={}", image.count());
+            }
+        }
         [op, pd, path] if op == "export" => {
             let archive = connect(pd).export().await.map_err(|e| e.message())?;
-            let mut file = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(path)
+            shards::publish(Path::new(path), &archive.encode())
+                .await
                 .map_err(|e| format!("create {path}: {e}"))?;
-            file.write_all(&archive.encode())
-                .and_then(|_| file.sync_all())
-                .map_err(|e| format!("export incomplete, discard {path}: {e}"))?;
             println!("exported records={}", archive.count());
         }
         [op, path] if op == "verify" => {
@@ -128,7 +159,7 @@ async fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     let maintenance = matches!(
         args.first().map(String::as_str),
-        Some("export" | "verify" | "import")
+        Some("export" | "verify" | "import" | "export-shards" | "resume-export" | "resume-import")
     ) || args.get(2).is_some_and(|s| s == "sweep");
     let limit = Duration::from_secs(if maintenance { 300 } else { 10 });
     match tokio::time::timeout(limit, run(&args)).await {

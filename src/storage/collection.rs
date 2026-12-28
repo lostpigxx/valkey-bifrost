@@ -264,7 +264,6 @@ fn ranges(slot: u16, name: &[u8], h: Header) -> impl Iterator<Item = std::ops::R
 
 impl Store {
     async fn write_collection(&self, req: &Request, names: BTreeSet<&[u8]>) -> Result<Reply> {
-        let client = self.client().await?;
         let slot = req.slot;
         let ids: BTreeSet<_> = names.iter().map(|name| stripe(name)).collect();
         let meta: Vec<_> = ids.iter().map(|&id| stripe_key(slot, id)).collect();
@@ -279,6 +278,8 @@ impl Store {
         }
         let lanes = ids.iter().map(|&id| lane_index(slot, id)).collect();
         let _tickets = Lane::enter_all(&self.lanes, &lanes, req).await?;
+        // Reserve every affected lane before the first asynchronous storage read.
+        let client = self.client().await?;
         let (mut tx, mut view) =
             lock_set(&self.metrics, client, slot, Targets::Many(meta, data)).await?;
         let staged = async {

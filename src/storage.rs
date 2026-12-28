@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 mod archive;
-pub use archive::{Archive, MAX_ARCHIVE_BYTES};
+pub use archive::{shards, Archive, MAX_ARCHIVE_BYTES};
 mod collection;
 mod cross;
 mod hash;
@@ -197,6 +197,17 @@ impl Store {
     }
 
     async fn client(&self) -> Result<&TransactionClient> {
+        // A sharded import stores a non-incarnation in 08 until the entire
+        // validated namespace is present. Even a warm frontend must check it.
+        let client = self.offline_client().await?;
+        let ts = client.current_timestamp().await.map_err(unavailable)?;
+        let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        let raw = view.get(vec![8u8]).await.map_err(unavailable)?;
+        stamp::incarnation(raw.as_ref())?;
+        Ok(client)
+    }
+
+    async fn offline_client(&self) -> Result<&TransactionClient> {
         let Backend::TiKv { endpoints, client } = &self.backend else {
             return Err(Error::Unavailable);
         };
@@ -374,8 +385,8 @@ impl Store {
             return changes.replies.pop().unwrap();
         }
 
-        let client = self.client().await?;
         if req.is_read() {
+            let client = self.client().await?;
             let batch = self.reads.register(
                 &meta,
                 (self.cache.is_none() || !matches!(req.op, Operation::Get)).then_some(&key),
@@ -451,7 +462,9 @@ impl Store {
         for queued in batch.follower_starts() {
             self.metrics.lane_member_wait.record(selected - queued);
         }
-        let outcome = self.dispatch(client, req, meta, key, &batch).await;
+        // No restore I/O until the FIFO and the cross-key window are sealed.
+        // Cancellation must never detach a follower from its original leader.
+        let outcome = self.dispatch(req, meta, key, &batch).await;
         if let Ok(replies) = &outcome {
             self.grouped.fetch_add(
                 (replies.len() - 1) as u64,
@@ -463,12 +476,12 @@ impl Store {
 
     async fn write(
         &self,
-        client: &TransactionClient,
         req: Request,
         meta: Vec<u8>,
         key: Vec<u8>,
         batch: &Batch,
     ) -> Result<Vec<Result<Reply>>> {
+        let client = self.client().await?;
         let (mut tx, mut values) =
             lock_current(&self.metrics, client, req.slot, Some((&meta, &key))).await?;
         let staged = async {

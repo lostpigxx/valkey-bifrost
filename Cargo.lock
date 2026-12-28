@@ -1234,6 +1234,7 @@ dependencies = [
  "cc",
  "crc32fast",
  "lru",
+ "ring",
  "tikv-client",
  "tokio",
 ]

@@ -263,7 +263,6 @@ impl Store {
 
     pub(super) async fn dispatch(
         &self,
-        client: &TransactionClient,
         req: Request,
         meta: Vec<u8>,
         key: Vec<u8>,
@@ -276,12 +275,12 @@ impl Store {
             _ => false,
         };
         if !eligible || pool.limit == 1 {
-            return self.write(client, req, meta, key, batch).await;
+            return self.write(req, meta, key, batch).await;
         }
         // No backlog: spend a permit on a normal single-key transaction.
         let (_demand, plan) = pool.enter();
         if let Some(_permit) = pool.try_admit(plan.units) {
-            return self.write(client, req, meta, key, batch).await;
+            return self.write(req, meta, key, batch).await;
         }
 
         let (send, recv) = oneshot::channel();
@@ -308,9 +307,9 @@ impl Store {
             pool.observe_wait(elapsed.as_micros() as u64);
             group.retain(|m| !m.send.is_closed());
             if group.len() == 1 {
-                return self.write(client, req, meta, key, batch).await;
+                return self.write(req, meta, key, batch).await;
             }
-            let result = self.commit_group(client, &group).await;
+            let result = self.commit_group(&group).await;
             match result {
                 Ok(Decision::Finished(replies)) => {
                     debug_assert_eq!(group.len(), replies.len());
@@ -336,12 +335,12 @@ impl Store {
         // A closed channel is never permission to run a second transaction.
         match recv.await.map_err(|_| Error::Unknown)? {
             Outcome::Done(answer) => answer.map(|reply| vec![Ok(reply)]),
-            Outcome::Single => self.write(client, req, meta, key, batch).await,
+            Outcome::Single => self.write(req, meta, key, batch).await,
         }
     }
 
     // Split is only possible before staging, with no transaction left active.
-    async fn commit_group(&self, client: &TransactionClient, group: &[Member]) -> Result<Decision> {
+    async fn commit_group(&self, group: &[Member]) -> Result<Decision> {
         let mut keys: Vec<_> = group
             .iter()
             .flat_map(|m| [m.meta.clone(), m.key.clone(), stamp::key(&m.key)])
@@ -352,6 +351,7 @@ impl Store {
             return Ok(Decision::Split);
         }
         let metrics = &self.metrics;
+        let client = self.client().await?;
         let mut tx = metrics.txn_begin.time(begin(client)).await?;
         let mut current = match metrics.txn_lock.time(tx.batch_get_for_update(keys)).await {
             Ok(pairs) => by_key(pairs),

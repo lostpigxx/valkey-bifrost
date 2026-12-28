@@ -2,6 +2,7 @@
 //! A file includes portable Bifrost records at one timestamp, including expired
 //! records. Local concurrency stamps expire on restore. Absolute deadlines do not.
 use super::*;
+pub mod shards;
 use crate::protocol::key_slot;
 use std::collections::BTreeMap;
 
@@ -333,19 +334,32 @@ impl Archive {
 
 impl Store {
     pub async fn export(&self) -> Result<Archive> {
-        Ok(self.scan_namespace(None).await?.0)
+        Ok(self.scan_namespace(None, None).await?.0)
     }
 
     /// Audit one slot at one timestamp. No sweep, repair or revision update.
     pub async fn check(&self, slot: u16) -> Result<(usize, usize)> {
         self.status(slot).await?.check(self.owner)?;
-        let (archive, retired) = self.scan_namespace(Some(slot)).await?;
+        let (archive, retired) = self.scan_namespace(Some(slot), None).await?;
         Ok((archive.count(), retired))
     }
 
-    async fn scan_namespace(&self, slot: Option<u16>) -> Result<(Archive, usize)> {
+    async fn scan_namespace(
+        &self,
+        slot: Option<u16>,
+        source: Option<(u64, u64)>,
+    ) -> Result<(Archive, usize)> {
         let client = self.client().await?;
-        let ts = client.current_timestamp().await.map_err(unavailable)?;
+        let now = client.current_timestamp().await.map_err(unavailable)?;
+        let ts = if let Some((cluster, version)) = source {
+            if cluster != client.cluster_id().await || version == 0 || version > now.version() {
+                return Err(Error::Corrupt);
+            }
+            check_snapshot(client, version).await?;
+            tikv_client::Timestamp::from_version(version)
+        } else {
+            now
+        };
         let version = ts.version();
         let mut snapshot = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
         let mut archive = Archive::default();
@@ -401,7 +415,11 @@ impl Store {
                         continue;
                     }
                     bytes += 8 + key.len() + v.len();
-                    if archive.count() >= MAX_RECORDS || bytes > MAX_ARCHIVE_BYTES {
+                    if source.is_some() {
+                        if archive.count() >= shards::ROWS || bytes > shards::BYTES {
+                            return Err(Error::ShardLimit);
+                        }
+                    } else if archive.count() >= MAX_RECORDS || bytes > MAX_ARCHIVE_BYTES {
                         return Err(Error::ArchiveLimit);
                     }
                     archive.rows.insert(key, v);
