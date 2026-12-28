@@ -62,13 +62,18 @@ def _installed(c, file, meta):
     return rows[len(history)+1:]
 
 
-def _validate(plan, approval):
-    if plan.get("format")!="D30" or sha256(pack(plan)).hexdigest()!=approval:
+def _validate(plan, approval, checkpoint):
+    if (plan.get("format") != ("D35" if checkpoint else "D30")
+            or plan.get("checkpoint") != checkpoint or sha256(pack(plan)).hexdigest() != approval):
         raise Isolated("unapproved destination")
 
 
-def plan(old, new, path, trusted, files):
+def plan(old, new, path, trusted, files, *, checkpoint=None, rebind=False):
+    if rebind and not checkpoint:
+        raise Isolated("control replacement requires a checkpoint")
     manifest = verify(path,trusted,**files)
+    if manifest["format"] == "B36" and not checkpoint:
+        raise Isolated("B36 requires independent checkpoint approval")
     left, right = (_indexed(cs,manifest) for cs in (old,new))
     tips = _tips(left, right)
     entries = {}
@@ -78,12 +83,17 @@ def plan(old, new, path, trusted, files):
         if _installed(target,files["controls"][key],meta):
             raise Isolated("target already advanced")
         move = target.preview()
-        if any(s["at"]==where for s,(where,_) in zip(source.current()[0]["sides"],move["bases"])):
-            raise Isolated("destination must use distinct physical storage")
+        if any((s["at"] == where) != rebind for s, (where, _) in
+               zip(source.current()[0]["sides"], move["bases"], strict=True)):
+            raise Isolated("unexpected business storage for this recovery mode")
+        if checkpoint and _authority(source)[1][:16] == _authority(target)[1][:16]:
+            raise Isolated("replacement authority must be independent")
         entries[key] = dict(original=_source(source),authority=_authority(target), move=move)
     inventory = _inventory(files, manifest)
     audit = reconcile(inventory, left, right, entries, tips)
     doc = dict(format="D30",bundle=trusted,targets=entries,audit=audit)
+    if checkpoint:
+        doc.update(format="D35", checkpoint=checkpoint, rebind=rebind)
     return dict(plan=doc,approval=sha256(pack(doc)).hexdigest())
 
 
@@ -142,9 +152,11 @@ def _sequence(producer, keys, retired, statuses):
         blocked = statuses[key] != "active"
 
 
-def _group(old, new, path, files, plan, approval):
-    _validate(plan, approval)
+def _group(old, new, path, files, plan, approval, *, checkpoint=None):
+    _validate(plan, approval, checkpoint)
     manifest = verify(path, plan["bundle"], **files)
+    if manifest["format"] == "B36" and not checkpoint:
+        raise Isolated("B36 requires independent checkpoint approval")
     inventory = _inventory(files, manifest)
     left, right = (_indexed(cs, manifest) for cs in (old, new))
     tips = _tips(left, right)
@@ -164,22 +176,37 @@ def _group(old, new, path, files, plan, approval):
                 raise Isolated("unexpected retirement history")
         statuses[key] = _target(right[key], file, meta, entry)
     _sequence(inventory["producer"][4], left, retired, statuses)
-    audit = reconcile(inventory, left, right, plan["targets"], tips)
+    if checkpoint and plan["rebind"]:
+        # Both authorities point to the same sites. After the first marker CAS
+        # only the approved destination prefix can explain the live markers.
+        for key, c in left.items():
+            locations = [s["at"] for s in c.current()[0]["sides"]]
+            if locations != [site.read().location for site in c.sites] or locations != [
+                    at for at, _ in plan["targets"][key]["move"]["bases"]]:
+                raise Isolated("control replacement moved a business site")
+        if set(retired) == set(left):
+            audit = reconcile(inventory, right, right, plan["targets"], [tips[1], tips[1]])
+            if _tips(left, right) != tips:
+                raise InFlight("control changed during rebinding")
+        else:
+            audit = reconcile(inventory, left, right, plan["targets"], tips)
+    else:
+        audit = reconcile(inventory, left, right, plan["targets"], tips)
     if pack(audit) != pack(plan["audit"]):
         raise Isolated("stale reconciliation approval")
     return inventory, manifest, left, right, retired, statuses
 
 
-def status(old, new, path, files, plan, approval):
+def status(old, new, path, files, plan, approval, *, checkpoint=None):
     """Re-read both deployments. This diagnostic is never an activation receipt."""
-    _, _, left, _, retired, statuses = _group(old, new, path, files, plan, approval)
+    _, _, left, _, retired, statuses = _group(old, new, path, files, plan, approval, checkpoint=checkpoint)
     return dict(audit=plan["audit"], original={k: "retired28" if k in retired else "frozen"
                                              for k in left}, destination=statuses)
 
 
-def fence(old, new, path, files, plan, approval):
+def fence(old, new, path, files, plan, approval, *, checkpoint=None):
     """All contenders must first win the SAME original producer, regardless of input order."""
-    inventory, manifest, left, _, retired, statuses = _group(old, new, path, files, plan, approval)
+    inventory, manifest, left, _, retired, statuses = _group(old, new, path, files, plan, approval, checkpoint=checkpoint)
     if set(statuses.values()) != {"frozen"}:
         raise Isolated("expected untouched destinations")
     producer = inventory["producer"][4]
@@ -197,9 +224,9 @@ def fence(old, new, path, files, plan, approval):
     return dict(format="F28", approval=approval, retired=retired)
 
 
-def activate(old, new, path, files, plan, approval, receipt):
+def activate(old, new, path, files, plan, approval, receipt, *, checkpoint=None):
     """Require each live, original control chain as well as the independent receipt."""
-    inventory, _, _, controls, retired, statuses = _group(old, new, path, files, plan, approval)
+    inventory, _, _, controls, retired, statuses = _group(old, new, path, files, plan, approval, checkpoint=checkpoint)
     if (set(retired) != set(controls)
             or receipt != dict(format="F28", approval=approval, retired=retired)):
         raise Isolated("all independent original fence acknowledgments required")
@@ -208,7 +235,7 @@ def activate(old, new, path, files, plan, approval, receipt):
     for key in order:
         if statuses[key] != "active":
             controls[key].rotate(plan["targets"][key]["move"]["plan"])
-    *_, after = _group(old, new, path, files, plan, approval)
+    *_, after = _group(old, new, path, files, plan, approval, checkpoint=checkpoint)
     if set(after.values()) != {"active"}:
         raise Isolated("incomplete recovery")
     restored = check(controls[producer], [controls[k] for k in order[:-1]])
