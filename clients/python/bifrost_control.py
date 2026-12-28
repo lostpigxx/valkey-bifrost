@@ -53,11 +53,14 @@ class Ledger:
 
     def _open(self):
         db = sqlite3.connect(self.path.as_uri()+"?mode=rw", uri=True, timeout=15)
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone()[0] in ("memory", "off"):
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone()[0] in ("memory", "off"):
+                raise Isolated("persistent control journal required")
+            return db
+        except BaseException:
             db.close()
-            raise Isolated("persistent control journal required")
-        return db
+            raise
 
     def create(self, state):
         self.path.touch(mode=0o600, exist_ok=False)

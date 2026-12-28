@@ -1,7 +1,7 @@
 """Independent durable facts. Never derive a historical credit from a current balance."""
 from hashlib import sha256
 from pathlib import Path
-import os
+from bifrost_durable import publish
 
 from bifrost_business import decode as completion
 from bifrost_control import pack
@@ -83,10 +83,7 @@ class Evidence:
     def export(self, path):
         """Exclusive creation. A truncated or older copy cannot authorize a rotation."""
         data = self._current_bytes()
-        with Path(path).open("xb") as out:
-            out.write(data)
-            out.flush()
-            os.fsync(out.fileno())
+        publish(path, data)
 
     def encode(self):
         from bifrost_business import encode

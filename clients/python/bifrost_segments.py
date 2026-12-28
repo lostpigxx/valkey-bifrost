@@ -8,6 +8,7 @@ from stat import S_ISREG
 from struct import Struct
 from tempfile import NamedTemporaryFile
 
+from bifrost_durable import write_full, sync_directory
 from bifrost_control import digest, pack
 from bifrost_dataset import Isolated
 
@@ -82,7 +83,7 @@ def publish(directory, start, stop, previous, records):
     path = Path(temp.name)
     try:
         with temp as out:
-            out.write(header)
+            write_full(out, header)
             expected = start
             for n, data in records:
                 if n != expected or n >= stop:
@@ -90,7 +91,7 @@ def publish(directory, start, stop, previous, records):
                 decode(data)
                 expected += 1
                 line = data+b"\n"
-                out.write(line)
+                write_full(out, line)
                 check.update(line)
             if expected != stop:
                 raise Isolated("missing control record")
@@ -104,11 +105,7 @@ def publish(directory, start, stop, previous, records):
             pass
     finally:
         path.unlink()
-    fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-    try:
-        os.fsync(fd)
-    finally:
-        os.close(fd)
+    sync_directory(directory)
     for _ in read(directory, seal, start, stop, previous):
         pass
     return seal

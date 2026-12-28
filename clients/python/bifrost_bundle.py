@@ -2,8 +2,11 @@
 from hashlib import sha256
 from pathlib import Path
 import json
-import os
+import sqlite3
+import zlib
 
+from bifrost_durable import check_sqlite, publish
+import bifrost_shards
 from bifrost_control import pack, digest, marker
 from bifrost_dataset import Isolated
 
@@ -55,22 +58,34 @@ def describe(report, business, controls, sqlite):
     if set(sqlite)!={k for k,r in keyed.items() if bytes.fromhex(r[3]).startswith(b"sqlite:")}:
         raise Isolated("expected the exact SQLite inventory")
     with Path(business).open("rb") as src:
-        if src.read(8)!=b"BFRST009":
-            raise Isolated("expected v9")
+        magic = src.read(8)
+    if magic == bifrost_shards.MAGIC:
+        bifrost_shards.validate(business)
+    elif magic != b"BFRST009":
+        raise Isolated("expected v9 or v10")
+    else:
+        with Path(business).open("rb") as src:
+            data_v9 = src.read((64 << 20)+1)
+        if (not 16 <= len(data_v9) <= 64 << 20
+                or int.from_bytes(data_v9[8:12], "big") > 65536
+                or zlib.crc32(data_v9[:-4]) != int.from_bytes(data_v9[-4:], "big")):
+            raise Isolated("damaged V9 snapshot")
+    for file in sqlite.values():
+        try:
+            check_sqlite(file, tables=("relay_data", "relay_inbox", "relay_retired", "relay_identity"))
+        except (ValueError, sqlite3.Error) as exc:
+            raise Isolated("incomplete SQLite backup") from exc
     meta = {}
     for key,file in controls.items():
         tip = _checkpoint(file,keyed[key],data["frontier"][key])
         meta[key] = dict(tip=tip, digest=hashfile(file), identity=keyed[key])
-    return dict(format="B25", report=hashfile(report), business=hashfile(business),
+    return dict(format="B25" if magic == b"BFRST009" else "B36", report=hashfile(report), business=hashfile(business),
                 controls=meta, sqlite={k:hashfile(f) for k,f in sqlite.items()})
 
 
 def seal(path, **files):
     raw = pack(describe(**files))
-    with Path(path).open("xb") as out:
-        out.write(raw)
-        out.flush()
-        os.fsync(out.fileno())
+    publish(path, raw)
     return sha256(raw).hexdigest()
 
 

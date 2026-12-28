@@ -105,8 +105,14 @@ class Client:
 
     def _db(self):
         db = sqlite3.connect(self.path, timeout=10)
-        db.execute("PRAGMA synchronous=FULL")
-        return db
+        try:
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone()[0] in ("memory", "off"):
+                raise sqlite3.OperationalError("persistent client journal required")
+            return db
+        except BaseException:
+            db.close()
+            raise
 
     def _request(self, parts):
         raw = b"*%d\r\n" % len(parts) + b"".join(

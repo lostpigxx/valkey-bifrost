@@ -3,11 +3,11 @@ from argparse import ArgumentParser
 from hashlib import sha256
 from pathlib import Path
 import json
-import os
 import sys
 
 from bifrost_admin import connect
 from bifrost_authority import Authority, LOADING
+from bifrost_durable import publish
 from bifrost_control import digest, marker, pack
 from bifrost_dataset import InFlight, Isolated
 from bifrost_evidence import Evidence
@@ -27,10 +27,7 @@ def checkpoint(control, path):
     body = pack(dict(format="C19", tip=tip, history=list(control.log.history())))
     if control.current()[1] != tip:
         raise InFlight("history changed during backup")
-    with Path(path).open("xb") as out:
-        out.write(body)
-        out.flush()
-        os.fsync(out.fileno())
+    publish(path, body)
     return sha256(body).hexdigest()
 
 
