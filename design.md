@@ -1,6 +1,6 @@
 # Bifrost 设计与验收
 
-**现行范围**见 [Phase 3 设计与验收](phase3.md)、[Phase 4 故障与一致性](phase4.md)、[Phase 5 多类型与 Hash](phase5.md)、[Phase 6 Set 与同槽事务](phase6.md)、[Phase 7 有序集合](phase7.md)、[Phase 8 列表与队列](phase8.md)、[Phase 9 同槽键空间](phase9.md)、[Phase 10 条件事务](phase10.md)、[Phase 11 快照](phase11.md)、[Phase 12 续期](phase12.md)、[Phase 13 混合事务](phase13.md)、[Phase 14 客户端](phase14.md)、[Phase 15 租约队列](phase15.md)、[Phase 16 业务事务](phase16.md)、[Phase 17 跨槽投递](phase17.md)、[Phase 18 故障恢复](phase18.md)、[Phase 19 共享控制库](phase19.md)、[Phase 20 服务端隔离](phase20.md)、[Phase 21 多订阅](phase21.md)、[Phase 22 归档](phase22.md)、[Phase 23 系统验收](phase23.md)、[Phase 24 动态订阅](phase24.md)、[Phase 25 操作查证](phase25.md)、[Phase 26 重建](phase26.md)、[Phase 27 保留](phase27.md)、[Phase 28 切换](phase28.md)、[Phase 29 组合验收](phase29.md)、[Phase 30 封存前校验](phase30.md)、[Phase 31 分批重建](phase31.md)、[Phase 32 长生命周期](phase32.md)、[Phase 33 多节点分区](phase33.md) 与 [Phase 34 候选验收](phase34.md)。后续工作以正确性验证为主，每项提供可复现测试，注明通过情况、失败与未覆盖风险。
+[开发计划](ROADMAP.md)定义 V1.0 的产品边界。下表列出当前存储设计与对应的验证入口。历史阶段代号用于追溯，拆分后的组合尚未验收。
 
 | 扩展 | 设计约束 | 验收入口 |
 | --- | --- | --- |
@@ -41,50 +41,22 @@
 | P12 条件期限 | 锁后过期不能续期，恢复原响应不延长租约 | [续期断点](tests/p12_lease.py) |
 | P13 混合原子写 | 先验证所有目标和依赖，任意末项失败时不得部分写入 | [状态模型](tests/p13_apply.py)、[集群](tests/p13_cluster.py) |
 | P14 客户端 | 发送前持久化身份，断连后只查回执 | [进程故障](tests/p14_client.py) |
-| P15 任务投递 | 租约版本约束确认与续期，旧持有者不得删除继任者状态 | [队列](tests/p15_queue.py)、[模型](tests/p15_model.py)、[演练](tests/p15_recovery.py) |
-| P16.0～P16.2 签发版本 | 已提交后的键版本作为结果同事务保存，取回回执不会取得后续签发权限 | [签发](tests/p16_lease.py)、[版本](tests/p16_versions.py) |
-| P16.3～P16.5 业务完成 | 一次比较全部业务约束、任务、业务 ID 与事件，整笔提交 | [原子性](tests/p16_business.py)、[业务身份](tests/p16_idempotency.py)、[发件箱](tests/p16_outbox.py) |
-| P16.6～P16.7 应用恢复 | 重开日志后只查询，旧备份与历史结果分开处理 | [丢确认](tests/p16_sdk.py)、[备份](tests/p16_restore.py) |
-| P16.8～P16.9 验收 | 独立模型、并发历史、提交断点和三副本 | [本地入口](tests/phase16.sh) |
-| P17.0～P17.2 目标事务 | 事件身份、业务修改与永久消费记录在目标槽的语义绑定 | [重现](tests/p17_gap.py)、[收件箱](tests/p17_inbox.py) |
-| P17.3～P17.5 跨槽投递 | 先登记再发送，旧尝试封存后才允许再派发，ACK 必须有目标证据 | [Cluster](tests/p17_cluster.py)、[进程中断](tests/p17_crash.py) |
-| P17.6～P17.7 外部消费与恢复 | SQLite 独立事务、双端快照与只读差异检查 | [SQLite](tests/p17_sqlite.py)、[恢复](tests/p17_restore.py) |
-| P17.8～P17.9 故障验收 | 独立状态模型、目标事务线性化、跨槽状态核对和三副本 | [本地入口](tests/phase17.sh) |
-| P18.0～P18.3 身份与隔离 | 独立登记，进度与业务同事务，旧命令不得越过代次 | [身份](tests/p18_identity.py)、[旧请求](tests/p18_guard.py) |
-| P18.4～P18.6 证据与接管 | 只读检查、按原回执结算、显式条件切换、恢复可续接 | [证据](tests/p18_evidence.py)、[接管](tests/p18_admin.py) |
-| P18.7～P18.9 恢复验收 | 双集群、独立备份、进程死亡、并发历史与三副本 | [恢复](tests/p18_restore.py)、[本地入口](tests/phase18.sh) |
-| P19 共享控制库 | 追加与末端同事务、冻结阻止后续登记、丢失确认查原记录、仅可信最新检查点可恢复 | [并发](tests/p19_history.py)、[三方恢复](tests/p19_restore.py)、[本地入口](tests/phase19.sh) |
-| P20 服务端隔离 | 主键和次键均检查，标记永不过期，锁后限制代次及进度，含保护数据时归档 v9 | [协议](tests/p20_commands.py)、[本地入口](tests/phase20.sh) |
-| P21 多订阅 | 发布绑定完整成员表，独立消费、领取与确认，汇总前逐人核实 | [独立消费](tests/p21_independent.py)、[本地入口](tests/phase21.sh) |
-| P22 控制历史归档 | 冻结后先持久化历史段再回收在线前缀，缺段时拒绝，恢复后原末端保持不变 | [中断](tests/p22_crash.py)、[本地入口](tests/phase22.sh) |
-| P23 系统验收 | 迁移保留部分进度，入口与存储故障不产生额外消费，最终逐单核对 | [随机演练](tests/p23_campaign.py)、[本地入口](tests/phase23.sh) |
-| P24 动态订阅 | 发布原子绑定版本、原历史逐人确认、排空后退出、同名新身份 | [模型](tests/p24_model.py)、[历史](tests/p24_history.py)、[本地入口](tests/phase24.sh) |
-| P25 成员变更 | 计划永久登记、决议归因、跨流对账、备份集预检 | [管理](clients/python/bifrost_managed.py)、[双集群](tests/p25_outage.py) |
-| P26 补发与重建 | 独立目标、固定选择、按实际消费顺序接续 | [重建](clients/python/bifrost_replay.py)、[中断](tests/p26_replay.py) |
-| P27 历史保留 | 备份引用、行数窗口与冗余段回收 | [保留](clients/python/bifrost_retention.py)、[回收](tests/p27_retention.py) |
-| P28 部署接管 | 绑定新部署、全组封存原控制库、成员优先恢复 | [切换](clients/python/bifrost_failover.py)、[演练](tests/p28_failover.py) |
-| P29 组合验收 | 逐单查证、原名单汇总、归档后重建 | [随机历史](tests/p29_soak.py)、[双集群](tests/p29_system.py) |
-| P30 恢复前校验 | 原端和目标逐项比对、绑定审批、生产者优先封存且最后激活 | [损坏](tests/p30_preflight.py)、[并发与中断](tests/p30_faults.py) |
-| P31 分批重建 | 固定选择、逐页编码上限、顺序接续、原义务不变 | [边界](tests/p31_bounds.py)、[跨批](tests/p31_rebuild.py) |
-| P32 长期一致性 | 同一组原始身份跨多个代次、迁移、重启和恢复 | [生命周期](tests/p32_lifetime.py) |
-| P33 多节点故障 | 两套三投票副本、多数丢失、过期授权、原帧查证 | [分区恢复](tests/p33_partition.py) |
-| P34 候选验收 | 新旧工具、回执与实际封存、全量正确性 | [升级](tests/p34_upgrade.py)、[串行回归](tests/regression.sh)、[评审](phase34.md) |
-| P35 共同回退 | 独立最新回执、控制历史连续性、唯一接管决定和原端封存证明 | [共同回退](tests/p35_rollback.py)、[控制替换](tests/p35_recovery.py) |
-| P36 分片与容量 | 同一快照、全局顺序、分片恢复期间隔离、逐笔重建 | [边界](tests/p36_limits.py)、[分片](tests/p36_shards.py)、[成员](tests/p36_group.py)、[长历史](tests/p36_history.py) |
-| P37 持久性与时间 | 文件和目录同步、WAL 和客户端记录、残留锁、租约及过期 | [存储失败](tests/p37_files.py)、[时间与重启](tests/p37_time.py) |
-| P38 独立集群分区 | PD 换主、单向丢弃与重连、逐笔查询业务和审批结果 | [拓扑](tests/p38_topology.py)、[分区历史](tests/p38_partition.py) |
-| P39 综合恢复 | 同一数据集升级、损坏替换、接管中断、拒绝旧整套及降级 | [旧版构建](tests/p39_upgrade.py)、[演练](tests/p39_campaign.py)、[独立复算](tests/p39_verify.py)、[评审](phase39.md) |
-| P40 恢复准入 | 同一读快照核对 08，创建槽根与导入互斥，重试沿用原代次 | [存储](src/storage/recovery.rs)、[交错](tests/p40_restore.py)、[操作](phase40.md) |
-| P41 决定登记 | 唯一生产者登记、审批期限、唯一后继和封存前缀 | [登记](clients/python/bifrost_registry.py)、[交接](phase41.md) |
-| P42 证据保留 | 进入发送门前记录，过期原控制请求核对原端，矛盾证据隔离 | [清单](clients/python/bifrost_requests.py)、[判据](phase42.md) |
-| P43 容量和回收 | 单条、分片、全量预算，入账顺序、归档引用和逻辑去重 | [重建](tests/p43_history.py)、[容量规划](phase43.md) |
-| P44 连续灾难恢复 | 升级后同一组数据三次恢复，逐轮复算责任、请求和余额 | [演练](tests/p44_campaign.py)、[核验](tests/p44_verify.py)、[评审](phase44.md) |
+| P16 版本回执 | 返回同一事务产生的版本，历史结果不能获得新版本 | [版本](tests/p16_versions.py)、[跨节点](tests/p16_cluster.py) |
+| P18 Region | 上下两段都可路由后才视为切分就绪 | [PD 可见性](tests/p18_regions.py) |
+| P20 兼容 | 保护标记、全键检查及受保护数据的 V9 备份 | [协议](tests/p20_commands.py)、[归档](tests/p20_restore.py) |
+| P33 多副本 | 查证提交结果，交接后旧入口拒绝写入 | [多数派](tests/p33_partition.py) |
+| P36 分片快照 | 核验行数、大小、次序、快照身份和恢复进度 | [单文件](tests/p36_limits.py)、[分片](tests/p36_shards.py) |
+| P37 持久化故障 | 发布中断、过期、日志不可写、残留锁与热缓存 | [文件](tests/p37_files.py)、[时钟](tests/p37_time.py) |
+| P38 多节点 | PD 换主、失去多数、请求与响应隔离 | [三 PD 三 TiKV](tests/p38_topology.py) |
+| P40 恢复代次 | 导入与建槽互斥，拒绝恢复前已准入的旧写 | [基线](tests/p40_baseline.py)、[交错](tests/p40_restore.py) |
+| P42 未决请求 | 日志或回执缺失时不推断执行结果 | [WAL 与回执](tests/p42_model.py) |
+| P43 容量与 GC | 逐项核验 V10 边界、损坏检测与快照失效 | [容量](tests/p43_capacity.py)、[存储](tests/p43_storage.py)、[GC](tests/p43_gc.rs) |
 
 ## 历史原型范围
 
 项目整体设计、组件关系和读写时序见[架构设计](architecture.md)。本文保留四命令原型的实现边界和分阶段验收条件。
 
-目标是验证 Valkey 9.1.x 能否把单键操作异步交给 TiKV，并在并发写、断连、重启和槽位换主时保持正确。先建立直接提交、无缓存的基线，再单独测缓存收益。范围以本文件为准。[原方案评审](feasibility.md) 保留历史分析。
+目标是验证 Valkey 9.1.x 能否把单键操作异步交给 TiKV，并在并发写、断连、重启和槽位换主时保持正确。先建立直接提交、无缓存的基线，再单独测缓存收益。当前发布范围见 [V1.0 计划](ROADMAP.md)。[原方案评审](feasibility.md) 保留历史分析。
 
 ## 1. 协议边界
 

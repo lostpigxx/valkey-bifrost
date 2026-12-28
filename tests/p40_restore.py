@@ -9,8 +9,6 @@ from p4_quorum import stopped as suspend
 
 from gate import blocked, control
 from module import Client, valkey
-from p15_queue import Queue, LostLease, fails
-from p16_history import Capture, Session, capture
 from p20_commands import apply
 from p36_shards import stopped, run, X
 from receipts import token
@@ -32,13 +30,12 @@ def run_case(root):
         assert c("BR.HSET", H, "f", "v") == c("BR.SADD", S, "m") == 1
         assert c("BR.ZADD", Z, 2, "m") == c("BR.RPUSH", L, 1) == 1
         assert c("BR.PEXPIRE", H, 600000) == 1
-        for n in range(90):
+        # Guarantee a second import batch without depending on queue records.
+        for n in range(150):
             assert c("BR.SET", f"{{demo}}pad{n}", n) == "OK"
-        q = Queue(Session(root/"live", c), b"old")
-        assert q.enqueue(b"job", b"work")
-        old = q.claim(b"job", 120000)
-        held = Queue(Capture(root/"held", c), q.name)
-        frame = capture(lambda: held.ack(old, b"late"))
+        # Retain a pre-restore APPLYV frame for the original physical version.
+        version = c("BR.GETV", X)[1]
+        frame = apply((X, version, "SET", b"late"))
         run("export-shards", pd, path)
         run("export", pd, atomic)
     with tikv() as pd, ExitStack() as stack:
@@ -89,10 +86,10 @@ def run_case(root):
         assert c("BR.RESULT", X, rid, "WITHSTATUS") == [b"COMMITTED", 42]
         assert c("BR.RESULT", X, cond[-1], "WITHSTATUS") == [b"MISSING", None]
         run("verify", pd, path)
-        assert c("BR.CAS", X, v, 1) == 0 and c(*frame) == 0
-        fails(LostLease, lambda: Queue(Session(root/"new", c), q.name).renew(old, 100000))
+        assert c("BR.CAS", X, v, 1) == 0 and c(*frame) == [0, []]
+        assert c("BR.RESULT", X, frame[-1], "WITHSTATUS") == [b"COMMITTED", [0, []]]
         assert c("BR.GET", X) == b"42"
-        print("P40 matrix 7 writers 5 types 7 controls 2 cuts old lease denied", rid.hex())
+        print("P40 matrix 7 writers 5 types 7 controls 2 cuts old version denied", rid.hex())
 
     with tikv() as pd, valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
         with control("import_empty", "import", pd, path) as (gate, proc):

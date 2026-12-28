@@ -8,7 +8,7 @@ from shutil import copyfile
 
 from module import Client as Raw, valkey
 from p14_client import Client, fails, Unresolved
-from p16_model import Session
+from sdk_session import Session
 from stack import tikv, wait
 
 K = b"{demo}evidence"

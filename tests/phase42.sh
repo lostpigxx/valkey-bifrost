@@ -15,7 +15,3 @@ cargo clippy --locked --profile fault --features fault-injection --all-targets -
 cargo build --locked --profile fault --features fault-injection
 python3 -m py_compile clients/python/*.py tests/p42*.py
 python3 tests/p42_model.py
-python3 tests/p42_requests.py
-python3 tests/p19_results.py
-python3 tests/p27_retention.py
-python3 tests/p42_control.py

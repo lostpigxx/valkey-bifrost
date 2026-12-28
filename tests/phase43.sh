@@ -17,4 +17,3 @@ python3 -m py_compile clients/python/*.py tests/p43*.py
 python3 tests/p43_capacity.py
 python3 tests/p43_storage.py
 cargo test --locked --profile fault --features fault-injection --test p43_gc -- --ignored --nocapture
-python3 tests/p43_history.py

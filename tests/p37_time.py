@@ -10,8 +10,7 @@ from gate import blocked, crash
 from module import Client as Raw, valkey
 from p4_quorum import stopped
 from p14_client import Unresolved, ServerError, fails
-from p15_queue import Queue, LostLease
-from p16_history import Session, Capture, capture
+from sdk_session import Session
 from receipts import token
 from regions import split
 from restore import ctl
@@ -35,26 +34,20 @@ def skew(root, peer):
     assert result.applied
     rid = result.ticket.id
     assert peer("BR.RESULT", name, rid, "WITHSTATUS") == [b"COMMITTED", 1]
-    q = Queue(client, b"clock")
-    job = b"lease"
-    assert q.enqueue(job, b"same")
-    prior = q.claim(job, 500)
-    held = Queue(Capture(root/"held", peer), q.name)
-    frame = capture(lambda: held.ack(prior, b"obsolete"))
-    ticket, = held.client.pending()
-    assert ticket.id == frame[-1]
-    assert peer("BR.RESULT", ticket.key, ticket.id, "WITHSTATUS") == [b"MISSING", None]
-    wait(lambda: q.state(job).lease is None)
-    current = q.claim(job, 60000)
-    assert current.attempt == 2 and current.owner != prior.owner
-    assert peer(*frame) == 0
-    assert held.client.resolve(ticket.id, refresh=True).applied is False
-    fails(LostLease, lambda: q.renew(prior, 60000))
-    assert q.ack(current, b"accepted").applied and q.state(job).result == b"accepted"
+    # Preserve delayed-write coverage without a queue or a business lease.
+    key = b"{demo}expiring"
+    assert peer("BR.SET", key, b"old", "PX", 500) == "OK"
+    version = peer("BR.GETV", key)[1]
+    wait(lambda: peer("BR.GET", key) is None)
+    assert peer("BR.SET", key, b"new") == "OK"
+    conflict = client.applyv((key, version, "SET", b"obsolete"))
+    assert not conflict.applied
+    assert not client.resolve(conflict.ticket.id, refresh=True).applied
+    assert peer("BR.GET", key) == b"new"
     wait(lambda: str(peer("BR.RESULT", name, rid, "WITHSTATUS")).startswith("-IDEXPIRED"))
     fails(Unresolved, lambda: client.resolve(rid, refresh=True))
     assert peer("BR.GET", name) == b"fresh"
-    print("P37 clock", rid.hex(), "COMMITTED expired", ticket.id.hex(), "MISSING conflict lease 2")
+    print("P37 clock", rid.hex(), "COMMITTED expired", conflict.ticket.id.hex(), "stale version rejected")
 
 
 def exercise(root, pd, start):

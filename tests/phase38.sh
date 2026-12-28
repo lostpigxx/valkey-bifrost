@@ -14,4 +14,4 @@ set -x
 cargo clippy --locked --profile fault --features fault-injection --all-targets -- -D warnings
 cargo build --locked --profile fault --features fault-injection
 python3 -m py_compile clients/python/*.py tests/p38*.py
-python3 tests/p38_partition.py
+python3 tests/p38_topology.py

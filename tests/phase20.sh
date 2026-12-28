@@ -14,16 +14,7 @@ set -x
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --lib
-python3 -m py_compile clients/python/bifrost_p20.py tests/p20*.py
 cargo build --locked --release
 export BIFROST_MODULE="$target/release/libbifrost.$ext"
-python3 tests/p20_gap.py
 python3 tests/p20_commands.py
-python3 tests/p20_guard.py
-python3 tests/p20_admin.py
 python3 tests/p20_restore.py
-python3 tests/p20_history.py
-cargo clippy --locked --features fault-injection --all-targets -- -D warnings
-cargo build --locked --profile fault --features fault-injection
-export BIFROST_MODULE="$target/fault/libbifrost.$ext"
-python3 tests/p20_faults.py

@@ -1,9 +1,13 @@
 """Raw RESP across all write families. The marker and every V1 must agree."""
 from dataclasses import replace
 from secrets import token_hex
+import sys
 
-from module import Client, valkey
-from p18_control import fixture
+from module import ROOT, Client, valkey
+from regions import split
+from stack import tikv
+
+sys.path.insert(0, str(ROOT/"clients/python"))
 from bifrost_dataset import Stamp
 from receipts import token
 
@@ -110,10 +114,13 @@ def exercise(c, other):
     print("Raw write isolation, full key discovery, marker rules, conflicts and old frames passed")
 
 
-def check(root, ports):
-    with Client(ports[0]) as c, Client(ports[-1]) as other:
-        exercise(c, other)
-
-
 if __name__ == "__main__":
-    fixture(check)
+    with valkey("backend=memory") as port, Client(port) as c, Client(port) as other:
+        exercise(c, other)
+    with tikv() as pd:
+        boundary = split(pd)
+        with (valkey(f"pd_endpoints={pd}") as first,
+              valkey(f"pd_endpoints={pd}", "cache_entries=64") as second,
+              Client(first) as c, Client(second) as other):
+            exercise(c, other)
+        assert boundary()

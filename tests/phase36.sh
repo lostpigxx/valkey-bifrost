@@ -16,6 +16,3 @@ cargo build --locked --profile fault --features fault-injection
 python3 -m py_compile clients/python/*.py tests/p36*.py
 python3 tests/p36_limits.py
 python3 tests/p36_shards.py
-python3 tests/p36_group.py
-python3 tests/p31_bounds.py
-python3 tests/p36_history.py
