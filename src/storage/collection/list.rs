@@ -324,13 +324,12 @@ impl Store {
             }
             return self.write_collection(req, names).await;
         }
-        let client = self.client().await?;
+        let client = self.offline_client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
         let version = ts.version();
         let now = ts.physical as u64;
-        let mut snapshot = client
-            .snapshot(ts, TransactionOptions::new_optimistic().read_only())
-            .with_read_locks(self.reads.locks.clone());
+        let (snapshot, incarnation) = ready_snapshot(client, ts).await?;
+        let mut snapshot = snapshot.with_read_locks(self.reads.locks.clone());
         let keys = [
             slot_key(slot),
             stripe_key(slot, stripe(name)),
@@ -346,13 +345,20 @@ impl Store {
                     return Ok(Reply::Value(None));
                 };
                 let state = plan.state(name)?;
-                let reply = cached_index(cache, &key, state, now, h.expires, async {
-                    #[cfg(feature = "fault-injection")]
-                    tikv_client::test_gate::pause("list_fill").await;
-                    let v = snapshot.get(key.clone()).await.map_err(unavailable)?;
-                    check_snapshot(client, version).await?;
-                    Ok(v)
-                })
+                let reply = cached_index(
+                    cache,
+                    &recovery::cache_key(incarnation, &key),
+                    state,
+                    now,
+                    h.expires,
+                    async {
+                        #[cfg(feature = "fault-injection")]
+                        tikv_client::test_gate::pause("list_fill").await;
+                        let v = snapshot.get(key.clone()).await.map_err(unavailable)?;
+                        check_snapshot(client, version).await?;
+                        Ok(v)
+                    },
+                )
                 .await?;
                 check_snapshot(client, version).await?;
                 return Ok(reply);

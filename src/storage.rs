@@ -16,7 +16,9 @@ mod metrics;
 mod object;
 mod protection;
 mod receipt;
+mod recovery;
 mod stamp;
+pub(crate) use recovery::ready_snapshot;
 mod string;
 mod sweep;
 pub use cross::MAX_BATCH;
@@ -200,10 +202,7 @@ impl Store {
         // A sharded import stores a non-incarnation in 08 until the entire
         // validated namespace is present. Even a warm frontend must check it.
         let client = self.offline_client().await?;
-        let ts = client.current_timestamp().await.map_err(unavailable)?;
-        let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
-        let raw = view.get(vec![8u8]).await.map_err(unavailable)?;
-        stamp::incarnation(raw.as_ref())?;
+        recovery::current(client).await?;
         Ok(client)
     }
 
@@ -229,9 +228,9 @@ impl Store {
         if slot >= 16384 {
             return Err(Error::Arguments);
         }
-        let client = self.client().await?;
+        let client = self.offline_client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
-        let mut snapshot = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        let (mut snapshot, _) = ready_snapshot(client, ts).await?;
         let mut keys = stripes(slot);
         keys.push(slot_key(slot));
         let values = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
@@ -247,7 +246,7 @@ impl Store {
         let epoch = self.owner.epoch.checked_add(1).ok_or(Error::Overflow)?;
         let owner = Owner { id: next_id, epoch };
         let (mut tx, values) =
-            lock_current(&self.metrics, self.client().await?, slot, None).await?;
+            lock_current(&self.metrics, self.offline_client().await?, slot, None).await?;
         let staged = async {
             let authority = Authority::decode(slot, values)?;
             authority.root.check(self.owner)?;
@@ -386,7 +385,7 @@ impl Store {
         }
 
         if req.is_read() {
-            let client = self.client().await?;
+            let client = self.offline_client().await?;
             let batch = self.reads.register(
                 &meta,
                 (self.cache.is_none() || !matches!(req.op, Operation::Get)).then_some(&key),
@@ -413,18 +412,32 @@ impl Store {
             state.check(self.owner)?;
             if let Operation::Hash(op) = &req.op {
                 return self
-                    .read_hash(&req, op, state, view.values.get(&key), now, snapshot())
+                    .read_hash(
+                        &req,
+                        op,
+                        state,
+                        view.values.get(&key),
+                        (now, view.incarnation),
+                        snapshot(),
+                    )
                     .await;
             }
             let marker = if let (Operation::Get, Some(cache)) = (&req.op, &self.cache) {
                 let reply = cache
-                    .read(&key, state, now, async {
-                        let raw = snapshot().get(key.clone()).await.map_err(unavailable)?;
-                        if object::is_collection(raw.as_deref()) {
-                            return Err(Error::WrongType);
-                        }
-                        Ok(raw)
-                    })
+                    .read(
+                        &recovery::cache_key(view.incarnation, &key),
+                        state,
+                        now,
+                        async {
+                            #[cfg(feature = "fault-injection")]
+                            tikv_client::test_gate::pause("string_fill").await;
+                            let raw = snapshot().get(key.clone()).await.map_err(unavailable)?;
+                            if object::is_collection(raw.as_deref()) {
+                                return Err(Error::WrongType);
+                            }
+                            Ok(raw)
+                        },
+                    )
                     .await;
                 if reply != Err(Error::WrongType) {
                     return reply;
@@ -480,10 +493,17 @@ impl Store {
         meta: Vec<u8>,
         key: Vec<u8>,
         batch: &Batch,
+        admitted: Option<u64>,
     ) -> Result<Vec<Result<Reply>>> {
-        let client = self.client().await?;
-        let (mut tx, mut values) =
-            lock_current(&self.metrics, client, req.slot, Some((&meta, &key))).await?;
+        let client = self.offline_client().await?;
+        let (mut tx, mut values) = lock_set(
+            &self.metrics,
+            client,
+            req.slot,
+            Targets::Single(&meta, &key),
+            admitted,
+        )
+        .await?;
         let staged = async {
             // A snapshot get here could predate the transaction that just released the slot.
             let mut changes = Vec::with_capacity(3);
@@ -685,7 +705,7 @@ async fn lock_current(
         Some((meta, key)) => Targets::Single(meta, key),
         None => Targets::Handoff,
     };
-    lock_set(metrics, client, slot, targets).await
+    lock_set(metrics, client, slot, targets, None).await
 }
 
 async fn lock_set(
@@ -693,7 +713,13 @@ async fn lock_set(
     client: &TransactionClient,
     slot: u16,
     targets: Targets<'_>,
+    admitted: Option<u64>,
 ) -> Result<(Transaction, Map)> {
+    // Keep the original admission across every lock retry and group split.
+    let admitted = match admitted {
+        Some(id) => id,
+        None => recovery::current(client).await?,
+    };
     // Another process may commit between fetching for_update_ts and taking the
     // first lock, or concurrent Region requests can form a wait cycle.
     let retries = if !matches!(targets, Targets::Handoff) {
@@ -746,6 +772,10 @@ async fn lock_set(
                     let root = slot_key(slot);
                     if let Some(raw) = tx.get_for_update(root.clone()).await? {
                         values.insert(root, raw);
+                    } else {
+                        // No durable root yet. Hold the creation barrier through
+                        // prewrite, including for a handoff of an empty slot.
+                        tx.lock_keys([recovery::barrier(slot as u8)]).await?;
                     }
                 }
                 Ok(values)
@@ -753,6 +783,9 @@ async fn lock_set(
             .await;
         match locked {
             Ok(values) => {
+                if let Err(err) = recovery::check(client, admitted).await {
+                    return finish(metrics, tx, Err(err)).await;
+                }
                 #[cfg(feature = "fault-injection")]
                 tikv_client::test_gate::pause("locked").await;
                 return Ok((tx, values));

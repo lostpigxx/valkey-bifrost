@@ -36,13 +36,13 @@ struct Plan {
 }
 
 enum Decision {
-    Split,
+    Split(u64),
     Finished(Vec<Result<Reply>>),
 }
 
 enum Outcome {
     Done(Result<Reply>),
-    Single,
+    Single(u64),
 }
 
 struct Member {
@@ -275,12 +275,12 @@ impl Store {
             _ => false,
         };
         if !eligible || pool.limit == 1 {
-            return self.write(req, meta, key, batch).await;
+            return self.write(req, meta, key, batch, None).await;
         }
         // No backlog: spend a permit on a normal single-key transaction.
         let (_demand, plan) = pool.enter();
         if let Some(_permit) = pool.try_admit(plan.units) {
-            return self.write(req, meta, key, batch).await;
+            return self.write(req, meta, key, batch, None).await;
         }
 
         let (send, recv) = oneshot::channel();
@@ -307,7 +307,7 @@ impl Store {
             pool.observe_wait(elapsed.as_micros() as u64);
             group.retain(|m| !m.send.is_closed());
             if group.len() == 1 {
-                return self.write(req, meta, key, batch).await;
+                return self.write(req, meta, key, batch, None).await;
             }
             let result = self.commit_group(&group).await;
             match result {
@@ -317,10 +317,10 @@ impl Store {
                         let _ = m.send.send(Outcome::Done(reply));
                     }
                 }
-                Ok(Decision::Split) => {
+                Ok(Decision::Split(admitted)) => {
                     pool.splits.fetch_add(1, Relaxed);
                     for m in group {
-                        let _ = m.send.send(Outcome::Single);
+                        let _ = m.send.send(Outcome::Single(admitted));
                     }
                 }
                 Err(e) => {
@@ -335,7 +335,7 @@ impl Store {
         // A closed channel is never permission to run a second transaction.
         match recv.await.map_err(|_| Error::Unknown)? {
             Outcome::Done(answer) => answer.map(|reply| vec![Ok(reply)]),
-            Outcome::Single => self.write(req, meta, key, batch).await,
+            Outcome::Single(admitted) => self.write(req, meta, key, batch, Some(admitted)).await,
         }
     }
 
@@ -347,11 +347,14 @@ impl Store {
             .collect();
         keys.sort_unstable();
         keys.dedup();
+        let client = self.offline_client().await?;
+        let admitted = recovery::current(client).await?;
+        #[cfg(feature = "fault-injection")]
+        tikv_client::test_gate::pause("cross_admitted").await;
         if keys.len() != 3 * group.len() {
-            return Ok(Decision::Split);
+            return Ok(Decision::Split(admitted));
         }
         let metrics = &self.metrics;
-        let client = self.client().await?;
         let mut tx = metrics.txn_begin.time(begin(client)).await?;
         let mut current = match metrics.txn_lock.time(tx.batch_get_for_update(keys)).await {
             Ok(pairs) => by_key(pairs),
@@ -360,12 +363,15 @@ impl Store {
                 metrics.rollback(&mut tx).await?;
                 return if kind.is_some() {
                     metrics.cross_lock_splits.fetch_add(1, Relaxed);
-                    Ok(Decision::Split)
+                    Ok(Decision::Split(admitted))
                 } else {
                     Err(unavailable(e))
                 };
             }
         };
+        if let Err(err) = recovery::check(client, admitted).await {
+            return finish(metrics, tx, Err(err)).await;
+        }
         // Only the single-key path can safely initialize an absent stripe
         // while holding the fallback root. Split before buffering writes.
         // Replacing a Hash also requires its header lock. Split before staging.
@@ -375,7 +381,7 @@ impl Store {
         }) {
             metrics.rollback(&mut tx).await?;
             metrics.cross_cold_splits.fetch_add(1, Relaxed);
-            return Ok(Decision::Split);
+            return Ok(Decision::Split(admitted));
         }
         let now = match metrics.txn_clock.time(client.current_timestamp()).await {
             Ok(ts) => ts.physical as u64,
@@ -866,5 +872,29 @@ mod tests {
             .unwrap();
         assert_eq!(result, Ok(Reply::Number(2)));
         assert_eq!(off.cross_stats(), (0, 0, 0, 0));
+    }
+
+    #[cfg(feature = "fault-injection")]
+    #[tokio::test]
+    #[ignore = "requires a private empty cluster and cross_admitted gate"]
+    async fn restore_after_group_admission() {
+        let db = store();
+        let dir = std::path::PathBuf::from(std::env::var_os("BIFROST_TEST_DIR").unwrap());
+        let held = db.cross.slots.acquire_many(UNITS).await.unwrap();
+        let (first, second, ()) = tokio::join!(biased;
+        db.execute(inc(3101)), db.execute(set(3102,b"old")),
+        async {
+            drop(held);
+            tokio::time::timeout(Duration::from_secs(15), async {
+                while !dir.join("reached").exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
+            db.restore(Archive::default()).await.unwrap();
+            std::fs::write(dir.join("resume"), []).unwrap();
+        });
+        assert_eq!((first, second), (Err(Error::Corrupt), Err(Error::Corrupt)));
+        assert_eq!(db.export().await.unwrap().count(), 0);
+        assert_eq!(db.cross_stats(), (0, 0, 0, 0));
     }
 }

@@ -5,7 +5,7 @@ import json
 import secrets
 import struct
 
-from bifrost import Client, Ticket
+from bifrost import Client, Ticket, ServerError
 from bifrost_control import digest, pack
 from bifrost_dataset import InFlight, Isolated
 from bifrost_inbox import name, scan
@@ -170,7 +170,14 @@ class Authority:
                 raw = raw[len(LOADING)+32:]
             return raw
         head = tip()
-        receipt = self.client._request((b"BR.RESULT", self.head, ticket.id, b"WITHSTATUS"))
+        try:
+            receipt = self.client._request((b"BR.RESULT", self.head, ticket.id, b"WITHSTATUS"))
+        except ServerError as exc:
+            if not str(exc).startswith("IDEXPIRED "):
+                raise
+            # Expiry provides no verdict. An exact immutable ordinal and nonce
+            # can still prove this append on the original authority.
+            receipt = [b"MISSING", None]
         verdict = None
         if receipt != [b"MISSING", None]:
             if (not isinstance(receipt, list) or len(receipt) != 2 or receipt[0] != b"COMMITTED"

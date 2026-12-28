@@ -332,6 +332,23 @@ impl Archive {
     }
 }
 
+async fn check_empty(client: &TransactionClient, ts: tikv_client::Timestamp) -> Result<()> {
+    let version = ts.version();
+    let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+    for range in [vec![1u8]..vec![8u8], vec![8u8, 0]..vec![9u8]] {
+        if view
+            .scan_keys(range, 1)
+            .await
+            .map_err(unavailable)?
+            .next()
+            .is_some()
+        {
+            return Err(Error::NotEmpty);
+        }
+    }
+    check_snapshot(client, version).await
+}
+
 impl Store {
     pub async fn export(&self) -> Result<Archive> {
         Ok(self.scan_namespace(None, None).await?.0)
@@ -439,54 +456,22 @@ impl Store {
         Ok((archive, retired))
     }
 
-    /// Only for an offline, empty target. A shared pessimistic lock on the
-    /// slot-zero root serializes even imports with disjoint key sets.
+    /// Only for an offline, empty target. Lock the creation barriers before
+    /// checking emptiness. Never take a slot root before the barriers.
     pub async fn restore(&self, archive: Archive) -> Result<()> {
         archive.validate()?;
         let client = self.client().await?;
         let mut tx = begin(client).await?;
         let staged = async {
-            let guard = slot_key(0);
-            if tx
-                .get_for_update(guard.clone())
-                .await
-                .map_err(unavailable)?
-                .is_some()
-            {
-                return Err(Error::NotEmpty);
-            }
+            recovery::exclude_creators(&mut tx).await?;
             let previous = tx.get_for_update(vec![8u8]).await.map_err(unavailable)?;
             let ts = client.current_timestamp().await.map_err(unavailable)?;
             let version = ts.version();
             if stamp::incarnation(previous.as_ref())? >= version {
                 return Err(Error::Corrupt);
             }
-            let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
-            if view
-                .scan_keys(vec![1u8]..vec![8u8], 1)
-                .await
-                .map_err(unavailable)?
-                .next()
-                .is_some()
-            {
-                return Err(Error::NotEmpty);
-            }
-            if view
-                .scan_keys(vec![8u8, 0]..vec![9], 1)
-                .await
-                .map_err(unavailable)?
-                .next()
-                .is_some()
-            {
-                return Err(Error::NotEmpty);
-            }
-            check_snapshot(client, version).await?;
-            let keys: Vec<_> = archive
-                .rows
-                .keys()
-                .filter(|k| **k != guard)
-                .cloned()
-                .collect();
+            check_empty(client, ts).await?;
+            let keys: Vec<_> = archive.rows.keys().cloned().collect();
             for chunk in keys.chunks(128) {
                 if !tx
                     .batch_get_for_update(chunk.iter().cloned())

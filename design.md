@@ -74,6 +74,11 @@
 | P37 持久性与时间 | 文件和目录同步、WAL 和客户端记录、残留锁、租约及过期 | [存储失败](tests/p37_files.py)、[时间与重启](tests/p37_time.py) |
 | P38 独立集群分区 | PD 换主、单向丢弃与重连、逐笔查询业务和审批结果 | [拓扑](tests/p38_topology.py)、[分区历史](tests/p38_partition.py) |
 | P39 综合恢复 | 同一数据集升级、损坏替换、接管中断、拒绝旧整套及降级 | [旧版构建](tests/p39_upgrade.py)、[演练](tests/p39_campaign.py)、[独立复算](tests/p39_verify.py)、[评审](phase39.md) |
+| P40 恢复准入 | 同一读快照核对 08，创建槽根与导入互斥，重试沿用原代次 | [存储](src/storage/recovery.rs)、[交错](tests/p40_restore.py)、[操作](phase40.md) |
+| P41 决定登记 | 唯一生产者登记、审批期限、唯一后继和封存前缀 | [登记](clients/python/bifrost_registry.py)、[交接](phase41.md) |
+| P42 证据保留 | 进入发送门前记录，过期原控制请求核对原端，矛盾证据隔离 | [清单](clients/python/bifrost_requests.py)、[判据](phase42.md) |
+| P43 容量和回收 | 单条、分片、全量预算，入账顺序、归档引用和逻辑去重 | [重建](tests/p43_history.py)、[容量规划](phase43.md) |
+| P44 连续灾难恢复 | 升级后同一组数据三次恢复，逐轮复算责任、请求和余额 | [演练](tests/p44_campaign.py)、[核验](tests/p44_verify.py)、[评审](phase44.md) |
 
 ## 历史原型范围
 

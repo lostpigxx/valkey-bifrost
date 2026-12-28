@@ -47,6 +47,10 @@ def validate(path):
             at += 8+k+v
             if at > len(body) or name <= last:
                 raise Isolated("out of order or truncated shard record")
+            # 02 is either an encoded String (8-byte TTL + payload) or a
+            # smaller collection marker. Receipt limits are format-specific.
+            if name[:1] == b"\x02" and (k > 4096+3 or v > (1 << 20)+8):
+                raise Isolated("oversized data record")
             last = name
         if at != len(body):
             raise Isolated("trailing shard bytes")

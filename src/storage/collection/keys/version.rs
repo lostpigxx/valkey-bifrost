@@ -123,13 +123,12 @@ impl Store {
             keys.insert(stripe_key(slot, stripe(name)));
             keys.insert(header_key(slot, name));
         }
-        let client = self.client().await?;
+        let client = self.offline_client().await?;
         let cluster = client.cluster_id().await;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
         let (now, version) = (ts.physical as u64, ts.version());
-        let mut snapshot = client
-            .snapshot(ts, TransactionOptions::new_optimistic().read_only())
-            .with_read_locks(self.reads.locks.clone());
+        let (snapshot, _) = ready_snapshot(client, ts).await?;
+        let mut snapshot = snapshot.with_read_locks(self.reads.locks.clone());
         let mut view = by_key(snapshot.batch_get(keys).await.map_err(unavailable)?);
         if let VersionRead::Fields(fields, _) = read {
             if let Some(h) = Plan::new(req, self.owner, &view, now)

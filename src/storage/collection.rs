@@ -279,9 +279,9 @@ impl Store {
         let lanes = ids.iter().map(|&id| lane_index(slot, id)).collect();
         let _tickets = Lane::enter_all(&self.lanes, &lanes, req).await?;
         // Reserve every affected lane before the first asynchronous storage read.
-        let client = self.client().await?;
+        let client = self.offline_client().await?;
         let (mut tx, mut view) =
-            lock_set(&self.metrics, client, slot, Targets::Many(meta, data)).await?;
+            lock_set(&self.metrics, client, slot, Targets::Many(meta, data), None).await?;
         let staged = async {
             view.extend(by_key(
                 tx.batch_get_for_update(heads).await.map_err(unavailable)?,

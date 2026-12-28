@@ -6,6 +6,7 @@ use bifrost::{
 use std::{env, process::ExitCode, time::Duration};
 use std::{fs::File, io::Read, path::Path};
 const USAGE: &str = "usage: bifrost-ctl PD[,PD...] SLOT [EXPECTED_OWNER EXPECTED_EPOCH NEW_OWNER | sweep OWNER EPOCH | check OWNER EPOCH]
+       bifrost-ctl recovery-status PD
        bifrost-ctl export PD FILE
        bifrost-ctl verify [PD] FILE
        bifrost-ctl import PD FILE
@@ -39,6 +40,15 @@ fn sharded(path: &str) -> bool {
 
 async fn run(args: &[String]) -> Result<(), String> {
     match args {
+        [op, pd] if op == "recovery-status" => {
+            println!(
+                "{}",
+                connect(pd)
+                    .recovery_status()
+                    .await
+                    .map_err(|e| e.message())?
+            );
+        }
         [op, pd, path] if op == "export-shards" || op == "resume-export" => {
             let count = connect(pd)
                 .export_shards(Path::new(path), op == "resume-export")

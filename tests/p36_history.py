@@ -21,21 +21,22 @@ from stack import tikv, wait
 SIZES = (127, 128, 129, 1024, 4096)
 
 
-def history(p, old):
+def history(p, old, count=4096, label="P36"):
+    assert count in (4096, 8192, 16384)
     stream = Dynamic.enroll(p, [old])
     q = stream.queue
     publications = {}
     # Build the long history with the same immutable completion primitive as P21.
     # Each two-event completion tests the real head in the protected transaction.
-    for i in range(2048):
+    for i in range(count//2):
         oid = b"history"+i.to_bytes(2, "big")
         events = (Event(b"one", oid), Event(b"two", oid))
         row = Completion(oid, oid, b"done", (), events, stream._active.token)
         _append(q, row, extra=[(_head(q), _expect(q, row.membership), "CHECK")])
         for j, event in enumerate(events):
             publications[q.outbox.event_id(oid, j)] = event
-    assert len(publications) == 4096
-    print("P36 publications", len(publications))
+    assert len(publications) == count
+    print(label, "publications", len(publications))
     flow = Relay(old)
     roster = flow.queue.lookup(_ROSTER)
     accepted, expected, amount = {}, [], 0
@@ -43,8 +44,8 @@ def history(p, old):
     # publication order and receipt order disagree across every batch boundary.
     order = list(publications)
     digest = sha256(b"P24"+stream._active.token).digest()
-    for i in range(4096):
-        eid = order[(i*173+37) % 4096]
+    for i in range(count):
+        eid = order[(i*173+37) % count]
         op = sha256(b"projection21:"+digest+eid).digest()
         row = _record(op, eid, (publications[eid],))
         _append(flow.queue, row, binding=roster)
@@ -60,7 +61,7 @@ def history(p, old):
         expected.append(amount)
         accepted[key] = eid
         if (i+1) % 512 == 0:
-            print("P36 credited", i+1, amount)
+            print(label, "credited", i+1, amount)
     evidence = Evidence(old)
     assert list(evidence.accepted) == list(accepted)
     assert set(evidence.require_consistent().values()) == {"delivered"}

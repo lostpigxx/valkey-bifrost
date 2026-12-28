@@ -387,6 +387,8 @@ impl Store {
         let rows = image.archive.rows.iter().collect::<Vec<_>>();
         if !resume {
             let gate = image.progress(0);
+            #[cfg(feature = "fault-injection")]
+            tikv_client::test_gate::pause("import_empty").await;
             self.stage_rows(client, raw, Some(gate.clone()), &[])
                 .await?;
             raw = Some(gate);
@@ -421,8 +423,19 @@ impl Store {
     ) -> Result<()> {
         let mut tx = begin(client).await?;
         let staged = async {
+            let opening = rows.is_empty() && next.is_some();
+            if opening {
+                recovery::exclude_creators(&mut tx).await?;
+            }
             if tx.get_for_update(vec![8u8]).await.map_err(unavailable)? != expected {
                 return Err(Error::NotEmpty);
+            }
+            if opening {
+                check_empty(
+                    client,
+                    client.current_timestamp().await.map_err(unavailable)?,
+                )
+                .await?;
             }
             if !rows.is_empty()
                 && !tx
@@ -452,5 +465,37 @@ impl Store {
         }
         .await;
         finish(&self.metrics, tx, staged).await
+    }
+}
+
+impl Store {
+    /// Diagnostic only. No generation observed here authorizes a resume.
+    pub async fn recovery_status(&self) -> Result<String> {
+        let client = self.offline_client().await?;
+        let ts = client.current_timestamp().await.map_err(unavailable)?;
+        let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        let raw = view.get(vec![8u8]).await.map_err(unavailable)?;
+        let cluster = client.cluster_id().await;
+        if let Some(bytes) = raw.as_deref().and_then(|b| b.strip_prefix(LOADING)) {
+            if bytes.len() != 36 {
+                return Err(Error::Corrupt);
+            }
+            let mut tail = &bytes[32..];
+            let count = length(&mut tail)?;
+            if count > ROWS {
+                return Err(Error::Corrupt);
+            }
+            use std::fmt::Write;
+            let mut seal = String::new();
+            for n in &bytes[..32] {
+                write!(seal, "{n:02x}").unwrap();
+            }
+            Ok(format!(
+                "cluster={cluster} state=isolated rows={count} manifest={seal}"
+            ))
+        } else {
+            let id = stamp::incarnation(raw.as_ref())?;
+            Ok(format!("cluster={cluster} state=ready incarnation={id}"))
+        }
     }
 }

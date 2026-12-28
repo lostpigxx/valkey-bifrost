@@ -325,18 +325,17 @@ impl Store {
             apply_memory(&mut db, slot, changes)?;
             return Ok(reply);
         }
-        let client = self.client().await?;
         let names = op.keys(&req.key);
         if op.is_read() {
+            let client = self.offline_client().await?;
             let ids: BTreeSet<_> = names.iter().map(|name| stripe(name)).collect();
             let meta: Vec<_> = ids.iter().map(|&id| stripe_key(slot, id)).collect();
             let data: Vec<_> = names.iter().map(|name| data_key(slot, name)).collect();
             let heads: Vec<_> = names.iter().map(|name| header_key(slot, name)).collect();
             let ts = client.current_timestamp().await.map_err(unavailable)?;
             let now = ts.physical as u64;
-            let mut snapshot = client
-                .snapshot(ts, TransactionOptions::new_optimistic().read_only())
-                .with_read_locks(self.reads.locks.clone());
+            let (snapshot, incarnation) = ready_snapshot(client, ts).await?;
+            let mut snapshot = snapshot.with_read_locks(self.reads.locks.clone());
             let keys = meta
                 .into_iter()
                 .chain(data)
@@ -350,11 +349,18 @@ impl Store {
                 if let (Some(cache), SetOp::Contains(m)) = (&self.cache, op) {
                     let key = member_key(slot, name, h.generation, m);
                     let state = Plan::new(req, self.owner, &view, now).state(name)?;
-                    return cached_member(cache, &key, state, now, h.expires, async {
-                        #[cfg(feature = "fault-injection")]
-                        tikv_client::test_gate::pause("set_fill").await;
-                        snapshot.get(key.clone()).await.map_err(unavailable)
-                    })
+                    return cached_member(
+                        cache,
+                        &recovery::cache_key(incarnation, &key),
+                        state,
+                        now,
+                        h.expires,
+                        async {
+                            #[cfg(feature = "fault-injection")]
+                            tikv_client::test_gate::pause("set_fill").await;
+                            snapshot.get(key.clone()).await.map_err(unavailable)
+                        },
+                    )
                     .await;
                 }
                 if matches!(op, SetOp::All | SetOp::Scan(_) | SetOp::Calculate(..)) {

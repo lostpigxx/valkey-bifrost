@@ -43,7 +43,7 @@ impl Store {
         let ts = client.current_timestamp().await.map_err(unavailable)?;
         let cutoff = ts.physical as u64;
         let version = ts.version();
-        let mut view = client.snapshot(ts, TransactionOptions::new_optimistic().read_only());
+        let (mut view, admitted) = ready_snapshot(client, ts).await?;
         let mut deleted = [0; 3];
         for kind in [2, 3, 5, 6, 7] {
             let mut start = prefix(kind, slot);
@@ -76,7 +76,10 @@ impl Store {
                             return Err(Error::Corrupt);
                         }
                         check_snapshot(client, version).await?;
-                        if !h.live(cutoff) && self.retire(slot, name, Candidate::Expired(h)).await?
+                        if !h.live(cutoff)
+                            && self
+                                .retire(admitted, slot, name, Candidate::Expired(h))
+                                .await?
                         {
                             deleted[0] += 1;
                         }
@@ -90,7 +93,12 @@ impl Store {
                         }
                         let (name, generation, _) = object::field_parts(&key)?;
                         if self
-                            .retire(slot, name, Candidate::Field(&key, generation, &raw))
+                            .retire(
+                                admitted,
+                                slot,
+                                name,
+                                Candidate::Field(&key, generation, &raw),
+                            )
                             .await?
                         {
                             deleted[2] += 1;
@@ -100,7 +108,7 @@ impl Store {
                     let (_, expires) = entry(&key, &raw)?;
                     if expires != 0
                         && expires <= cutoff
-                        && self.remove_expired(slot, key, raw).await?
+                        && self.remove_expired(admitted, slot, key, raw).await?
                     {
                         deleted[(kind - 2) as usize] += 1;
                     }
@@ -113,7 +121,13 @@ impl Store {
         Ok(deleted)
     }
 
-    async fn retire(&self, slot: u16, name: &[u8], candidate: Candidate<'_>) -> Result<bool> {
+    async fn retire(
+        &self,
+        admitted: u64,
+        slot: u16,
+        name: &[u8],
+        candidate: Candidate<'_>,
+    ) -> Result<bool> {
         if crate::protocol::key_slot(name) != slot || name.len() > MAX_KEY {
             return Err(Error::Corrupt);
         }
@@ -123,8 +137,14 @@ impl Store {
         let data = data_key(slot, name);
         let head = object::header_key(slot, name);
         let client = self.client().await?;
-        let (mut tx, current) =
-            lock_current(&self.metrics, client, slot, Some((&meta, &data))).await?;
+        let (mut tx, current) = lock_set(
+            &self.metrics,
+            client,
+            slot,
+            Targets::Single(&meta, &data),
+            Some(admitted),
+        )
+        .await?;
         let staged = async {
             let mut state = State::decode(Some(current.get(&meta).ok_or(Error::Corrupt)?.clone()))?;
             state.check(self.owner)?;
@@ -188,14 +208,26 @@ impl Store {
         finish(&self.metrics, tx, staged).await
     }
 
-    async fn remove_expired(&self, slot: u16, key: Vec<u8>, candidate: Vec<u8>) -> Result<bool> {
+    async fn remove_expired(
+        &self,
+        admitted: u64,
+        slot: u16,
+        key: Vec<u8>,
+        candidate: Vec<u8>,
+    ) -> Result<bool> {
         #[cfg(feature = "fault-injection")]
         tikv_client::test_gate::pause("candidate").await;
         let (name, _) = entry(&key, &candidate)?;
         let meta = stripe_key(slot, stripe(name));
         let client = self.client().await?;
-        let (mut tx, mut current) =
-            lock_current(&self.metrics, client, slot, Some((&meta, &key))).await?;
+        let (mut tx, mut current) = lock_set(
+            &self.metrics,
+            client,
+            slot,
+            Targets::Single(&meta, &key),
+            Some(admitted),
+        )
+        .await?;
         let staged = async {
             let mut changes = Vec::new();
             let mut state = locked_state(slot, &meta, &mut current, &mut changes)?;
@@ -264,7 +296,8 @@ mod tests {
         let stale = locked.remove(&key).unwrap();
         let mut state = State::decode(locked.remove(&meta)).unwrap();
         state.revision += 1;
-        let mut cleanup = Box::pin(db.remove_expired(slot, key.clone(), stale.clone()));
+        let admitted = recovery::current(client).await.unwrap();
+        let mut cleanup = Box::pin(db.remove_expired(admitted, slot, key.clone(), stale.clone()));
         tokio::time::sleep(Duration::from_millis(1050)).await;
         assert!(
             tokio::time::timeout(Duration::from_millis(100), &mut cleanup)
@@ -290,7 +323,7 @@ mod tests {
         assert_eq!(db.status(slot).await.unwrap().revision, 2);
         db.transfer(slot, 2).await.unwrap();
         assert_eq!(
-            db.remove_expired(slot, key, stale).await,
+            db.remove_expired(admitted, slot, key, stale).await,
             Err(Error::Fenced)
         );
         assert_eq!(db.sweep(slot).await, Err(Error::Fenced));

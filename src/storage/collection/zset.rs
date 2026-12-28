@@ -315,13 +315,12 @@ impl Store {
         if !op.is_read() {
             return self.write_collection(req, names).await;
         }
-        let client = self.client().await?;
+        let client = self.offline_client().await?;
         let ts = client.current_timestamp().await.map_err(unavailable)?;
         let now = ts.physical as u64;
         let version = ts.version();
-        let mut snapshot = client
-            .snapshot(ts, TransactionOptions::new_optimistic().read_only())
-            .with_read_locks(self.reads.locks.clone());
+        let (snapshot, incarnation) = ready_snapshot(client, ts).await?;
+        let mut snapshot = snapshot.with_read_locks(self.reads.locks.clone());
         let keys = names
             .iter()
             .flat_map(|name| {
@@ -343,20 +342,29 @@ impl Store {
             if let (Some(cache), ZOp::Score(m)) = (&self.cache, op) {
                 let key = member_key(slot, name, h.generation, m);
                 let state = Plan::new(req, self.owner, &view, now).state(name)?;
-                let reply = cached_score(cache, &key, state, now, h.expires, async {
-                    #[cfg(feature = "fault-injection")]
-                    tikv_client::test_gate::pause("zset_fill").await;
-                    let value = snapshot.get(key.clone()).await.map_err(unavailable)?;
-                    if let Some(raw) = &value {
-                        let index =
-                            object::order_key(slot, name, h.generation, Score::decode(raw)?, m);
-                        if snapshot.get(index).await.map_err(unavailable)?.as_deref() != Some(&[]) {
-                            return Err(Error::Corrupt);
+                let reply = cached_score(
+                    cache,
+                    &recovery::cache_key(incarnation, &key),
+                    state,
+                    now,
+                    h.expires,
+                    async {
+                        #[cfg(feature = "fault-injection")]
+                        tikv_client::test_gate::pause("zset_fill").await;
+                        let value = snapshot.get(key.clone()).await.map_err(unavailable)?;
+                        if let Some(raw) = &value {
+                            let index =
+                                object::order_key(slot, name, h.generation, Score::decode(raw)?, m);
+                            if snapshot.get(index).await.map_err(unavailable)?.as_deref()
+                                != Some(&[])
+                            {
+                                return Err(Error::Corrupt);
+                            }
                         }
-                    }
-                    check_snapshot(client, version).await?;
-                    Ok(value)
-                })
+                        check_snapshot(client, version).await?;
+                        Ok(value)
+                    },
+                )
                 .await?;
                 check_snapshot(client, version).await?;
                 return Ok(reply);

@@ -89,7 +89,7 @@ impl Store {
         op: &HashOp,
         state: State,
         data: Option<&Vec<u8>>,
-        now: u64,
+        (now, incarnation): (u64, u64),
         mut snapshot: tikv_client::Snapshot,
     ) -> Result<Reply> {
         let raw = snapshot
@@ -102,7 +102,7 @@ impl Store {
             // generation and the complete binary field are part of the key.
             let key = field_key(req, h.generation, f);
             return cache
-                .read(&key, state, now, async {
+                .read(&recovery::cache_key(incarnation, &key), state, now, async {
                     #[cfg(feature = "fault-injection")]
                     tikv_client::test_gate::pause("hash_fill").await;
                     let value = snapshot.get(key.clone()).await.map_err(unavailable)?;

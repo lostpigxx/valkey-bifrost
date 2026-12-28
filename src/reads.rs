@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering::Relaxed},
     Arc, Mutex, Weak,
 };
-use tikv_client::{Timestamp, TransactionClient, TransactionOptions};
+use tikv_client::{Timestamp, TransactionClient};
 use tokio::sync::{OnceCell, Semaphore};
 
 const LIMIT: usize = 16;
@@ -17,6 +17,7 @@ pub const RESPONSE_LIMIT: usize = (LIMIT + 1) * MAX_VALUE;
 pub struct View {
     pub ts: Timestamp,
     pub values: Map,
+    pub incarnation: u64,
 }
 
 #[derive(Default)]
@@ -99,9 +100,9 @@ impl Reads {
                 let keys = batch.seal();
                 self.snapshots.fetch_add(1, Relaxed);
                 let ts = client.current_timestamp().await.map_err(unavailable)?;
-                let mut snapshot = client
-                    .snapshot(ts.clone(), TransactionOptions::new_optimistic().read_only())
-                    .with_read_locks(self.locks.clone());
+                let (view, incarnation) =
+                    crate::storage::ready_snapshot(client, ts.clone()).await?;
+                let mut snapshot = view.with_read_locks(self.locks.clone());
                 let values = if keys.len() == 1 {
                     let mut values = Map::new();
                     let key = keys.into_iter().next().unwrap();
@@ -112,7 +113,11 @@ impl Reads {
                 } else {
                     by_key(snapshot.batch_get(keys).await.map_err(unavailable)?)
                 };
-                Ok(View { ts, values })
+                Ok(View {
+                    ts,
+                    values,
+                    incarnation,
+                })
             })
             .await
             .as_ref()

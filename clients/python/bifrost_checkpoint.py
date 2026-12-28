@@ -31,6 +31,8 @@ def _frontier(group):
 class Witness:
     """One trusted SQLite writer domain per producer. No implicit bootstrap."""
 
+    formats = ("W35",)
+
     def __init__(self, path):
         self.log = Ledger(path)
 
@@ -47,7 +49,7 @@ class Witness:
             raise Isolated("independent checkpoint missing")
         parent = None
         for n, row in enumerate(self.log.history()):
-            if (row["format"] != "W35" or row["seq"] != n or row["parent"] != parent
+            if (row["format"] not in self.formats or row["seq"] != n or row["parent"] != parent
                     or (n and (row["instance"], row["producer"]) != identity)):
                 raise Isolated("broken checkpoint sequence")
             identity = row["instance"], row["producer"]
@@ -133,6 +135,9 @@ class Witness:
         self._read(latest, "ready")
         return proposal
 
+    def _claim(self, row, latest, doc, approval):
+        return self._advance(row, latest, phase="claimed", approval=approval)
+
     def execute(self, op, latest, old, new, path, files, doc, approval, receipt=None):
         row = self._read(latest, "ready", "claimed")
         claimed = row["phase"] == "claimed"
@@ -148,7 +153,7 @@ class Witness:
                 return dict(status, phase=row["phase"])
             if claimed or set(status["original"].values()) != {"frozen"}:
                 raise Isolated("claim requires a fresh freeze")
-            return self._advance(row, latest, phase="claimed", approval=approval)
+            return self._claim(row, latest, doc, approval)
         if not claimed:
             raise Isolated("checkpoint approval required")
         if op == "fence":
@@ -164,8 +169,9 @@ class Witness:
         return dict(result, report=report)
 
 
-def run(args):
-    w = Witness(args.witness)
+def run(args, w=None):
+    if w is None:
+        w = Witness(args.witness)
     op = args.operation
     if op == "init":
         return w.initialize(args.producer)
@@ -190,10 +196,9 @@ def run(args):
                      json.loads(args.receipt.read_bytes()) if args.receipt else None)
 
 
-def main():
-    parser = ArgumentParser(description=__doc__)
+def arguments(parser, extra=()):
     parser.add_argument("witness", type=Path)
-    parser.add_argument("operation", choices="init inspect publish withdraw verify plan status claim fence activate".split())
+    parser.add_argument("operation", choices=["inspect", "publish", "withdraw", "verify", "plan", "status", "claim", "fence", "activate", *extra])
     parser.add_argument("--producer")
     parser.add_argument("--latest")
     parser.add_argument("--spec", type=Path)
@@ -202,6 +207,11 @@ def main():
     parser.add_argument("--plan", type=Path)
     parser.add_argument("--approval")
     parser.add_argument("--receipt", type=Path)
+
+
+def main():
+    parser = ArgumentParser(description=__doc__)
+    arguments(parser, ["init"])
     try:
         print(json.dumps(run(parser.parse_args()), sort_keys=True))
     except Exception as exc:
