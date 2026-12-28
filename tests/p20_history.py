@@ -7,7 +7,7 @@ from module import Client, valkey
 from p4_history import legal, exercise, Event
 from p18_history import step as recovery
 from p20_commands import Stamp, apply
-from regions import split
+from regions import assert_boundary, split
 from stack import tikv
 
 
@@ -70,8 +70,11 @@ def cases(peers, rounds=1024):
 
 
 if __name__ == "__main__":
-    with tikv() as pd, ExitStack() as stack:
+    # This history requires the exact two-Region layout throughout the race.
+    # Keep the explicit 02 split, suppressing load-driven splits of 04.
+    with tikv(fixed_layout=True) as pd, ExitStack() as stack:
         ready = split(pd)
         ports = [stack.enter_context(valkey(f"pd_endpoints={pd}", "cache_entries=32")) for _ in range(2)]
         cases([stack.enter_context(Client(ports[i % 2])) for i in range(4)])
+        assert_boundary(pd)
         assert ready()
