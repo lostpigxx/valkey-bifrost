@@ -69,6 +69,11 @@
 | P32 长期一致性 | 同一组原始身份跨多个代次、迁移、重启和恢复 | [生命周期](tests/p32_lifetime.py) |
 | P33 多节点故障 | 两套三投票副本、多数丢失、过期授权、原帧查证 | [分区恢复](tests/p33_partition.py) |
 | P34 候选验收 | 新旧工具、回执与实际封存、全量正确性 | [升级](tests/p34_upgrade.py)、[串行回归](tests/regression.sh)、[评审](phase34.md) |
+| P35 共同回退 | 独立最新回执、控制历史连续性、唯一接管决定和原端封存证明 | [共同回退](tests/p35_rollback.py)、[控制替换](tests/p35_recovery.py) |
+| P36 分片与容量 | 同一快照、全局顺序、分片恢复期间隔离、逐笔重建 | [边界](tests/p36_limits.py)、[分片](tests/p36_shards.py)、[成员](tests/p36_group.py)、[长历史](tests/p36_history.py) |
+| P37 持久性与时间 | 文件和目录同步、WAL 和客户端记录、残留锁、租约及过期 | [存储失败](tests/p37_files.py)、[时间与重启](tests/p37_time.py) |
+| P38 独立集群分区 | PD 换主、单向丢弃与重连、逐笔查询业务和审批结果 | [拓扑](tests/p38_topology.py)、[分区历史](tests/p38_partition.py) |
+| P39 综合恢复 | 同一数据集升级、损坏替换、接管中断、拒绝旧整套及降级 | [旧版构建](tests/p39_upgrade.py)、[演练](tests/p39_campaign.py)、[独立复算](tests/p39_verify.py)、[评审](phase39.md) |
 
 ## 历史原型范围
 
