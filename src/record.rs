@@ -154,7 +154,10 @@ mod tests {
         assert_eq!(state.owner.encode().len(), 16);
         assert_eq!(State::root(Some(vec![1; 17])), Err(Error::Corrupt));
         assert_eq!(State::root(Some(vec![0; 16])), Err(Error::Corrupt));
-        assert_eq!(State::decode(Some(state.owner.encode())), Err(Error::Corrupt));
+        assert_eq!(
+            State::decode(Some(state.owner.encode())),
+            Err(Error::Corrupt)
+        );
         assert_eq!(State::decode(Some(vec![])), Err(Error::Corrupt));
         assert_eq!(Record::decode(vec![0; 7]), Err(Error::Corrupt));
         let rec = Record {

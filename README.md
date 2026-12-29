@@ -298,7 +298,7 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 ## 正确性验收
 
-拆分后的[本地存储回归入口](tests/regression.sh)保留 17 组，尚未执行。旧项目的 33 套历史成绩与 38 套原计划只在[归档](docs/ARCHIVE.md)中记录。以下命令供后续验收使用。
+拆分后的[本地存储回归](tests/regression.sh)共 17 组，16 组首次通过，P7 的 Region 边界断言首次失败，整组重跑通过。环境、耗时和未解问题见 [V1-P0 存储基线](docs/p0-baseline.md)。旧项目的历史结果见[归档](docs/ARCHIVE.md)。
 
 ```sh
 bash tests/regression.sh
