@@ -17,6 +17,7 @@ pub use hash::{HashOp, MAX_FIELD};
 pub use scan::{Scan, SlotScan};
 pub const MAX_KEY: usize = 4096;
 pub const MAX_VALUE: usize = 1024 * 1024;
+pub const MAX_MULTI_KEYS: usize = 16;
 pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -331,7 +332,7 @@ pub(crate) fn key_slot(key: &[u8]) -> u16 {
 
 fn validate_keys(slot: u16, args: &[&[u8]], write: bool) -> Result<()> {
     let step = if write { 2 } else { 1 };
-    if args.len() > 16 * step || !args.len().is_multiple_of(step) {
+    if args.len() > MAX_MULTI_KEYS * step || !args.len().is_multiple_of(step) {
         return Err(Error::Arguments);
     }
     let mut bytes = 0;
@@ -378,6 +379,36 @@ impl KeyOp {
 }
 
 impl Request {
+    /// None means the command is outside the prototype. A recognized command with bad
+    /// arguments can return an error without changing the connection state.
+    #[cfg(feature = "resp-prototype")]
+    pub fn parse_standard(args: &[&[u8]]) -> Option<Result<Self>> {
+        // Allow only the tested shapes. Never expose module extensions such
+        // as INCRBY ... ID or additional SET options by stripping BR. globally.
+        const FORMS: &[(&[u8], std::ops::RangeInclusive<usize>)] = &[
+            (b"BR.GET", 1..=1),
+            (b"BR.SET", 2..=2),
+            (b"BR.DEL", 1..=MAX_MULTI_KEYS),
+            (b"BR.INCRBY", 2..=2),
+            (b"BR.EXPIRE", 2..=2),
+            (b"BR.PTTL", 1..=1),
+        ];
+        let (cmd, tail) = args.split_first()?;
+        let (name, count) = FORMS
+            .iter()
+            .find(|(name, _)| cmd.eq_ignore_ascii_case(&name[3..]))?;
+        if !count.contains(&tail.len()) {
+            return Some(Err(Error::Arguments));
+        }
+        let key = tail[0];
+        if key.len() > MAX_KEY {
+            return Some(Err(Error::TooLarge));
+        }
+        let mut mapped = args.to_vec();
+        mapped[0] = name;
+        Some(Self::parse(key_slot(key), &mapped))
+    }
+
     // Valkey supplies the slot. The caller must use the same slot for a given key.
     pub fn parse(slot: u16, args: &[&[u8]]) -> Result<Self> {
         let [cmd, key, tail @ ..] = args else {
@@ -647,6 +678,32 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "resp-prototype")]
+    #[test]
+    fn standard_forms_are_explicit_and_keep_the_module_grammar_private() {
+        let parse = Request::parse_standard;
+        assert!(parse(&[b"BR.GET", b"k"]).is_none());
+        assert!(parse(&[b"SETNX", b"k", b"v"]).is_none());
+        for args in [
+            &[b"DEL".as_slice()][..],
+            &[b"PTTL", b"k", b"extra"],
+            &[b"SET", b"k", b"v", b"EX", b"1"],
+            &[b"EXPIRE", b"k", b"1", b"NX"],
+            &[b"INCRBY", b"k", b"1", b"ID", b"123:foo"],
+        ] {
+            assert_eq!(parse(args).unwrap().unwrap_err(), Error::Arguments);
+        }
+        let del = parse(&[b"dEl", b"{demo}a", b"{demo}b"]).unwrap().unwrap();
+        assert_eq!(del.slot, 903);
+        assert!(!del.is_read());
+        assert!(parse(&[b"pttl", b"k"]).unwrap().unwrap().is_read());
+        assert_eq!(
+            parse(&[b"DEL", b"{a}k", b"{b}k"]).unwrap().unwrap_err(),
+            Error::CrossSlot
+        );
+    }
+
     #[test]
     fn reject_invalid_commands() {
         for args in [

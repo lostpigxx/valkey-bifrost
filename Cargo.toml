@@ -11,6 +11,11 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 fault-injection = ["tikv-client/fault-injection"]
+resp-prototype = ["tokio/net", "tokio/io-util"]
+
+[[bin]]
+name = "bifrost-resp"
+required-features = ["resp-prototype"]
 
 [profile.fault]
 inherits = "dev"
