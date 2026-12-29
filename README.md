@@ -1,10 +1,12 @@
 # Valkey Bifrost
 
-Bifrost 是一个由 TiKV 持久化数据的 Valkey 存储模块。V1.0 聚焦 Valkey/Redis 命令兼容、数据正确性、性能和运维。
+**Bifrost 是一个探索性存储项目。** 我们希望验证普通 Valkey/Redis 客户端能否直接使用 TiKV 持久化存储，哪些负载值得承担分布式事务的成本，以及协议入口、存储布局和计算节点能否分别演进。
+
+V1.0 是本轮探索的范围。每次迭代用最小实现验证一个问题，再根据结果决定继续、调整或停止。当前优先比较现有 Valkey 模块与独立 Rust 服务，最终架构尚未选定。
 
 **当前为技术预览。** Valkey 9.1 加载 Rust 模块后，客户端通过 RESP 调用 `BR.SET`、`BR.GET` 等命令。原生 `SET`、`GET` 仍访问 Valkey 自己的键空间。标准命令接入和普通客户端兼容性尚待实现与验收。
 
-[V1.0 开发计划](ROADMAP.md) · [兼容范围](docs/compatibility.md) · [架构](architecture.md) · [设计与验收](design.md) · [备份恢复](docs/operations/recovery.md) · [变更记录](CHANGELOG.md) · [历史归档](docs/ARCHIVE.md)
+[V1.0 探索计划](ROADMAP.md) · [兼容范围](docs/compatibility.md) · [架构](architecture.md) · [设计与验证](design.md) · [备份恢复](docs/operations/recovery.md) · [变更记录](CHANGELOG.md) · [历史归档](docs/ARCHIVE.md)
 
 已实现 String、Hash、Set、ZSet、List、TTL、[同槽键空间操作与批量读写](#同槽键空间操作)、条件事务和请求结果查询。默认使用 TiKV 悲观事务，支持可选的版本校验缓存及手动槽位交接。临时内存后端仅用于开发。
 
