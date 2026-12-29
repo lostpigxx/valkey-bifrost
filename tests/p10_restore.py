@@ -1,10 +1,10 @@
-"""Check upgrade, portable receipts and invalidation of nonportable versions."""
+"""Check portable receipts and invalidation of nonportable versions."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from gate import control
 from module import Client, valkey
-from p5_restore import decode, encode
+from p5_restore import MAGIC, decode, encode
 from p9_keys import A, B, F, SEED, KEYS, put, read
 from p10_version import version
 from receipts import token
@@ -12,11 +12,9 @@ from regions import split
 from restore import ctl
 from stack import tikv
 
-V6, V7 = b"BFRST006", b"BFRST007"
-
 
 def damaged(rows):
-    yield encode(rows, V6)
+    yield encode(rows, b"BADMAGIC")
     for k, v in rows.items():
         if k[0] != 3 or v[16:18] != bytes([255, 251]):
             continue
@@ -24,22 +22,22 @@ def damaged(rows):
                       v[:18]+bytes([255])*4+v[22:], v.replace(b"BR.", b"ZZ.", 1),
                       v.replace(b"{demo}", b"{evil}", 1)):
             assert wrong != v
-            yield encode({**rows, k: wrong}, V7)
+            yield encode({**rows, k: wrong})
 
 
 def drill(tmp):
-    old, backup, bad, again = [tmp/x for x in ("old", "backup", "bad", "again")]
+    initial, backup, bad, again = [tmp/x for x in ("initial", "backup", "bad", "again")]
     rid = token(900000)
     with tikv() as pd:
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
             for name, kind in zip(KEYS, SEED):
                 put(c, name, kind)
             assert c("BR.DELID", rid, A, B) == 0
-        ctl("export", pd, old)
-        assert old.read_bytes().startswith(V6)
+        ctl("export", pd, initial)
+        assert initial.read_bytes().startswith(MAGIC)
     with tikv() as pd:
         separated = split(pd)
-        ctl("import", pd, old)
+        ctl("import", pd, initial)
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
             assert c("BR.PEXPIRE", KEYS[1], 600000) == 1
             empty = version(c)
@@ -56,7 +54,7 @@ def drill(tmp):
             state = ctl(pd, 903)
         ctl("export", pd, backup)
         original = backup.read_bytes()
-        rows = decode(original, V7)
+        rows = decode(original)
         assert sum(k[0] == 3 for k in rows) == 5 and not any(k[0] == 8 for k in rows)
         assert separated()
     with tikv() as pd:
@@ -67,7 +65,7 @@ def drill(tmp):
             ctl("import", pd, bad, reject="invalid Bifrost record")
         assert count == 29
         assert ctl(pd, 903, "check", 1, 1).endswith("records=0 retired=0")
-        bad.write_bytes(encode({}, b"BFRST001"))
+        bad.write_bytes(encode({}))
         seen = set()
         for _ in range(2):
             with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
@@ -97,7 +95,7 @@ def drill(tmp):
         ctl("export", pd, again)
         assert again.read_bytes() == original
         assert separated()
-        print("v6 -> v7, recovery, generations and 4 conditional receipts passed, rejected", count)
+        print("Recovery, generations and 4 conditional receipts passed, rejected", count)
 
 
 if __name__ == "__main__":

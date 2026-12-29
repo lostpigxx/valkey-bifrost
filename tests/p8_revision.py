@@ -14,8 +14,8 @@ from stack import tikv
 
 def check(pd, path):
     root, limit = pack(">BH", 1, 903), 2**64-1
-    path.write_bytes(encode({root: pack(">QQQB", 1, 1, 0, 2),
-                             root+bytes([stripe(A)]): pack(">QQQ", 1, 1, limit-1)}, b"BFRST001"))
+    path.write_bytes(encode({root: pack(">QQ", 1, 1),
+                             root+bytes([stripe(A)]): pack(">QQQ", 1, 1, limit-1)}))
     ctl("import", pd, path)
     with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
         rid = token(120000)

@@ -164,12 +164,12 @@ fn snapshot_cleanup_is_scoped_to_committed_keys() {
 #[ignore = "requires isolated TiKV and expiration of real pessimistic locks"]
 async fn expired_secondaries_do_not_release_a_live_neighbor() {
     let client = connect().await;
-    let first = "relay:live";
+    let first = "locks:live";
     let mut live = client.begin_pessimistic().await.unwrap();
     live.get_for_update(first.to_owned()).await.unwrap();
-    live.get_for_update("relay:guard".to_owned()).await.unwrap();
+    live.get_for_update("locks:guard".to_owned()).await.unwrap();
 
-    // Simulate multiple killed workers. Their queue roots and metadata
+    // Simulate multiple killed workers. Their data keys and metadata
     // stripes share a Region, but each belongs to a different transaction.
     let mut victims = Vec::new();
     for i in 0..6 {
@@ -177,7 +177,7 @@ async fn expired_secondaries_do_not_release_a_live_neighbor() {
             .heartbeat_option(HeartbeatOption::NoHeartbeat)
             .drop_check(CheckLevel::Warn);
         let mut tx = client.begin_with_options(options).await.unwrap();
-        let root = format!("relay:queue:{i}");
+        let root = format!("locks:key:{i}");
         tx.get_for_update(format!("{root}:stripe")).await.unwrap();
         tx.get_for_update(root.clone()).await.unwrap();
         tx.get_for_update(format!("{root}:receipt")).await.unwrap();
@@ -202,13 +202,13 @@ async fn expired_secondaries_do_not_release_a_live_neighbor() {
     // request must still wait for it and the server must accept its prewrite.
     let mut other = client.begin_pessimistic().await.unwrap();
     {
-        let wait = other.get_for_update("relay:guard".to_owned());
+        let wait = other.get_for_update("locks:guard".to_owned());
         tokio::pin!(wait);
         assert!(tokio::time::timeout(Duration::from_millis(500), &mut wait)
             .await
             .is_err());
         use tikv_client::TimestampExt;
-        live.batch_mutate_locked([put(first, 8), put("relay:guard", 9)])
+        live.batch_mutate_locked([put(first, 8), put("locks:guard", 9)])
             .unwrap();
         let start = live.start_timestamp().version();
         let commit = live.commit().await.unwrap().unwrap().version();
@@ -216,7 +216,7 @@ async fn expired_secondaries_do_not_release_a_live_neighbor() {
         // conflict with the exact transaction that just committed.
         match wait.await {
             Ok(value) => assert_eq!(value, Some(vec![9])),
-            Err(e) => expect_live_conflict(e, b"relay:guard", start, commit),
+            Err(e) => expect_live_conflict(e, b"locks:guard", start, commit),
         }
     }
     other.rollback().await.unwrap();
@@ -227,7 +227,7 @@ async fn expired_secondaries_do_not_release_a_live_neighbor() {
     );
     assert_eq!(
         check
-            .get_for_update("relay:guard".to_owned())
+            .get_for_update("locks:guard".to_owned())
             .await
             .unwrap(),
         Some(vec![9])

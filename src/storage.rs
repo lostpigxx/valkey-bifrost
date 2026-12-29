@@ -14,7 +14,6 @@ mod cross;
 mod hash;
 mod metrics;
 mod object;
-mod protection;
 mod receipt;
 mod recovery;
 mod stamp;
@@ -109,35 +108,32 @@ fn apply(
     })
 }
 
-// The root retains the v1 revision. Each stripe starts at that revision,
-// so the sum of deltas gives the logical count without a global write lock.
+// The root owns the slot. Only stripes accumulate revisions.
 struct Authority {
-    root: State,
     active: Vec<(Vec<u8>, State)>,
     total: State,
 }
 
 impl Authority {
     fn decode(slot: u16, mut values: Map) -> Result<Self> {
-        let root = State::root(values.remove(&slot_key(slot)))?;
-        let mut total = root;
+        let root = values.remove(&slot_key(slot));
+        if root.is_none() && !values.is_empty() {
+            return Err(Error::Corrupt);
+        }
+        let mut total = State::root(root)?;
         let mut active = Vec::with_capacity(values.len());
         for (key, raw) in values {
             let state = State::decode(Some(raw))?;
-            if state.owner != root.owner || state.revision <= root.revision {
+            if state.owner != total.owner {
                 return Err(Error::Corrupt);
             }
             total.revision = total
                 .revision
-                .checked_add(state.revision - root.revision)
+                .checked_add(state.revision)
                 .ok_or(Error::Overflow)?;
             active.push((key, state));
         }
-        Ok(Self {
-            root,
-            active,
-            total,
-        })
+        Ok(Self { active, total })
     }
 }
 
@@ -249,12 +245,8 @@ impl Store {
             lock_current(&self.metrics, self.offline_client().await?, slot, None).await?;
         let staged = async {
             let authority = Authority::decode(slot, values)?;
-            authority.root.check(self.owner)?;
-            let root = State {
-                owner,
-                ..authority.root
-            };
-            let mut changes = vec![Mutation::Put(slot_key(slot).into(), root.encode_root())];
+            authority.total.check(self.owner)?;
+            let mut changes = vec![Mutation::Put(slot_key(slot).into(), owner.encode())];
             for (k, state) in authority.active {
                 changes.push(Mutation::Put(k.into(), State { owner, ..state }.encode()));
             }
@@ -269,7 +261,6 @@ impl Store {
     }
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
-        protection::admit(&req)?;
         match &req.op {
             Operation::Compare(op, _) => return self.conditional(&req, op).await,
             Operation::Versioned(read) => return self.versioned(&req, read).await,
@@ -603,8 +594,11 @@ fn locked_state(
         return State::decode(Some(raw));
     }
     let root = slot_key(slot);
-    let state = State::root(values.remove(&root))?;
-    changes.push(Mutation::Put(root.into(), state.encode_root()));
+    if let Some(raw) = values.remove(&root) {
+        return State::root(Some(raw));
+    }
+    let state = State::default();
+    changes.push(Mutation::Put(root.into(), state.owner.encode()));
     Ok(state)
 }
 
@@ -946,7 +940,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires isolated TiKV via tests/stack.py"]
-    async fn legacy_slot_promotes_atomically_and_transfers_sparse_stripes() {
+    async fn sparse_stripes_advance_independently_and_transfer_atomically() {
         let pd = std::env::var("BIFROST_TEST_PD").unwrap();
         let slot = 1201;
         let owner = Owner { id: 8, epoch: 3 };
@@ -957,7 +951,10 @@ mod tests {
             owner,
             revision: 16,
         };
-        tx.put(slot_key(slot), base.encode()).await.unwrap();
+        tx.put(slot_key(slot), owner.encode()).await.unwrap();
+        tx.put(stripe_key(slot, stripe(b"a")), base.encode())
+            .await
+            .unwrap();
         tx.put(
             data_key(slot, b"a"),
             Record {
@@ -984,13 +981,6 @@ mod tests {
             db.execute(get(b"a")).await,
             Ok(Reply::Value(Some(b"2".to_vec())))
         );
-        let mut legacy = begin(client).await.unwrap();
-        assert_eq!(
-            State::decode(legacy.get_for_update(slot_key(slot)).await.unwrap()),
-            Err(Error::Corrupt)
-        );
-        legacy.rollback().await.unwrap();
-
         // Holding stripe a must not delay an already materialized stripe b.
         let (mut held, _) = lock_current(
             &db.metrics,

@@ -1,5 +1,7 @@
 # Valkey / Redis 兼容范围
 
+V1.0 以首次部署为前提。兼容目标是已声明的 Valkey/Redis 命令、选项和客户端行为。Bifrost 的预发布数据、模块命令和 SDK 均可调整。
+
 当前以 Valkey 9.1 加载的模块作为开发基线。下表描述现有实现和下一阶段的差距，尚未完成拆分后运行验收。命令注册见 [C 适配层](../src/bridge.c)，参数和路由见 [Rust 协议](../src/protocol.rs)。
 
 | 能力 | 现有入口与边界 | V1.0 需要确认 |
@@ -9,7 +11,7 @@
 | Hash、Set、ZSet、List | [Hash](../README.md#hash-与类型)、[Set](../README.md#set-与同槽集合运算)、[ZSet](../README.md#zset-有序集合)、[List](../README.md#list-列表与队列) | 逐命令与参考版本对照，包括返回顺序、错误和上限 |
 | 多键与槽位 | 同槽多键、手动交接、owner 与 epoch 校验 | 逐客户端验证路由与跨槽拒绝，不默认承诺完整集群兼容 |
 | 持久化 | TiKV 是 BR.* 数据的持久化后端。内存模式仅供开发 | 重启、分区、恢复、缓存失效和超时行为 |
-| 存储扩展 | GETV、MGETV、CAS、APPLYV、RESULT、SLOTSCAN 等沿用 BR.* | 和标准命令分开记录，保留历史 V1 令牌、回执及受保护键兼容 |
+| 存储扩展 | GETV、MGETV、CAS、APPLYV、RESULT、SLOTSCAN 等沿用 BR.* | 按实际需求决定扩展是否进入 V1.0，独立记录令牌与回执语义 |
 
 ## 接入前须知
 

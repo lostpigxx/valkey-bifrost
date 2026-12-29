@@ -51,6 +51,12 @@ def check(command="BR.APPLY"):
         wait(lambda: a("BR.VERSION", A).startswith(f"-MOVED {SLOT} "))
         assert b("BR.CAS", B, missing, F) == 0 and b(*args) == answer
         assert b("BR.MGET", A, B) == [F, None]
+        if command == "BR.APPLYV":
+            # An unchanged slot root still authorizes new versions after handoff.
+            current = b("BR.VERSION", A)[1]
+            changed = b(command, 1, A, current, "SET", b"after", "ID", rid+b"new")
+            assert changed == [1, [b("BR.VERSION", A)[1]]]
+            assert b("BR.GET", A) == b"after"
         print("Mixed action cluster key positions, ASK, MOVED, stale token and receipt recovery passed")
 
 

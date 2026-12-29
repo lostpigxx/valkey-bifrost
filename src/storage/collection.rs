@@ -73,17 +73,19 @@ impl<'a> Plan<'a> {
         };
         state.revision = state.revision.checked_add(1).ok_or(Error::Overflow)?;
         self.changes.insert(meta, Some(state.encode()));
-        self.seal_root()?;
+        self.ensure_root();
         Ok(state.revision)
     }
 
-    fn seal_root(&mut self) -> Result<()> {
+    // The operation already checked the slot authority. Only a first write
+    // needs to create the root. Changes to its owner belong to handoff.
+    fn ensure_root(&mut self) {
         let root = slot_key(self.slot);
-        self.changes.insert(
-            root.clone(),
-            Some(State::root(self.view.get(&root).cloned())?.encode_root()),
-        );
-        Ok(())
+        if !self.view.contains_key(&root) {
+            self.changes
+                .entry(root)
+                .or_insert_with(|| Some(self.owner.encode()));
+        }
     }
 
     fn publish(&mut self, name: &[u8], h: Header) -> Result<()> {

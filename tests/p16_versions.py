@@ -51,7 +51,6 @@ def exercise(c, port):
 
 
 def restore(path):
-    magic = b"BFRST008"
     rid = token(900000)
     with tikv() as pd:
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
@@ -60,7 +59,7 @@ def restore(path):
             assert saved == [1, [version(c), version(c, B)]]
             assert c(*cmd[:-1], rid+b"c") == [0, []]
         ctl("export", pd, path)
-        rows = decode(path.read_bytes(), magic)
+        rows = decode(path.read_bytes())
     with tikv() as pd:
         separated = split(pd)
         k, v = next((k, v) for k, v in rows.items() if k[0] == 3 and v[15] == 1)
@@ -69,9 +68,9 @@ def restore(path):
         for src in (v[:-5], v[:18]+b"\xff\xff"+v[20:-4], v[:-4].replace(saved[1][0], cmd[3], 1),
                     v[:-4].replace(b"BR.APPLYV", b"BR.APPLYX"), v[:-4]+b"x",
                     v[:7]+b"\x03"+v[8:-4], v[:15]+b"\x00"+v[16:-4]):
-            broken.write_bytes(encode({**rows, k: src+zlib.crc32(src).to_bytes(4, "big")}, magic))
+            broken.write_bytes(encode({**rows, k: src+zlib.crc32(src).to_bytes(4, "big")}))
             ctl("import", pd, broken, reject="invalid Bifrost record")
-        broken.write_bytes(encode(rows, b"BFRST007"))
+        broken.write_bytes(encode(rows, b"BADMAGIC"))
         ctl("verify", broken, reject="invalid Bifrost record")
         ctl("import", pd, path)
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:

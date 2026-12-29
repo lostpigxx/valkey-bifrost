@@ -8,11 +8,9 @@ Bifrost 是一个由 TiKV 持久化数据的 Valkey 存储模块。V1.0 聚焦 V
 
 已实现 String、Hash、Set、ZSet、List、TTL、[同槽键空间操作](#同槽键空间操作)、[同槽 MGET/MSET](docs/history/phase3.md#p34-同槽-mget-与-mset)、条件事务和请求结果查询。默认使用 TiKV 悲观事务，支持可选的版本校验缓存及手动槽位交接。临时内存后端仅用于开发。
 
-业务队列、可靠投递、历史重建和业务对账已独立归档到 Bifrost Relay。存储服务无需安装 Relay。旧数据的保护规则继续生效。
+业务队列、可靠投递、历史重建和业务对账已独立归档到 Bifrost Relay。存储服务无需安装 Relay。
 
-**升级提示**  请先停流排空并备份完整 TiKV 数据，同时更新所有模块和 `bifrost-ctl`。首次成功写入或交接会按槽升级元数据。新版本可以读取旧数据，仅支持旧 24 字节槽根的版本会拒绝已升级的槽。Phase 2 与 Phase 3 使用相同的分区授权格式，旧模块不识别新命令和结果记录。从 Phase 4 及以前升级时确认 `04` 和 `05` 前缀空闲。Phase 6 复用 Phase 5 的集合布局，并新增 Set 标记、头部和转移结果。升级到 Phase 7 前还要确认 `06` 前缀空闲，用于有序集合的分数索引。升级到 Phase 8 前确认 `07` 前缀空闲，用于 List 元素。Phase 9 复用 01～07，新增整键回执和归档 v6，先统一升级模块和工具。Phase 10 需要独占 `08` 前缀保存本地键版本和恢复代次。Phase 12、13 沿用 v7 并引入新的条件动作，读写端需同时升级。Phase 16 新增 APPLYV、版本回执与归档 v8。排空旧租约并核对未决日志，更新全部模块、工具和 SDK。旧版无法识别新记录，禁止混用或直接降级，回退需要恢复一致备份并处理备份之后的写入。Phase 17 沿用 v8，更新模块和工具以启用残留悲观锁的恢复修复。
-
-**旧数据兼容**  继续保留 `{bfq20:` 的服务端写入保护和 V9 校验，已有部署也需保留 `{bfc19:` 命名约定。不要在旧数据上使用不能识别这些约束或分片导入标记的工具。升级、交接和恢复前请阅读[操作手册](docs/operations/recovery.md)。
+**首次部署**　项目尚未上线。请使用独立的全新 TiKV 数据目录，并配套使用同一版本的模块、客户端和维护工具。开发版本之间不承诺数据、备份、命令或 SDK 兼容。已有实验环境请单独保留，不要将当前模块指向先前版本的库。
 
 ## 快速运行
 
@@ -227,7 +225,7 @@ valkey-cli -p 16379 BR.LRANGE "$processing" 0 -1
 
 **入队需要回执时**使用 `BR.LPUSHID key id value ...`、`BR.RPUSHID`、`BR.LPUSHXID` 或 `BR.RPUSHXID`。普通 PUSH 的所有值均作为数据，包括字面量 ID 及其后的字节。id 沿用 `deadline_ms:nonce`，nonce 为 1～64 字节，截止时间最多在未来 24 小时。同一源键与其他类型共用 ID。命令、参数、元素顺序、方向或目标变化会得到 IDCONFLICT。
 
-**断连或 UNKNOWN 后**先查 `BR.RESULT source id WITHSTATUS`。原有 `BR.RESULT source id` 继续返回原回复。WITHSTATUS 也适用于旧类型的回执。
+**断连或 UNKNOWN 后**先查 `BR.RESULT source id WITHSTATUS`。`BR.RESULT source id` 返回原回复，WITHSTATUS 同时返回查证状态。
 
 | 返回 | 处理 |
 | --- | --- |
@@ -269,21 +267,21 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 ```
 
 3. 最后一条应报告 `owner=2 epoch=2`。A 的旧连接现在返回 FENCED，B 可以读到原值。使用 Valkey Cluster 时还需将路由切到 B，再恢复流量。完整过程见 [三节点测试](tests/cluster.py)。
-4. 结果不明时先查询状态。若需要切回 A，应从 2/2 交接给 1，并以新版本 3 重新配置 A。旧版本不能复用。
+4. 结果不明时先查询状态。若需要切回 A，应从 2/2 交接给 1，并以新版本 3 重新配置 A。已失效的槽位代次不能复用。
 
 每个未初始化的槽都默认归 1/1。其他节点只有在对应槽的 TiKV 授权与自身配置匹配后才能服务。一个进程只配置一对持有者和版本，适用于验证受控交接。工具不自动分配全量槽、不管理 Valkey 路由，也不承担自动故障转移。
 
 ## 导出、恢复与校验
 
-`bifrost-ctl export PD FILE` 创建全量快照，`bifrost-ctl verify FILE` 离线检查文件。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。文件限 64 MiB、65,536 条物理记录。08 本地版本只校验，不随文件迁移，恢复时创建新代次。含 P20 保护数据时使用 BFRST009，其余含 APPLYV 回执时使用 BFRST008，否则含其他条件写回执时使用 BFRST007，否则含整键操作回执时使用 BFRST006，否则含 List 或列表回执时使用 BFRST005，否则含 ZSet 或浮点回执时使用 BFRST004，其次含 Set 或转移结果时使用 BFRST003，其余库沿用纯 String 的 BFRST001 或包含 Hash 及其结果的 BFRST002。新工具可读取以上九种单文件格式。操作前阅读[恢复步骤及一致性边界](docs/history/phase3.md#p35-快照离线恢复与核验)和[多类型备份规则](docs/history/phase5.md#p57-旧版升级与-hash-备份原子恢复)。
+`bifrost-ctl export PD FILE` 创建单文件快照，`bifrost-ctl verify FILE` 离线检查。只向停流的空目标执行 `bifrost-ctl import PD FILE`，再用 `bifrost-ctl verify PD FILE` 比对全部记录。单文件上限为 64 MiB、65,536 条物理记录。导入分配新的恢复代次，恢复前的版本令牌随即失效。详见[备份与恢复](docs/operations/recovery.md)。
 
-超过单文件限制时，在独立目录执行 `bifrost-ctl export-shards PD FILE`，成套保留 FILE 和 FILE.parts。verify 和 import 自动识别新旧格式。分片全量上限为 512 MiB、1,048,576 条，需额外内存。导出中断用 resume-export 核对原时间戳，导入中断先查证，再按[手册](docs/operations/recovery.md)用 resume-import 检查已落盘前缀。分片导入期间整库隔离，核对原始请求、确认旧入口已隔离并验证新目标后再开放服务。
+超过单文件限制时，在独立目录执行 `bifrost-ctl export-shards PD FILE`，成套保留 FILE 和 FILE.parts。verify 和 import 识别当前版本的单文件和分片快照。分片全量上限为 512 MiB、1,048,576 条，需额外内存。导出中断用 resume-export 核对原时间戳，导入中断先查证，再按[手册](docs/operations/recovery.md)用 resume-import 检查已落盘前缀。分片导入期间整库隔离，核对原始请求、确认旧入口已隔离并验证新目标后再开放服务。
 
 用 `bifrost-ctl PD SLOT check OWNER EPOCH` 对单槽做只读检查。例如交接前运行 `target/release/bifrost-ctl 127.0.0.1:2379 903 check 1 1`。工具按一个快照校验授权、类型、回执、代次、计数、双向索引及列表位置连续性。records 含当前代物理记录和未清理的过期数据，retired 单列旧代索引数。检查沿用归档上限，遇到损坏或授权不符会失败，不自动修复。详见 [P7 验收记录](docs/history/phase7.md) 和 [P8 恢复演练](docs/history/phase8.md)。
 
 ## 正确性验收
 
-拆分后的[本地存储回归入口](tests/regression.sh)保留 18 组，尚未执行。旧项目的 33 套历史成绩与 38 套原计划只在[归档](docs/ARCHIVE.md)中记录。以下命令供后续验收使用。
+拆分后的[本地存储回归入口](tests/regression.sh)保留 17 组，尚未执行。旧项目的 33 套历史成绩与 38 套原计划只在[归档](docs/ARCHIVE.md)中记录。以下命令供后续验收使用。
 
 ```sh
 bash tests/regression.sh
@@ -296,12 +294,12 @@ bash tests/regression.sh 36 40 43
 | --- | --- |
 | 3～10 | 分别传入原阶段编号，覆盖命令、事务、故障、五种类型、TTL、槽交接与快照 |
 | 11-14 | 版本快照、条件续期、混合写、通用客户端日志 |
-| 16、20 | APPLYV 回执、PD 分区可见性、旧版受保护键和 V9 归档兼容 |
+| 16 | APPLYV 回执、PD 分区可见性和跨节点读取 |
 | 33、38 | TiKV 多数派、故障换主、旧入口隔离、PD 选主及网络分区 |
 | 36、37 | 单文件和分片边界、文件持久化、时钟偏差、锁与重启 |
-| 40、42、43 | 恢复代次与在途事务、SDK 日志缺失、V10 容量、损坏和 GC 安全点 |
+| 40、42、43 | 恢复代次与在途事务、SDK 日志缺失、分片快照容量、损坏和 GC 安全点 |
 
-仅使用独立本机临时集群，串行运行。完整范围建议使用 Python 3.11+，需要 SQLite、编译工具、Valkey、PD 与 TiKV。40 和 43 使用原始 Git 对象 `ae995e9598ac602a848a86f32a92e15bd41a996c`，40 还需旧版离线构建依赖。43 的容量构造器要求临时盘至少有 4 GiB 可用空间。故障构建只供隔离测试。
+仅使用独立本机临时集群，串行运行。完整范围建议使用 Python 3.11+，需要 SQLite、编译工具、Valkey、PD 与 TiKV。43 的容量构造器要求临时盘至少有 4 GiB 可用空间。故障构建只供隔离测试。
 
 [Phase 3](docs/history/phase3.md) 的入口重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。单独运行的 `tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。
 

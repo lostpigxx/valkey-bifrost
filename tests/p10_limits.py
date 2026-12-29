@@ -20,8 +20,8 @@ def revision(pd, path):
     assert stripe(x) == stripe(y) == 0
     s = slot("restart")
     root, limit = pack(">BH", 1, s), 2**64-1
-    path.write_bytes(encode({root: pack(">QQQB", 1, 1, 0, 2),
-                             root+bytes(1): pack(">QQQ", 1, 1, limit-3)}, b"BFRST001"))
+    path.write_bytes(encode({root: pack(">QQ", 1, 1),
+                             root+bytes(1): pack(">QQQ", 1, 1, limit-3)}))
     ctl("import", pd, path)
     with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
         rid = token()

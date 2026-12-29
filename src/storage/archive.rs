@@ -6,15 +6,7 @@ pub mod shards;
 use crate::protocol::key_slot;
 use std::collections::BTreeMap;
 
-const PROTECTED: &[u8; 8] = b"BFRST009";
-const LEGACY: &[u8; 8] = b"BFRST001";
-const VERSIONED: &[u8; 8] = b"BFRST008";
-const CONDITIONS: &[u8; 8] = b"BFRST007";
-const KEYS: &[u8; 8] = b"BFRST006";
-const LISTS: &[u8; 8] = b"BFRST005";
-const SORTED: &[u8; 8] = b"BFRST004";
-const SETS: &[u8; 8] = b"BFRST003";
-const TYPED: &[u8; 8] = b"BFRST002";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"BFSNAP01";
 const MAX_RECORDS: usize = 65_536;
 pub const MAX_ARCHIVE_BYTES: usize = 64 * 1024 * 1024;
 const FRAMING: usize = 16; // magic, count, CRC32
@@ -35,73 +27,12 @@ fn length(bytes: &mut &[u8]) -> Result<usize> {
 }
 
 impl Archive {
-    fn magic(&self) -> &'static [u8; 8] {
-        if self
-            .rows
-            .keys()
-            .any(|k| matches!(k.as_slice(), [2, _, _, name @ ..] if protection::reserved(name)))
-        {
-            return PROTECTED;
-        }
-        if self
-            .rows
-            .iter()
-            .any(|(k, v)| k.first() == Some(&3) && receipt::is_versioned(v))
-        {
-            return VERSIONED;
-        }
-        if self
-            .rows
-            .iter()
-            .any(|(k, v)| k.first() == Some(&3) && receipt::is_compare(v))
-        {
-            return CONDITIONS;
-        }
-        if self
-            .rows
-            .iter()
-            .any(|(k, v)| k.first() == Some(&3) && receipt::is_keys(v))
-        {
-            return KEYS;
-        }
-        if self.rows.iter().any(|(k, v)| {
-            matches!(k.first(), Some(7))
-                || (k.first() == Some(&2) && v == object::LIST)
-                || (k.first() == Some(&3) && receipt::is_list(v))
-        }) {
-            return LISTS;
-        }
-        if self.rows.iter().any(|(k, v)| {
-            matches!(k.first(), Some(6))
-                || (k.first() == Some(&2) && v == object::ZSET)
-                || (k.first() == Some(&3) && receipt::is_score(v))
-        }) {
-            return SORTED;
-        }
-        if self.rows.iter().any(|(k, v)| {
-            (k.first() == Some(&2) && v == object::SET)
-                || (k.first() == Some(&3) && receipt::is_move(v))
-        }) {
-            return SETS;
-        }
-        if self.rows.iter().any(|(k, v)| match k.first() {
-            Some(2) => object::is_collection(Some(v)),
-            Some(3) => v.len() != 16,
-            Some(4 | 5) => true,
-            _ => false,
-        }) {
-            TYPED
-        } else {
-            LEGACY
-        }
-    }
-
     pub fn count(&self) -> usize {
         self.rows.len()
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = self.magic().to_vec();
+        let mut out = SNAPSHOT_MAGIC.to_vec();
         out.extend((self.count() as u32).to_be_bytes());
         for (key, value) in &self.rows {
             out.extend((key.len() as u32).to_be_bytes());
@@ -124,7 +55,9 @@ impl Archive {
         if crc32fast::hash(bytes).to_be_bytes() != checksum {
             return Err(Error::Corrupt);
         }
-        let magic = take(&mut bytes, LEGACY.len())?;
+        if take(&mut bytes, SNAPSHOT_MAGIC.len())? != SNAPSHOT_MAGIC {
+            return Err(Error::Corrupt);
+        }
         let count = length(&mut bytes)?;
         if count > MAX_RECORDS {
             return Err(Error::ArchiveLimit);
@@ -144,7 +77,7 @@ impl Archive {
             }
             archive.rows.insert(key.to_vec(), value.to_vec());
         }
-        if !bytes.is_empty() || archive.magic() != magic {
+        if !bytes.is_empty() {
             return Err(Error::Corrupt);
         }
         archive.validate()?;
@@ -295,26 +228,7 @@ impl Archive {
             if name.len() > crate::protocol::MAX_KEY || key_slot(name) != slot {
                 return Err(Error::Corrupt);
             }
-            if protection::reserved(name) {
-                let marker = protection::marker_name(name)?;
-                let current = self
-                    .rows
-                    .get(&data_key(slot, &marker))
-                    .ok_or(Error::Corrupt)?;
-                match kind {
-                    2 if !object::is_collection(Some(raw)) => {}
-                    3 => receipt::validate_protected(raw, name, current)?,
-                    _ => return Err(Error::Corrupt),
-                }
-            }
-            let root = self.rows.get(&slot_key(slot)).ok_or(Error::Corrupt)?;
-            // Legacy data may inherit a v1 revision even after another stripe
-            // promotes the root. Receipts always require an explicit stripe.
-            if !self.rows.contains_key(&stripe_key(slot, stripe(name)))
-                && (*kind != 2
-                    || object::is_collection(Some(raw))
-                    || State::root(Some(root.clone()))?.revision == 0)
-            {
+            if !self.rows.contains_key(&stripe_key(slot, stripe(name))) {
                 return Err(Error::Corrupt);
             }
         }
@@ -322,10 +236,6 @@ impl Archive {
             return Err(Error::Corrupt);
         }
         for (slot, states) in metadata {
-            let root = states.get(&slot_key(slot)).ok_or(Error::Corrupt)?;
-            if states.len() > 1 && root.len() != 25 {
-                return Err(Error::Corrupt);
-            }
             Authority::decode(slot, states)?;
         }
         Ok(())
@@ -587,7 +497,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_legacy_and_reject_inconsistent_authority() {
+    fn require_matching_root_and_stripe_for_each_record() {
         let mut file = Archive::default();
         let slot = key_slot(b"");
         let state = State {
@@ -601,22 +511,21 @@ mod tests {
         .encode();
         file.rows.insert(data_key(slot, b""), data);
         assert_eq!(file.validate(), Err(Error::Corrupt));
-        file.rows.insert(slot_key(slot), state.encode());
-        assert_eq!(Archive::decode(&file.encode()), Ok(file.clone()));
+        let root = State::default();
+        file.rows.insert(slot_key(slot), root.owner.encode());
+        assert_eq!(file.validate(), Err(Error::Corrupt)); // missing stripe
         let stripe = stripe_key(slot, stripe(b""));
-        file.rows.insert(
-            stripe.clone(),
-            State {
-                revision: 3,
-                ..state
-            }
-            .encode(),
-        );
-        assert_eq!(file.validate(), Err(Error::Corrupt)); // unsealed
-        file.rows.insert(slot_key(slot), state.encode_root());
-        assert_eq!(file.validate(), Ok(()));
         file.rows.insert(stripe.clone(), state.encode());
-        assert_eq!(file.validate(), Err(Error::Corrupt)); // no revision increase
+        assert_eq!(Archive::decode(&file.encode()), Ok(file.clone()));
+        file.rows.remove(&slot_key(slot));
+        assert_eq!(file.validate(), Err(Error::Corrupt)); // missing root
+        file.rows.insert(slot_key(slot), root.encode());
+        assert_eq!(file.validate(), Err(Error::Corrupt)); // stripe in place of root
+        file.rows.insert(slot_key(slot), vec![0; 16]);
+        assert_eq!(file.validate(), Err(Error::Corrupt)); // zero owner
+        file.rows.insert(slot_key(slot), root.owner.encode());
+        file.rows.insert(stripe.clone(), root.encode());
+        assert_eq!(file.validate(), Err(Error::Corrupt)); // zero stripe revision
         file.rows.insert(
             stripe,
             State {

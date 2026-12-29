@@ -41,8 +41,8 @@ pub(super) fn encode(delta: i64, reply: &Result<Reply>) -> Result<Vec<u8>> {
     Ok([delta.to_be_bytes(), n.to_be_bytes()].concat())
 }
 
-// Preserve the exact String and Hash encodings. FFFF cannot be the length
-// of a valid Hash field. Length-prefix both binary SMOVE arguments.
+// FFFF cannot be the length of a valid Hash field. It introduces SMOVE,
+// whose two binary arguments are each length-prefixed.
 #[derive(PartialEq, Eq)]
 enum Binding<'a> {
     Keys(KeyOp),
@@ -147,18 +147,6 @@ fn decode(raw: &[u8]) -> Result<(Binding<'_>, Reply)> {
         return Err(Error::Corrupt);
     }
     Ok((binding, Reply::Number(result)))
-}
-
-pub(super) fn validate_protected(raw: &[u8], name: &[u8], current: &[u8]) -> Result<()> {
-    let (Binding::Compare(op), Reply::Array(response)) = decode(raw)? else {
-        return Err(Error::Corrupt);
-    };
-    protection::check_receipt(
-        name,
-        &op,
-        current,
-        response.first() == Some(&Reply::Number(1)),
-    )
 }
 
 pub(super) fn validate(raw: &[u8], slot: u16, name: &[u8]) -> Result<()> {

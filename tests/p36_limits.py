@@ -1,71 +1,61 @@
-"""Precisely size valid portable V9 images. Header, lengths and CRC count as bytes."""
+"""Exact single-file limits, including framing, authority metadata and checksums."""
 from pathlib import Path
-from struct import pack, unpack_from
+from struct import pack
 from tempfile import TemporaryDirectory
 
-from module import Client, valkey
-from p20_commands import apply, Stamp
-from restore import ctl, reseal
-from stack import tikv
+from p5_restore import encode
+from p6_revision import stripe
+from restore import ctl
 
 MIB = 1024*1024
+ROOT = pack(">BH", 1, 903)
+PREFIX = b"{demo}limit"
 
 
-def rows(data):
-    assert data[:8] == b"BFRST009"
-    n, = unpack_from(">I", data, 8)
-    offset = 12
-    result = {}
-    for _ in range(n):
-        k, v = unpack_from(">II", data, offset)
-        offset += 8
-        result[data[offset:offset+k]] = data[offset+k:offset+k+v]
-        offset += k+v
-    assert offset+4 == len(data) and len(result) == n
-    return result
+def records(n, *, size=None):
+    """Build n physical rows, optionally sized before the file or part framing."""
+    assert n >= 3
+    authority = [(ROOT, pack(">QQ", 1, 1)),
+                 (ROOT+b"\x00", pack(">QQQ", 1, 1, n-2))]
+    yield from authority
+    fixed = sum(8+len(k)+len(v) for k, v in authority)
+    # Each String has two lengths, the physical prefix, a fixed-width name and a deadline.
+    fixed += (n-2)*(8+3+len(PREFIX)+4+1+8)
+    extra = 0 if size is None else size-fixed
+    assert extra >= 0
+    for i in range(n-2):
+        name = PREFIX+pack(">I", i)
+        # The last byte cancels the running stripe hash so all keys use stripe zero.
+        key = pack(">BH", 2, 903)+name+bytes([stripe(name)])
+        value = min(MIB, extra)
+        extra -= value
+        yield key, bytes(8+value)
+    assert extra == 0
 
 
-def image(template, count, size=None):
-    records = template.copy()
-    # A separate valid legacy root with a nonzero inherited stripe revision.
-    records[pack(">BH", 1, 903)] = pack(">QQQ", 1, 1, count)
-    names = [pack(">BH", 2, 903)+b"{demo}p36"+pack(">I", i) for i in range(count-len(records))]
-    records.update(dict.fromkeys(names, bytes(8)))
-    if size is not None:
-        extra = size - 16 - sum(8+len(k)+len(v) for k, v in records.items())
-        for name in names:
-            length = min(MIB, extra)
-            records[name] += bytes(length)
-            extra -= length
-        assert extra == 0
-    raw = reseal(b"BFRST009"+pack(">I", count)+b"".join(
-        pack(">II", len(k), len(v))+k+v for k, v in sorted(records.items())))
-    assert len(records) == count and len(raw) == (size or len(raw))
+def image(count, size=None):
+    raw = encode(dict(records(count, size=None if size is None else size-16)))
+    assert size is None or len(raw) == size
     return raw
 
 
 def exercise(root):
-    path = root/"v9"
-    with tikv() as pd, valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
-        key = b"{bfq20:00ff}:dataset18"
-        assert c(*apply((key, c("BR.GETV", key)[1], "SET", Stamp.fresh().encode())))[0] == 1
-        ctl("export", pd, path)
-        template = rows(path.read_bytes())
+    path = root/"snapshot"
     for n in (65535, 65536, 65537, 90000):
-        path.write_bytes(image(template, n))
+        path.write_bytes(image(n))
         if n <= 65536:
             assert ctl("verify", path) == f"verified file records={n}"
         else:
             ctl("verify", path, reject="exceeds")
-        print("P36 V9 rows", n, "accepted" if n <= 65536 else "rejected")
+        print("P36 snapshot rows", n, "accepted" if n <= 65536 else "rejected")
     for delta in (-1, 0, 1):
         size = 64*MIB+delta
-        path.write_bytes(image(template, 80, size))
+        path.write_bytes(image(80, size))
         if delta <= 0:
             assert ctl("verify", path) == "verified file records=80"
         else:
             ctl("verify", path, reject="exceeds")
-        print("P36 V9 bytes", size, "accepted" if delta <= 0 else "rejected")
+        print("P36 snapshot bytes", size, "accepted" if delta <= 0 else "rejected")
 
 
 if __name__ == "__main__":

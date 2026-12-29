@@ -71,7 +71,7 @@ def exercise(root):
         limited(pd, root/"limited")
         run("export", pd, atomic)
         data = atomic.read_bytes()
-        rows = decode(data, b"BFRST008")
+        rows = decode(data)
         assert {key[0] for key in rows} == set(range(1,8))
         write(path, rows.items(), limit=1)
         run("verify", path)
@@ -81,7 +81,7 @@ def exercise(root):
             write(bad, ((key, value if key != victim else value+b"!") for key,value in rows.items()), limit=1)
             run("verify", bad, reject="invalid")
         # An existing first key forces rejection. The 4 MiB of operands are
-        # still bound to the conditional receipt and cannot fit a V10 part.
+        # still bound to the conditional receipt and cannot fit one snapshot part.
         big = token(3600000)+b"oversize"
         args = [x for i in range(4) for x in (X, BLOB)]
         assert c("BR.MSETNXID", big, *args) == 0

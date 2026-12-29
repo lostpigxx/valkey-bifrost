@@ -1,17 +1,15 @@
-"""Offline v3 -> v4 drill and independent snapshot consistency checks."""
+"""Offline ZSet restore and independent snapshot consistency checks."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from gate import control
 from module import Client, valkey
-from p5_restore import decode, encode
+from p5_restore import MAGIC, decode, encode
 from p6_set import A, B, K, F
 from receipts import token
 from regions import split
 from restore import ctl
 from stack import tikv
-
-V4 = b"BFRST004"
 
 
 def damaged(rows):
@@ -22,39 +20,39 @@ def damaged(rows):
     member = b"\x05"+index[1:offset]+index[offset+8:]
     receipt = next(k for k, v in rows.items() if k[0] == 3 and v[16:18] == b"\xff\xfe")
     root = b"\x01"+head[1:3]
-    yield encode(rows, b"BFRST003")
+    yield encode(rows, b"BADMAGIC")
     for k in (head, marker, member, index, root):
-        yield encode({key: v for key, v in rows.items() if key != k}, V4)
+        yield encode({key: v for key, v in rows.items() if key != k})
     for k, value in [(head, rows[head][:-1]), (marker, b"BFS\x01"), (member, b"\xff"*8),
                      (member, b"\x80"+bytes(7)), (index, b"!"), (index+b"?", b""),
                      (receipt, rows[receipt][:-1]), (receipt, rows[receipt]+b"!"),
                      (receipt, b"\xff"*8+rows[receipt][8:]),
                      (receipt, rows[receipt][:8]+bytes(8)+rows[receipt][16:])]:
-        yield encode({**rows, k: value}, V4)
+        yield encode({**rows, k: value})
     for pos in (8, 20, 24):
         invalid = bytearray(rows[head])
         invalid[pos] ^= 1
-        yield encode({**rows, head: bytes(invalid)}, V4)
+        yield encode({**rows, head: bytes(invalid)})
     for pos in (offset-1, offset, offset+7):
         invalid = bytearray(index)
         invalid[pos] ^= 1
-        yield encode({**rows, bytes(invalid): b""}, V4)
+        yield encode({**rows, bytes(invalid): b""})
 
 
 def drill(folder):
-    old, backup, bad = [folder/n for n in ("old", "backup", "bad")]
+    initial, backup, bad = [folder/n for n in ("initial", "backup", "bad")]
     rid = token(600000)
     command = ("BR.ZINCRBY", K, ".5", F, "ID", rid)
     with tikv() as pd:
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
             assert c("BR.SET", A, b"BFZ\x01") == "OK"
             assert c("BR.HSET", B, F, "hash") == c("BR.SADD", K, "retire") == 1
-        ctl("export", pd, old)
-        assert old.read_bytes().startswith(b"BFRST003")
+        ctl("export", pd, initial)
+        assert initial.read_bytes().startswith(MAGIC)
     with tikv() as pd:
         separated = split(pd)
-        ctl("import", pd, old)
-        ctl("verify", pd, old)
+        ctl("import", pd, initial)
+        ctl("verify", pd, initial)
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
             assert c("BR.DEL", K) == 1 and c("BR.ZADD", K, 2, "obsolete") == 1
             assert c("BR.DEL", K) == 1
@@ -69,7 +67,7 @@ def drill(folder):
         assert ctl(pd, 903) == state
         ctl("export", pd, backup)
         original = backup.read_bytes()
-        rows = decode(original, V4)
+        rows = decode(original)
         assert b"obsolete" not in original and sum(k[0] == 6 for k in rows) == 3
         assert ctl(pd, 903, "sweep", 7, 2).endswith("fields_deleted=3")
         assert ctl(pd, 903, "check", 7, 2) == f"slot=903 checked records={len(rows)} retired=0"
@@ -101,9 +99,9 @@ def drill(folder):
             assert (folder/"again").read_bytes() == original
             assert c("BR.DEL", K) == 1
             ctl("export", pd, folder/"receipt")
-            assert (folder/"receipt").read_bytes().startswith(V4)
+            assert (folder/"receipt").read_bytes().startswith(MAGIC)
         assert separated()
-        print("v3 -> v4 mixed restore passed, CRC-valid corrupt archives rejected", count)
+        print("Mixed restore passed, CRC-valid corrupt archives rejected", count)
 
 
 if __name__ == "__main__":

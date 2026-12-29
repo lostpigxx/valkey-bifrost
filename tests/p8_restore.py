@@ -1,17 +1,16 @@
-"""v4 upgrade, five types, all List reply shapes and loss of import acknowledgement."""
+"""Five types, all List reply shapes and loss of import acknowledgement."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from gate import control
 from module import Client, valkey
-from p5_restore import decode, encode
+from p5_restore import MAGIC, decode, encode
 from p8_list import A, K, F, contents
 from receipts import token
 from regions import split
 from restore import ctl
 from stack import tikv
 
-V5 = b"BFRST005"
 S, H, Z, T = [b"{demo}"+v for v in (b"s", b"h", b"z", b"t")]
 
 
@@ -22,25 +21,25 @@ def damaged(rows):
     pos = next(k for k in rows if k[0] == 7 and k.endswith(bytes(4)))
     replies = [k for k, v in rows.items() if k[0] == 3 and v[16:18] == b"\xff\xfd"]
     move = next(k for k in replies if rows[k][18] >= 6)
-    yield encode(rows, b"BFRST004")
+    yield encode(rows, b"BADMAGIC")
     for k in (head, marker, pos, root):
-        yield encode({r: v for r, v in rows.items() if r != k}, V5)
+        yield encode({r: v for r, v in rows.items() if r != k})
     for k, v in [(head, rows[head][1:]), (marker, b"BFS\x01"), (pos, b"x"*1025),
                  (pos+b"?", b""), (b"\x05"+pos[1:], b""),
                  (move, rows[move].replace(A, b"{evil}a"))]:
-        yield encode({**rows, k: v}, V5)
+        yield encode({**rows, k: v})
     for offset in (8, 20, 24):
         bad = bytearray(rows[head])
         bad[offset] ^= 1
-        yield encode({**rows, head: bytes(bad)}, V5)
+        yield encode({**rows, head: bytes(bad)})
     rest = {k: v for k, v in rows.items() if k != pos}
     for bad in [pos[:-1], pos[:-4]+nbytes(9), pos[:-4]+nbytes(1024),
                 pos[:-12]+bytes(12), pos[:-12]+b"\xff"*8+bytes(4)]:
-        yield encode({**rest, bad: rows[pos]}, V5)
+        yield encode({**rest, bad: rows[pos]})
     for k in replies:
         r = rows[k]
         for bad in [r[:-1], r+b"!", r[:18]+b"\xff"+r[19:], r[:8]+b"\x7f"*8+r[16:]]:
-            yield encode({**rows, k: bad}, V5)
+            yield encode({**rows, k: bad})
 
 
 def nbytes(n):
@@ -48,7 +47,7 @@ def nbytes(n):
 
 
 def drill(folder):
-    old, backup, bad, again = [folder/n for n in ("old", "backup", "bad", "again")]
+    initial, backup, bad, again = [folder/n for n in ("initial", "backup", "bad", "again")]
     rid = token(600000)
     commands = [
         (("BR.LPOP", K, "ID", rid+b"0"), None),
@@ -62,12 +61,12 @@ def drill(folder):
             assert c("BR.SET", S, b"BFL\x01") == "OK"
             assert c("BR.HSET", H, F, b"") == c("BR.SADD", T, F) == 1
             assert c("BR.ZADD", Z, 1.5, F) == 1
-        ctl("export", pd, old)
-        assert old.read_bytes().startswith(b"BFRST004")
+        ctl("export", pd, initial)
+        assert initial.read_bytes().startswith(MAGIC)
     with tikv() as pd:
         separated = split(pd)
-        ctl("import", pd, old)
-        ctl("verify", pd, old)
+        ctl("import", pd, initial)
+        ctl("verify", pd, initial)
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
             assert c("BR.RPUSH", K, "obsolete", "") == 2 and c("BR.DEL", K) == 1
             for cmd, expected in commands:
@@ -80,7 +79,7 @@ def drill(folder):
         assert ctl(pd, 903, "check", 7, 2).endswith("retired=3")
         ctl("export", pd, backup)
         original = backup.read_bytes()
-        rows = decode(original, V5)
+        rows = decode(original)
         assert b"obsolete" not in original and sum(k[0] == 7 for k in rows) == 5
         assert ctl(pd, 903, "sweep", 7, 2).endswith("fields_deleted=3")
         assert ctl(pd, 903, "check", 7, 2) == f"slot=903 checked records={len(rows)} retired=0"
@@ -113,9 +112,9 @@ def drill(folder):
             assert again.read_bytes() == original
             assert c("BR.DEL", K) == 1
             ctl("export", pd, folder/"receipt")
-            assert (folder/"receipt").read_bytes().startswith(V5)
+            assert (folder/"receipt").read_bytes().startswith(MAGIC)
         assert separated()
-        print("Five types v4 -> v5 and receipt restore passed, corrupt archives rejected", count)
+        print("Five types and receipt restore passed, corrupt archives rejected", count)
 
 
 if __name__ == "__main__":

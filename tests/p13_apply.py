@@ -139,12 +139,11 @@ def faults(folder):
         ctl("export", pd, backup)
         assert separated()
     with tikv() as pd:
-        magic = b"BFRST007"
-        rows = decode(backup.read_bytes(), magic)
+        rows = decode(backup.read_bytes())
         for old, new in [(b"BR.APPLY", b"BR.DUMMY"), (b"PEXPIRE", b"INVALID"), (b"DEL", b"SET")]:
             invalid = {k: v.replace(old, new, 1) if k[0] == 3 else v for k, v in rows.items()}
             assert invalid != rows
-            broken.write_bytes(encode(invalid, magic))
+            broken.write_bytes(encode(invalid))
             ctl("import", pd, broken, reject="invalid Bifrost record")
         ctl("import", pd, backup)
         with valkey(f"pd_endpoints={pd}") as p, Client(p) as c:

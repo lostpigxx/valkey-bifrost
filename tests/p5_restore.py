@@ -1,4 +1,4 @@
-"""Offline upgrade of legacy data and fail-closed typed archives."""
+"""Binary String payloads and fail-closed typed snapshots."""
 import sys
 from pathlib import Path
 from struct import pack, unpack_from
@@ -12,16 +12,17 @@ from regions import split
 from restore import ctl, reseal
 from stack import tikv
 
-OLD = b"{demo}legacy"
+MAGIC = b"BFSNAP01"
+BINARY = b"{demo}binary"
 BLOB = bytes(range(256))*4096
 
 
-def encode(rows, magic=b"BFRST002"):
+def encode(rows, magic=MAGIC):
     return reseal(magic + pack(">I", len(rows)) + b"".join(
         pack(">II", len(k), len(v)) + k + v for k, v in sorted(rows.items())))
 
 
-def decode(data, magic=b"BFRST002"):
+def decode(data):
     rows = {}
     p = 12
     for _ in range(unpack_from(">I", data, 8)[0]):
@@ -29,7 +30,7 @@ def decode(data, magic=b"BFRST002"):
         p += 8
         rows[data[p:p+kl]] = data[p+kl:p+kl+vl]
         p += kl + vl
-    assert p == len(data)-4 and encode(rows, magic) == data
+    assert p == len(data)-4 and encode(rows) == data
     return rows
 
 
@@ -38,7 +39,7 @@ def damage(rows):
     field = next(k for k in rows if k[0] == 5)
     receipt = next(k for k in rows if k[0] == 3)
     marker = b"\x02"+header[1:]
-    yield encode(rows, b"BFRST001")
+    yield encode(rows, b"BADMAGIC")
     for k in (header, field, marker):
         yield encode({a: b for a, b in rows.items() if a != k})
     for pos in (7, 19, 23):
@@ -54,18 +55,14 @@ def damage(rows):
 
 
 def drill(folder):
-    old, file, broken, empty, fresh = [folder/name for name in ("v1", "v2", "bad", "empty", "fresh")]
-    # Pre-stripe root and untyped binary String in the original format.
-    slot = pack(">H", 903)
-    old.write_bytes(encode({b"\x01"+slot: pack(">QQQ", 1, 1, 1),
-                            b"\x02"+slot+OLD: pack(">Q", 0)+b"BFH\x01"}, b"BFRST001"))
+    file, broken, empty, fresh = [folder/name for name in ("snapshot", "bad", "empty", "fresh")]
     rid = token(600000)
     with tikv() as source:
         separated = split(source)
-        assert ctl("import", source, old) == "restored records=2"
-        ctl("verify", source, old)
         with valkey(f"pd_endpoints={source}") as port, Client(port) as c:
-            assert c("BR.GET", OLD) == b"BFH\x01" and c("BR.TYPE", OLD) == "string"
+            # A String payload may have the same bytes as a collection marker.
+            assert c("BR.SET", BINARY, b"BFH\x01") == "OK"
+            assert c("BR.GET", BINARY) == b"BFH\x01" and c("BR.TYPE", BINARY) == "string"
             # More than one scan page of retired fields must not hide live rows.
             assert c("BR.HSET", K, *(x for i in range(16) for x in (i, "obsolete"))) == 16
             assert c("BR.DEL", K) == 1
@@ -76,7 +73,7 @@ def drill(folder):
         assert "owner=7 epoch=2 revision=6" in state
         ctl("export", source, file)
         original = file.read_bytes()
-        assert original.startswith(b"BFRST002") and b"obsolete" not in original
+        assert original.startswith(MAGIC) and b"obsolete" not in original
         rows = decode(original)
         assert sum(k[0] == 5 for k in rows) == 3
         assert ctl(source, 903, "sweep", 7, 2).endswith("fields_deleted=16")
@@ -102,14 +99,14 @@ def drill(folder):
         ctl("export", target, fresh)
         assert fresh.read_bytes() == original
         with valkey(f"pd_endpoints={target}", "owner=7", "epoch=2") as port, Client(port) as c:
-            assert c("BR.GET", OLD) == b"BFH\x01"
+            assert c("BR.GET", BINARY) == b"BFH\x01"
             assert c("BR.HMGET", K, F, "", "large", "0") == [b"3", b"", BLOB, None]
             assert 0 < c("BR.PTTL", K) < 600000
             assert c("BR.HINCRBY", K, F, 2, "ID", rid) == 3
             assert c("BR.RESULT", K, rid) == 3
             assert c("BR.HINCRBY", K, F, 1) == 4
         assert separated()
-        print(f"Legacy import, typed restore, 16 retired fields and {i} resealed corruptions passed")
+        print(f"Typed restore, 16 retired fields and {i} resealed corruptions passed")
 
 
 if __name__ == "__main__":

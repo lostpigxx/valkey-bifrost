@@ -1,4 +1,4 @@
-//! A marker outside the legacy String length range. A valid String always
+//! A marker outside the String length range. A valid String always
 //! starts with an eight-byte deadline, even when the payload is empty.
 use super::*;
 
@@ -380,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn no_legacy_collision_or_unbound_header() {
+    fn no_string_collision_or_unbound_header() {
         assert_eq!(Record::decode(HASH.to_vec()), Err(Error::Corrupt));
         let record = Record {
             expires: u64::MAX,

@@ -7,10 +7,9 @@ import subprocess
 
 from gate import Gate, crash
 from module import MODULE, Client, valkey
-from p36_limits import MIB, Stamp, apply
+from p36_limits import MIB
 from p14_client import fails
-from bifrost_dataset import Isolated
-from bifrost_shards import validate
+from bifrost_shards import InvalidSnapshot, validate
 from receipts import token
 from regions import split
 from stack import tikv, wait
@@ -48,26 +47,24 @@ def populate(c, rid):
     assert c("BR.SADD", "{demo}s", b"x", b"y") == 2
     assert c("BR.ZADD", "{demo}z", 2, b"n") == 1
     assert c("BR.SET", "{demo}ttl", b"alive", "PX", 3600000) == "OK"
-    marker = b"{bfq20:00ff}:dataset18"
-    stamp = Stamp.fresh().encode()
-    assert c(*apply((marker, c("BR.GETV", marker)[1], "SET", stamp)))[0] == 1
+    assert c("BR.SET", b"{demo}binary", b"\x00\xff") == "OK"
     for n in range(65):
         for offset in range(0, 1024, 16):
             args = [f"{n}.{i}" for i in range(offset, offset+16)]
             assert c("BR.RPUSH", f"{{demo}}list{n}", *args) == offset+16
     for n in range(66):
         assert c("BR.SET", f"{{demo}}blob{n}", BLOB) == "OK"
-    return c("BR.GETV", X)[1], marker, stamp
+    return c("BR.GETV", X)[1]
 
 
 def damage(path, later):
     directory = Path(str(path)+".parts")
-    left, right, *rest = sorted(directory.glob("*.bf10"))
-    assert len(rest) > 16 and sum(p.stat().st_size for p in directory.glob("*.bf10")) > 64*MIB
+    left, right, *rest = sorted(directory.glob("*.bfpart"))
+    assert len(rest) > 16 and sum(p.stat().st_size for p in directory.glob("*.bfpart")) > 64*MIB
     original, other = left.read_bytes(), right.read_bytes()
     foreign = (Path(str(later)+".parts")/left.name).read_bytes()
     def reject():
-        fails(Isolated, lambda: validate(path))
+        fails(InvalidSnapshot, lambda: validate(path))
         run("verify", path, reject="invalid")
     for changed in (None, original[:-1], other, foreign):
         if changed is None:
@@ -98,13 +95,13 @@ def exercise(root):
     with tikv() as pd:
         split(pd)
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
-            stale, marker, stamp = populate(c, rid)
+            stale = populate(c, rid)
             before = c("BR.PTTL", "{demo}ttl")
             run("export", pd, root/"too-large", reject="exceeds")
             with stopped("export_part", "export-shards", pd, path):
                 assert not path.exists()
                 assert c("BR.MSET", X, 99, "{demo}blob65", b"after") == "OK"
-            first = Path(str(path)+".parts")/"0000.bf10"
+            first = Path(str(path)+".parts")/"0000.bfpart"
             inode = first.stat().st_ino
             exported = run("resume-export", pd, path)
             assert inode == first.stat().st_ino
@@ -133,7 +130,7 @@ def exercise(root):
             assert c("BR.GET", X) == b"42" and c("BR.GETV", X)[1] != stale
             assert c("BR.RESULT", X, rid, "WITHSTATUS") == [b"COMMITTED", 42]
             assert c("BR.CAS", X, stale, 77) == 0
-            assert c("BR.GET", marker) == stamp
+            assert c("BR.GET", b"{demo}binary") == b"\x00\xff"
             assert c("BR.HGET", "{demo}h", "a") == b"b"
             assert sorted(c("BR.SMEMBERS", "{demo}s")) == [b"x", b"y"]
             assert c("BR.ZSCORE", "{demo}z", "n") == b"2"

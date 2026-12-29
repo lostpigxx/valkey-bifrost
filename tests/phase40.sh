@@ -14,7 +14,7 @@ set -x
 cargo clippy --locked --profile fault --features fault-injection --all-targets -- -D warnings
 cargo build --locked --profile fault --features fault-injection
 python3 -m py_compile clients/python/*.py tests/p40*.py
-python3 tests/p40_baseline.py
+python3 tests/p40_admission.py
 python3 tests/p40_restore.py
 python3 - <<'END'
 import os, subprocess, tempfile

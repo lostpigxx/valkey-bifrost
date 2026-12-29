@@ -58,6 +58,11 @@ impl Plan<'_> {
             .iter()
             .filter_map(|(k, v)| v.as_ref().map(|v| (k.clone(), v.clone())))
             .collect();
+        // A pre-existing root was read under lock but is not rewritten.
+        let root = slot_key(self.slot);
+        if let Some(authority) = self.view.get(&root) {
+            rows.insert(root, authority.clone());
+        }
         if let Some(incarnation) = self.view.get([8u8].as_slice()) {
             rows.insert(vec![8], incarnation.clone());
         }
@@ -89,7 +94,6 @@ impl Plan<'_> {
             }
             inputs.push(live);
         }
-        protection::transition(req, op, self.view, matches)?;
         if !matches {
             return Ok(0);
         }
@@ -123,7 +127,7 @@ impl Plan<'_> {
                     );
                     let (_, updates) = hash::change(req, &write, self.state(name)?, h, self.view)?;
                     self.changes.extend(updates);
-                    self.seal_root()?;
+                    self.ensure_root();
                 }
                 Action::Check => {}
                 Action::Delete => self.erase(name)?,

@@ -46,51 +46,59 @@ fn number(bytes: &[u8]) -> Result<u64> {
     ))
 }
 
-impl State {
-    // A v1 writer expects exactly 24 bytes. Seal the root when the first
-    // stripe is created so that old modules and coordinators fail closed.
-    pub fn encode_root(self) -> Vec<u8> {
-        let mut v = self.encode();
-        v.push(2);
-        v
-    }
-
-    pub fn root(mut data: Option<Vec<u8>>) -> Result<Self> {
-        if let Some(v) = data.as_mut() {
-            if v.len() == 25 && v.last() == Some(&2) {
-                v.pop();
-            }
-        }
-        Self::decode(data)
-    }
-
+impl Owner {
+    // Slot roots contain only the authority. Revisions belong to stripes.
     pub fn encode(self) -> Vec<u8> {
-        [
-            self.owner.id.to_be_bytes(),
-            self.owner.epoch.to_be_bytes(),
-            self.revision.to_be_bytes(),
-        ]
-        .concat()
+        [self.id.to_be_bytes(), self.epoch.to_be_bytes()].concat()
     }
-    pub fn decode(data: Option<Vec<u8>>) -> Result<Self> {
-        let Some(v) = data else {
-            return Ok(Self::default());
-        };
-        if v.len() != 24 {
-            return Err(Error::Corrupt);
-        }
-        let owner = Owner {
-            id: number(&v[..8])?,
-            epoch: number(&v[8..16])?,
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let (id, epoch) = bytes.split_at_checked(8).ok_or(Error::Corrupt)?;
+        let owner = Self {
+            id: number(id)?,
+            epoch: number(epoch)?,
         };
         if owner.id == 0 || owner.epoch == 0 {
             return Err(Error::Corrupt);
         }
+        Ok(owner)
+    }
+}
+
+impl State {
+    pub fn root(data: Option<Vec<u8>>) -> Result<Self> {
+        let Some(bytes) = data else {
+            return Ok(Self::default());
+        };
         Ok(Self {
-            owner,
-            revision: number(&v[16..])?,
+            owner: Owner::decode(&bytes)?,
+            revision: 0,
         })
     }
+
+    pub fn encode(self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend(self.owner.id.to_be_bytes());
+        bytes.extend(self.owner.epoch.to_be_bytes());
+        bytes.extend(self.revision.to_be_bytes());
+        bytes
+    }
+
+    pub fn decode(data: Option<Vec<u8>>) -> Result<Self> {
+        let Some(bytes) = data else {
+            return Ok(Self::default());
+        };
+        let (owner, revision) = bytes.split_at_checked(16).ok_or(Error::Corrupt)?;
+        let revision = number(revision)?;
+        if revision == 0 {
+            return Err(Error::Corrupt);
+        }
+        Ok(Self {
+            owner: Owner::decode(owner)?,
+            revision,
+        })
+    }
+
     pub fn check(self, expected: Owner) -> Result<()> {
         if self.owner == expected {
             Ok(())
@@ -134,14 +142,19 @@ mod tests {
         assert_eq!(slot_key(0x1234), [1, 0x12, 0x34]);
         assert_eq!(data_key(1, b"\0\xff"), [2, 0, 1, 0, 255]);
         let state = State::default();
-        assert_eq!(State::decode(Some(state.encode())), Ok(state));
-        assert_eq!(State::root(Some(state.encode())), Ok(state));
-        assert_eq!(State::root(Some(state.encode_root())), Ok(state));
-        assert_eq!(State::root(Some(vec![1; 25])), Err(Error::Corrupt));
-        assert_eq!(
-            State::decode(Some(state.encode_root())),
-            Err(Error::Corrupt)
-        );
+        let stripe = State {
+            revision: 1,
+            ..state
+        };
+        assert_eq!(State::decode(Some(stripe.encode())), Ok(stripe));
+        assert_eq!(State::decode(Some(state.encode())), Err(Error::Corrupt));
+        assert_eq!(State::decode(None), Ok(state));
+        assert_eq!(State::root(Some(state.encode())), Err(Error::Corrupt));
+        assert_eq!(State::root(Some(state.owner.encode())), Ok(state));
+        assert_eq!(state.owner.encode().len(), 16);
+        assert_eq!(State::root(Some(vec![1; 17])), Err(Error::Corrupt));
+        assert_eq!(State::root(Some(vec![0; 16])), Err(Error::Corrupt));
+        assert_eq!(State::decode(Some(state.owner.encode())), Err(Error::Corrupt));
         assert_eq!(State::decode(Some(vec![])), Err(Error::Corrupt));
         assert_eq!(Record::decode(vec![0; 7]), Err(Error::Corrupt));
         let rec = Record {

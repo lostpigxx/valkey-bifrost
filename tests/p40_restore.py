@@ -1,4 +1,4 @@
-"""Keep actual old callers alive across 08, including the last pre-publication cut."""
+"""Keep in-flight callers alive across a restore, including the last pre-publication cut."""
 from contextlib import ExitStack
 from hashlib import sha256
 from pathlib import Path
@@ -9,7 +9,6 @@ from p4_quorum import stopped as suspend
 
 from gate import blocked, control
 from module import Client, valkey
-from p20_commands import apply
 from p36_shards import stopped, run, X
 from receipts import token
 from regions import split
@@ -35,7 +34,7 @@ def run_case(root):
             assert c("BR.SET", f"{{demo}}pad{n}", n) == "OK"
         # Retain a pre-restore APPLYV frame for the original physical version.
         version = c("BR.GETV", X)[1]
-        frame = apply((X, version, "SET", b"late"))
+        frame = ("BR.APPLYV", 1, X, version, "SET", b"late", "ID", token(600000)+b"late")
         run("export-shards", pd, path)
         run("export", pd, atomic)
     with tikv() as pd, ExitStack() as stack:
@@ -47,7 +46,7 @@ def run_case(root):
         assert c("BR.GET", X) is c("BR.GET", X) is None
         late, _, reader = stack.enter_context(blocked(pd, "string_fill", ("BR.GET", X),
                                                        "cache_entries=32", timeout=100000))
-        cond = apply((X, v, "SET", 3))
+        cond = ("BR.APPLYV", 1, X, v, "SET", 3, "ID", token(600000)+b"held")
         calls = [("BR."+cmd, *args) for cmd, *args in WRITES]+[cond]
         writers = [stack.enter_context(blocked(pd, "locking", cmd, timeout=100000)) for cmd in calls]
         transfer, mover = stack.enter_context(control("locking", pd, 903, 1, 1, 2))
@@ -89,7 +88,7 @@ def run_case(root):
         assert c("BR.CAS", X, v, 1) == 0 and c(*frame) == [0, []]
         assert c("BR.RESULT", X, frame[-1], "WITHSTATUS") == [b"COMMITTED", [0, []]]
         assert c("BR.GET", X) == b"42"
-        print("P40 matrix 7 writers 5 types 7 controls 2 cuts old version denied", rid.hex())
+        print("P40 matrix 7 writers 5 types 7 controls 2 cuts stale token denied", rid.hex())
 
     with tikv() as pd, valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
         with control("import_empty", "import", pd, path) as (gate, proc):

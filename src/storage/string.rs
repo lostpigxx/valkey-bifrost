@@ -139,7 +139,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_ex_keeps_unsigned_storage_range() {
+    fn ex_keeps_unsigned_storage_range() {
         let req = Request::parse(0, &[b"BR.SET", b"k", b"v", b"EX", b"10000000000000000"]).unwrap();
         let (_, effect) = change(req.op, None, 1000).unwrap();
         assert!(matches!(

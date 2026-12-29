@@ -11,8 +11,8 @@ const PART_ROWS: usize = 8192;
 const PART_BYTES: usize = 4 << 20;
 const MAX_PARTS: usize = 512;
 const LOADING: &[u8] = b"LOAD36";
-pub const MAGIC: &[u8; 8] = b"BFRST010";
-const PART: &[u8; 8] = b"BFPART10";
+pub const MAGIC: &[u8; 8] = b"BFSHARD1";
+const PART: &[u8; 8] = b"BFPART01";
 type Hash = [u8; 32];
 type Row<'a> = (&'a Vec<u8>, &'a Vec<u8>);
 
@@ -56,7 +56,7 @@ fn directory(path: &Path) -> std::path::PathBuf {
 }
 
 fn part_path(dir: &Path, n: usize) -> std::path::PathBuf {
-    dir.join(format!("{n:04}.bf10"))
+    dir.join(format!("{n:04}.bfpart"))
 }
 
 fn part(source: (u64, u64), i: usize, rows: &[Row<'_>]) -> Vec<u8> {
@@ -379,7 +379,7 @@ impl Image {
 }
 
 impl Store {
-    /// Only for stopped, empty storage. Serialize with the legacy import via
+    /// Only for stopped, empty storage. Serialize with single-file import via
     /// the incarnation key. Progress and rows always commit in the same txn.
     pub async fn restore_shards(&self, image: &Image, resume: bool) -> Result<()> {
         let client = self.offline_client().await?;

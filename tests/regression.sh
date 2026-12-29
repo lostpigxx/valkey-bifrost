@@ -11,7 +11,7 @@ case "$(uname -s)" in
 esac
 export BIFROST_MODULE="$CARGO_TARGET_DIR/release/libbifrost.$ext"
 # Storage-only suites. Historical suite numbers are retained for traceability.
-suites=(3 4 5 6 7 8 9 10 11-14 16 20 33 36 37 38 40 42 43)
+suites=(3 4 5 6 7 8 9 10 11-14 16 33 36 37 38 40 42 43)
 if (( $# == 0 )); then
     set -- "${suites[@]}"
 fi

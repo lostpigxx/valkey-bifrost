@@ -1,22 +1,21 @@
-"""v5 to v6, absolute TTL, ordered key receipts and fail-closed import."""
+"""Absolute TTL, ordered key receipts and fail-closed import."""
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from gate import control
 from module import Client, valkey
-from p5_restore import decode, encode
+from p5_restore import MAGIC, decode, encode
 from p9_keys import A, B, F, SEED, KEYS, put, read
 from receipts import token
 from regions import split
 from restore import ctl
 from stack import tikv
 
-V5, V6 = b"BFRST005", b"BFRST006"
 C = b"{demo}c"
 
 
 def damaged(rows):
-    yield encode(rows, V5)
+    yield encode(rows, b"BADMAGIC")
     for k, v in rows.items():
         if k[0] != 3 or v[16:18] != bytes([255, 252]):
             continue
@@ -24,13 +23,13 @@ def damaged(rows):
                       v[:18]+b"X"+v[19:], v[:19]+bytes([255])*4+v[23:],
                       v.replace(b"{demo}", b"{evil}", 1)):
             assert wrong != v
-            yield encode({**rows, k: wrong}, V6)
+            yield encode({**rows, k: wrong})
         if v[18] in (0, 1):
-            yield encode({**rows, k: v[:23]+C+v[23+len(A):]}, V6)
+            yield encode({**rows, k: v[:23]+C+v[23+len(A):]})
 
 
 def drill(tmp):
-    old, backup, bad, again = [tmp/x for x in ("old", "backup", "bad", "again")]
+    initial, backup, bad, again = [tmp/x for x in ("initial", "backup", "bad", "again")]
     rid = token(900000)
     ops = [(("BR.MSETNXID", rid+b"0", A, F, B, b"", A, b"last"), 1),
            (("BR.DELID", rid+b"1", A, B, A), 2),
@@ -43,11 +42,11 @@ def drill(tmp):
             for name, kind in zip(KEYS, SEED):
                 put(c, name, kind)
             assert c("BR.LPOP", A, "ID", rid) is None
-        ctl("export", pd, old)
-        assert old.read_bytes().startswith(V5)
+        ctl("export", pd, initial)
+        assert initial.read_bytes().startswith(MAGIC)
     with tikv() as pd:
         separated = split(pd)
-        ctl("import", pd, old)
+        ctl("import", pd, initial)
         with valkey(f"pd_endpoints={pd}") as port, Client(port) as c:
             for i, (cmd, expected) in enumerate(ops):
                 if i == 3:
@@ -60,7 +59,7 @@ def drill(tmp):
             state = ctl(pd, 903, 1, 1, 7)
         ctl("export", pd, backup)
         original = backup.read_bytes()
-        rows = decode(original, V6)
+        rows = decode(original)
         assert sum(k[0] == 3 for k in rows) == 7
         assert ctl(pd, 903, "check", 7, 2).endswith("retired=15")
         assert ctl(pd, 903, "sweep", 7, 2).endswith("fields_deleted=15")
@@ -93,9 +92,9 @@ def drill(tmp):
             assert again.read_bytes() == original
             assert c("BR.DEL", *KEYS, A, B) == 7
             ctl("export", pd, again.with_suffix(".only"))
-            assert again.with_suffix(".only").read_bytes().startswith(V6)
+            assert again.with_suffix(".only").read_bytes().startswith(MAGIC)
         assert separated()
-        print("Five types, v5 -> v6, lost import reply and 6 key receipts passed, damaged inputs rejected", count)
+        print("Five types, lost import reply and 6 key receipts passed, damaged inputs rejected", count)
 
 
 if __name__ == "__main__":
