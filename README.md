@@ -6,7 +6,7 @@ Bifrost 是一个由 TiKV 持久化数据的 Valkey 存储模块。V1.0 聚焦 V
 
 [V1.0 开发计划](ROADMAP.md) · [兼容范围](docs/compatibility.md) · [架构](architecture.md) · [设计与验收](design.md) · [备份恢复](docs/operations/recovery.md) · [变更记录](CHANGELOG.md) · [历史归档](docs/ARCHIVE.md)
 
-已实现 String、Hash、Set、ZSet、List、TTL、[同槽键空间操作](#同槽键空间操作)、[同槽 MGET/MSET](docs/history/phase3.md#p34-同槽-mget-与-mset)、条件事务和请求结果查询。默认使用 TiKV 悲观事务，支持可选的版本校验缓存及手动槽位交接。临时内存后端仅用于开发。
+已实现 String、Hash、Set、ZSet、List、TTL、[同槽键空间操作与批量读写](#同槽键空间操作)、条件事务和请求结果查询。默认使用 TiKV 悲观事务，支持可选的版本校验缓存及手动槽位交接。临时内存后端仅用于开发。
 
 业务队列、可靠投递、历史重建和业务对账已独立归档到 Bifrost Relay。存储服务无需安装 Relay。
 
@@ -62,9 +62,20 @@ valkey-cli -p 16379 BR.CASDEL "$k" "$v"
 valkey-cli -p 16379 BR.RESULT "$k" "$id" WITHSTATUS
 ```
 
-示例按行提取令牌只适用于这里的简单值。应用请读取 RESP 数组。见[完整命令](docs/history/phase10.md)，包括整键版本、Hash、同槽快照与 MCAS 的只读条件。冲突可重新读取、计算并使用新 ID。断连或 UNKNOWN 时用原始首键和 ID 查结果。MISSING、过期及授权失败均无法证明写入失败，禁止盲目重放。恢复或交接后请重新读取令牌，已提交的回执按原 ID 查询。
+示例按行提取令牌只适用于这里的简单值。应用请读取 RESP 数组。冲突可重新读取、计算并使用新 ID。断连或 UNKNOWN 时用原始首键和 ID 查结果。MISSING、过期及授权失败均无法证明写入失败，禁止盲目重放。恢复或交接后请重新读取令牌，已提交的回执按原 ID 查询。
 
-需原子更新多个不同类型的键时，见 [APPLY 的语法与限制](docs/history/phase13.md)。[Python 示例](docs/history/phase14.md)会先把请求 ID 写入本地日志，调用进程崩溃后只查结果。
+| 命令 | 语义 |
+| --- | --- |
+| `BR.VERSION key`、`BR.GETV key` | 分别返回类型与令牌、String 值与令牌。缺失键也有令牌 |
+| `BR.HGETV key field`、`BR.HMGETV key field ...` | 取一个或多个字段，返回整个 Hash 的令牌 |
+| `BR.MGETV key ...`、`BR.MVERSION key ...` | 在同一快照中按顺序读取 1～16 个同槽键。前者读取 String，后者返回类型、令牌及剩余毫秒 |
+| `BR.CAS key token value`、`BR.HCAS key token field value` | 按整键版本写 String 或 Hash 字段。CAS 可追加 `PX ms` 或 `KEEPTTL` |
+| `BR.CASDEL key token`、`BR.CASTTL key token PX ms` | 条件删除或调整到期时间。用 `PERSIST` 替换 `PX ms` 可移除期限 |
+| `BR.MCAS n (key token value)... [CHECK m (key token)...]` | 最多 12 个不同的同槽键，检查键只参与比较 |
+
+混合写使用 `BR.APPLY n (key token action ...)... [ID id]`，最多 8 个不同的同槽键。`BR.APPLYV` 最多 12 个键，成功时还会返回写入事务产生的版本。首键必须是写目标。动作可选 `SET value`、`KEEP value`、`PX ms value`、`DEL`、`PEXPIRE ms`、`PERSIST` 或只读的 `CHECK`。详见[条件事务解析](src/protocol/compare.rs)。
+
+条件写可追加 `ID id` 保存结果。[Python 客户端](clients/python/bifrost.py)在发送前将请求 ID 写入 SQLite 日志。进程重启后用 `pending()` 枚举未决请求，逐个调用 `resolve(ticket.id)` 查询原结果，详见[使用示例](tests/p14_client.py)。
 
 ## 同槽键空间操作
 
@@ -85,6 +96,8 @@ valkey-cli -p 16379 BR.SLOTSCAN "$src" 0 MATCH '{demo}*' TYPE list COUNT 20
 
 | 命令 | 行为 |
 |---|---|
+| `BR.MGET key [key ...]` | 按输入顺序从同一快照读取，缺失、过期和非 String 返回空项 |
+| `BR.MSET key value [key value ...]` | 同一事务覆盖并清除期限，重复键取最后一个值，输入值合计最多 4 MiB |
 | `BR.EXISTS key [key ...]` | 同一快照计数，重复参数重复计数 |
 | `BR.DEL key [key ...]` | 同一事务删除有效键，重复键只计一次 |
 | `BR.MSETNX key value [key value ...]` | 仅当全部键缺失或已过期时写入并返回 1，否则返回 0。重复键取最后一个值 |
@@ -103,7 +116,9 @@ valkey-cli -p 16379 BR.SLOTSCAN "$src" 0 MATCH '{demo}*' TYPE list COUNT 20
 
 ## 单键 String
 
-[完整参数和边界](docs/history/phase3.md#p33-单键-string) 涵盖条件 SET、毫秒 TTL、GETEX、GETDEL、EXISTS、INCR 和 DECR。例如
+`BR.SET key value` 支持条件 `NX` 或 `XX`，期限可选 `EX seconds`、`PX ms` 或 `KEEPTTL`。条件未满足时返回空回复。`BR.TTL` 和 `BR.PTTL` 分别返回剩余秒数和毫秒数，永久键返回 -1，缺失键返回 -2。`BR.GETEX` 可在读取时修改期限，`BR.GETDEL` 可在读取时删除。
+
+`BR.INCRBY key delta [ID deadline_ms:nonce]` 按有符号 64 位整数递增并保留有效期限。带 ID 的请求可用 `BR.RESULT key id WITHSTATUS` 查证。[单键协议用例](tests/strings.py)涵盖条件写、过期与数值边界。
 
 ```sh
 valkey-cli -p 16379 BR.SET '{demo}item' 5 NX PX 60000
@@ -131,7 +146,7 @@ valkey-cli -p 16379 BR.HSCAN "$key" 0 MATCH 'g*' COUNT 10
 - 字段支持二进制和空串。单个 Hash 最多 1024 个字段，字段名最长 1024 字节，单值最大 1 MiB，全部字段名和值合计最多 4 MiB。HSET 单次最多 16 对，HMGET 和 HDEL 最多 16 个字段。另有 `BR.HGET`、`BR.HSETNX`、`BR.HEXISTS`、`BR.HLEN`、`BR.HSTRLEN`、`BR.HGETALL`、`BR.HKEYS`、`BR.HVALS`。
 - HSCAN 可加 NOVALUES。游标按原字符串传回，返回 0 才结束。遇到 STALECURSOR 从 0 重新扫描。空页也可能带后续游标。
 - TTL 和 DEL 作用于整键。删除最后一个字段会删除整个 Hash。SET、MSET 可以覆盖 Hash，MGET 遇到 Hash 返回空项。其他类型不匹配的取值和字段操作返回 WRONGTYPE。
-- HINCRBY 与 INCRBY 共用同键 ID 空间。ID 最多有效 24 小时。UNKNOWN 或断连后先查 BR.RESULT，空回复不能证明失败。有效期内只能以同一命令、键、字段、增量和原 ID 恢复请求，过期后需对账。详见 [Hash 验收记录](docs/history/phase5.md)。
+- HINCRBY 与 INCRBY 共用同键 ID 空间。ID 最多有效 24 小时。UNKNOWN 或断连后先查 BR.RESULT，空回复不能证明失败。有效期内只能以同一命令、键、字段、增量和原 ID 恢复请求，过期后需对账。
 
 ## Set 与同槽集合运算
 
@@ -162,7 +177,7 @@ valkey-cli -p 16379 BR.SSCAN '{game}:all' 0 MATCH 'player*' COUNT 10
 
 每个 Set 最多 1024 个成员，成员最长 1024 字节，允许二进制和空串。STORE 超限或类型校验失败会保留原目标。TTL 作用于整键。SET 和 MSET 可覆盖集合。MGET 遇到集合返回空项。
 
-**转移确认丢失时**，先用 `BR.RESULT source id` 查询。首次返回的 0 和 1 都会保存。空回复不能证明写入失败。有效期内只能用原命令、原参数和原 ID 恢复请求。ID 与源键上的递增操作共用，最长有效期 24 小时。其他 Set 写入未提供请求 ID，断连或 UNKNOWN 后须对账。详见 [Set 设计与验收](docs/history/phase6.md)。
+**转移确认丢失时**，先用 `BR.RESULT source id` 查询。首次返回的 0 和 1 都会保存。空回复不能证明写入失败。有效期内只能用原命令、原参数和原 ID 恢复请求。ID 与源键上的递增操作共用，最长有效期 24 小时。其他 Set 写入未提供请求 ID，断连或 UNKNOWN 后须对账。
 
 ## ZSet 有序集合
 
@@ -251,7 +266,7 @@ valkey-cli -p 16379 BR.LRANGE "$processing" 0 -1
 | `write_adaptive` | 1 | 根据积压和排队耗时调整并发及每批上限。设为 0 固定 8 路并发。两种模式每批编码键和输入值合计最多 64 KiB |
 | `cache_entries` | 0 | 0 关闭缓存，最多 4096 项。按条目限制，单个值最大 1 MiB |
 
-`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。`bifrost_read_snapshots` 统计 TiKV 读取申请快照的次数。`bifrost_cross_batches` 和 `bifrost_cross_keys` 分别统计确认提交的跨键批次及其中的成功命令，`bifrost_cross_splits` 统计退回单键处理的批次数，`bifrost_cross_isolated` 统计在跨键批内被单独拒绝的命令数。缓存命中仍要访问 TiKV 校验分区版本。过期记录在读取时过滤，可用 [bifrost-ctl 按槽回收](docs/history/phase3.md#p32-到期与按槽回收)。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY` 或 `BR.HINCRBY`。计数场景可用 [BR.INCRBY … ID 与 BR.RESULT](docs/history/phase3.md#p31-递增请求-id-与结果查询)。
+`INFO bifrost` 显示接收量、在途数、过载拒绝、断连、超时、错误及缓存统计。`bifrost_grouped` 统计已确认事务中并入队首的额外命令数（不含队首）。`bifrost_read_snapshots` 统计 TiKV 读取申请快照的次数。`bifrost_cross_batches` 和 `bifrost_cross_keys` 分别统计确认提交的跨键批次及其中的成功命令，`bifrost_cross_splits` 统计退回单键处理的批次数，`bifrost_cross_isolated` 统计在跨键批内被单独拒绝的命令数。缓存命中仍要访问 TiKV 校验分区版本。过期记录在读取时过滤，可用 `bifrost-ctl PD SLOT sweep OWNER EPOCH` 按槽回收。写入返回 UNKNOWN 或连接中断时，数据可能已经提交。尤其不要盲目重发 `BR.INCRBY` 或 `BR.HINCRBY`。计数场景可用[带请求 ID 的递增和结果查询](#单键-string)。
 
 ## 手动交接一个槽
 
@@ -277,7 +292,7 @@ target/release/bifrost-ctl 127.0.0.1:2379 903
 
 超过单文件限制时，在独立目录执行 `bifrost-ctl export-shards PD FILE`，成套保留 FILE 和 FILE.parts。verify 和 import 识别当前版本的单文件和分片快照。分片全量上限为 512 MiB、1,048,576 条，需额外内存。导出中断用 resume-export 核对原时间戳，导入中断先查证，再按[手册](docs/operations/recovery.md)用 resume-import 检查已落盘前缀。分片导入期间整库隔离，核对原始请求、确认旧入口已隔离并验证新目标后再开放服务。
 
-用 `bifrost-ctl PD SLOT check OWNER EPOCH` 对单槽做只读检查。例如交接前运行 `target/release/bifrost-ctl 127.0.0.1:2379 903 check 1 1`。工具按一个快照校验授权、类型、回执、代次、计数、双向索引及列表位置连续性。records 含当前代物理记录和未清理的过期数据，retired 单列旧代索引数。检查沿用归档上限，遇到损坏或授权不符会失败，不自动修复。详见 [P7 验收记录](docs/history/phase7.md) 和 [P8 恢复演练](docs/history/phase8.md)。
+用 `bifrost-ctl PD SLOT check OWNER EPOCH` 对单槽做只读检查。例如交接前运行 `target/release/bifrost-ctl 127.0.0.1:2379 903 check 1 1`。工具按一个快照校验授权、类型、回执、代次、计数、双向索引及列表位置连续性。records 含当前代物理记录和未清理的过期数据，retired 单列旧代索引数。检查沿用归档上限，遇到损坏或授权不符会失败，不自动修复。详见[单槽只读检查](architecture.md#单槽只读检查)。
 
 ## 正确性验收
 
@@ -301,21 +316,7 @@ bash tests/regression.sh 36 40 43
 
 仅使用独立本机临时集群，串行运行。完整范围建议使用 Python 3.11+，需要 SQLite、编译工具、Valkey、PD 与 TiKV。43 的容量构造器要求临时盘至少有 4 GiB 可用空间。故障构建只供隔离测试。
 
-[Phase 3](docs/history/phase3.md) 的入口重新构建模块，忽略外部 `BIFROST_TEST_PD`，只操作临时回环数据库。单独运行的 `tests/leader.py` 验证三个 TiKV 投票副本的故障恢复。
-
-[Phase 4](docs/history/phase4.md) 使用相同依赖，另需支持 SIGSTOP、SIGCONT 的 Linux 或 macOS。运行 `bash tests/phase4.sh` 执行全套故障检查及短版随机回归。长版命令为 `bash tests/phase4.sh --seed 460 --rounds 32 --steps 128`。脚本自建可丢弃的三副本及单副本集群，在专用临时库推进 GC，暂停和终止测试子进程。切勿将 `target/fault` 或任何启用 `fault-injection` 的产物部署到实际服务。
-
-[Phase 5](docs/history/phase5.md) 在同一环境运行 `bash tests/phase5.sh`，验证 Hash 与原生 Valkey 的差分结果、并发历史、跨类型转换、槽交接、回收、恢复和提交故障。脚本分别构建 release 和 fault 模块。
-
-[Phase 6](docs/history/phase6.md) 的 `bash tests/phase6.sh` 验证 Set、同槽集合运算、幂等转移、混合类型恢复、原生差分、并发历史和故障注入。
-
-[Phase 7](docs/history/phase7.md) 的 `bash tests/phase7.sh` 验证有序集合、混合类型运算、双索引、崩溃续写、回执与完整性检查。
-
-[Phase 8](docs/history/phase8.md) 的 `bash tests/phase8.sh` 验证列表顺序、队列转移与回执、故障恢复、五类型归档和位置检查。
-
-[Phase 9](docs/history/phase9.md) 的 `bash tests/phase9.sh` 验证五类型整键操作、分页、回执、交接、并发、归档及提交故障。
-
-[Phase 10](docs/history/phase10.md) 的 `bash tests/phase10.sh` 验证条件事务、历史线性一致性、提交断点、三副本故障和恢复。`bash tests/conditional.sh` 验证 [P11 快照](docs/history/phase11.md)、[P12 续期](docs/history/phase12.md)、[P13 混合动作](docs/history/phase13.md)、[P14 调用进程恢复](docs/history/phase14.md)，需要包含 sqlite3 的 Python 3.10+。建议逐套运行，避免多个临时集群争用本地资源。
+故障注入要求支持 SIGSTOP 和 SIGCONT 的 Linux 或 macOS。脚本会暂停和终止临时进程，在专用库中推进 GC。切勿部署 `target/fault` 或任何启用 `fault-injection` 的产物。各组用例和设计约束见[验收索引](design.md)。
 
 ## 分项复现
 
@@ -344,43 +345,3 @@ python3 tests/leader.py
 ```
 
 `tests/stack.py` 启动绑定回环地址的临时 PD 和 TiKV，测试完成后自动关闭并清理数据。`regions.py` 和 `recovery.py` 自建临时栈，分别测试 Region 切分和终止临时 TiKV 后的恢复。不要把 `BIFROST_TEST_PD` 手动指向已有环境，测试会写入数据并修改槽位归属。
-
-## 历史实验归档
-
-### Phase 2 跨 Region 写入
-
-保留悲观当前读和预写检查。加锁阶段的明确死锁在确认回滚后处理，已锁齐的写集合直接暂存。跨键合批按压力调节并发。`INFO bifrost` 提供分阶段耗时、实际 1PC / 2PC 确认数、锁冲突与拆批原因。Phase 2.0～2.3 的本机 100 并发跨区递增在五轮直接对照中吞吐提高 15.7%，写 P99 从 8.23 升至 9.73 ms。参见[逐项压测、尾延迟回退、指标口径和复现步骤](experiments/phase2/README.md)。
-
-Phase 2.3 到最终版的六轮单副本对照中，90% 读负载的写 P99 从 26.31 降到 19.19 ms，分槽纯写从 9.22 升到 15.60 ms。三副本同机测试下，90% 读负载的写 P99 从 67.66 升到 81.56 ms。详见[Phase 2.4～2.8 逐项对照和复现步骤](experiments/phase2/tail/README.md)。新的 `INFO bifrost` 字段包含 `lane_member_wait_p99_us`、`cross_member_wait_p99_us`、`txn_prewrite_p99_us` 等累计分桶上界。区间统计和清锁、排队计数见[架构说明](architecture.md)。
-
-### 早期跨键合批与错误隔离
-
-在同一个临时 TiKV 上交替测试原版与最终版，100 条连接写入 1,024 个不同槽的键，三轮中位数如下。
-
-| 负载 | 原版 → 最终版（次/秒） | 写 P99（毫秒） |
-| --- | ---: | ---: |
-| 分槽 INCRBY | 13,347 → 39,372 | 13.63 → 4.57 |
-| 分槽 SET，256 字节 | 13,291 → 35,697 | 14.27 → 6.86 |
-| 元数据和业务键分属不同 Region 的 INCRBY | 4,968 → 16,193 | 37.28 → 11.22 |
-
-加入约 20% 非整数错误后，启用批内错误隔离使合法写入从每秒 10,006.5 次升至 25,611.9 次。单热点在最终版对照中吞吐下降 2.7%。本机独立重启测试波动明显，见[逐项压测、回退结果和复现步骤](cross-performance.md)。
-
-历史分阶段计时、双实例死锁复现和键布局实验见[跨 Region 悲观写入分析](experiments/regions/README.md)。
-
-### 上一轮五项优化的本机验证
-
-100 条连接、每轮 10 万次同键递增，Rust 客户端三轮中位数为 **44,130 次/秒**，P99 为 2.75 毫秒。原 Python 客户端单轮为 24,953 次/秒。每轮均验证返回值完整覆盖 1 到 100,000。五项优化的独立对照、混合负载尾延迟与复现命令见 [性能验收](performance.md)。
-
-### 优化前的本机基线
-
-macOS ARM64，Valkey 9.1.0 开启 4 个 I/O 线程，单实例 TiKV 8.5.2 与 PD 8.5.2。PD 使用 Rosetta 运行 x86_64 发行包。以下为 Release 构建的单轮观测，包含本机回环网络和 Python 客户端开销。
-
-| 测试 | 结果 |
-| --- | --- |
-| 100 个连接各递增 1000 次，同一键 | 返回值完整覆盖 1 至 100000，约 930 次写入/秒 |
-| 8 个连接，4000 次热点读取，值长 256 字节，缓存关闭 | 12997 次/秒，P99 为 0.922 毫秒 |
-| 相同热点，缓存容量 128 项 | 21751 次/秒，P99 为 0.570 毫秒 |
-| 64 个客户端在请求被接受后丢弃回包 | 最终计数 64，在途请求清零，卸载成功 |
-| 三主节点、同一 TiKV | MOVED、ASK、旧节点缓存失权、重复交接拒绝及切换后读写均通过 |
-
-上表为优化前的基线，当时同槽写入共享元数据锁。以上数字不能推断跨机房、多副本或生产集群容量。
