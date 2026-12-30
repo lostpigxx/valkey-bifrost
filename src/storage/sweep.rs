@@ -137,7 +137,7 @@ impl Store {
             &self.metrics,
             client,
             slot,
-            Targets::Single(&meta, &data),
+            Targets::single(&meta, &data),
             Some(admitted),
         )
         .await?;
@@ -220,7 +220,7 @@ impl Store {
             &self.metrics,
             client,
             slot,
-            Targets::Single(&meta, &key),
+            Targets::single(&meta, &key),
             Some(admitted),
         )
         .await?;

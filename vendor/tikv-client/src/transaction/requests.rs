@@ -458,9 +458,14 @@ impl Merge<ResponseWithShard<kvrpcpb::PessimisticLockResponse, Vec<kvrpcpb::Muta
         >,
     ) -> Result<Self::Out> {
         if input.iter().any(Result::is_err) {
-            let (success, mut errors): (Vec<_>, Vec<_>) =
-                input.into_iter().partition(Result::is_ok);
-            let first_err = errors.pop().unwrap();
+            let (success, errors): (Vec<_>, Vec<_>) = input.into_iter().partition(Result::is_ok);
+            // A conflict on one Region must not hide an unknown failure on
+            // another. Preserve the single-error shape for existing callers.
+            let inner = if errors.len() == 1 {
+                errors.into_iter().next().unwrap().unwrap_err()
+            } else {
+                crate::Error::ExtractedErrors(errors.into_iter().map(Result::unwrap_err).collect())
+            };
             let success_keys = success
                 .into_iter()
                 .map(Result::unwrap)
@@ -469,7 +474,7 @@ impl Merge<ResponseWithShard<kvrpcpb::PessimisticLockResponse, Vec<kvrpcpb::Muta
                 })
                 .collect();
             Err(PessimisticLockError {
-                inner: Box::new(first_err.unwrap_err()),
+                inner: Box::new(inner),
                 success_keys,
             })
         } else {
@@ -967,6 +972,32 @@ mod tests {
                     KvPair::new(key4.to_vec(), value4.to_vec()),
                 ]
             );
+        }
+        for reverse in [false, true] {
+            let mut input = vec![
+                Ok(resp1.clone()),
+                Err(ResolveLockError(vec![])),
+                Err(crate::Error::StringError("unknown failure".into())),
+            ];
+            if reverse {
+                input.reverse();
+            }
+            let Err(PessimisticLockError {
+                inner,
+                success_keys,
+            }) = merger.merge(input)
+            else {
+                panic!("expected partial lock failure");
+            };
+            assert_eq!(success_keys, vec![key1.to_vec()]);
+            let crate::Error::ExtractedErrors(errors) = *inner else {
+                panic!("missing Region errors");
+            };
+            assert_eq!(errors.len(), 2);
+            assert!(errors.iter().any(|err| matches!(err, ResolveLockError(_))));
+            assert!(errors
+                .iter()
+                .any(|err| matches!(err, crate::Error::StringError(_))));
         }
         {
             let input = vec![

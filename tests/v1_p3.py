@@ -38,6 +38,8 @@ def layout(api, nodes):
     assert len(regions) == 2 and replicated(regions, nodes, len(nodes)), regions
     left, right = sorted(regions, key=lambda r: r["start_key"])
     assert left["end_key"].upper() == right["start_key"].upper() == BOUNDARY
+    # The shared business() filter stops at 0440, but SET also writes 08 watermarks.
+    assert not right["end_key"] or right["end_key"].upper() >= "0840", right
     return [(r["id"], r["leader"]["store_id"], r["start_key"], r["end_key"])
             for r in (left, right)]
 
@@ -100,7 +102,7 @@ def phases(first, last, n):
     commits = delta["commit_2pc"]
     assert 0 < commits <= writes
     assert delta["txn_commit_calls"] == delta["txn_primary_calls"] == commits
-    assert delta["prewrite_responses"] >= 2 * commits
+    assert delta["prewrite_responses"] == 2 * commits
     assert all(delta.get(k, 0) == 0 for k in (
         "commit_1pc", "commit_unconfirmed", "rollback_failed", "lock_exhausted",
         "unknown", "errors", "timeouts", "rejected", "cache_hits")), delta

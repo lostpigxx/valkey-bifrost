@@ -13,6 +13,7 @@ crate-type = ["cdylib", "rlib"]
 fault-injection = ["tikv-client/fault-injection"]
 resp-prototype = ["tokio/net", "tokio/io-util"]
 bench-metrics = ["resp-prototype"]
+single-lock-batch = []
 
 [[bin]]
 name = "bifrost-resp"

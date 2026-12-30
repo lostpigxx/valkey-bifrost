@@ -891,6 +891,12 @@ impl<PdC: PdClient> Transaction<PdC> {
             .get_primary_key()
             .unwrap_or_else(|| first_key.clone());
         let for_update_ts = self.rpc.clone().get_timestamp().await?;
+        #[cfg(feature = "fault-injection")]
+        if keys.len() == 3 {
+            // A peer can advance just the primary while this timestamp is held.
+            crate::test_gate::pause("three_key_lock").await;
+            crate::test_gate::pause("lost_partial_rollback").await;
+        }
         self.options.push_for_update_ts(for_update_ts.clone());
         let request = new_pessimistic_lock_request(
             keys.clone().into_iter(),
@@ -924,9 +930,18 @@ impl<PdC: PdClient> Transaction<PdC> {
                     inner,
                     success_keys,
                 } if !success_keys.is_empty() => {
-                    let keys = success_keys.into_iter().map(Key::from);
-                    self.pessimistic_lock_rollback(keys, self.timestamp.clone(), for_update_ts)
-                        .await?;
+                    let keys = success_keys.iter().cloned().map(Key::from);
+                    let cleanup = self
+                        .pessimistic_lock_rollback(keys, self.timestamp.clone(), for_update_ts)
+                        .await;
+                    if let Err(cleanup) = cleanup {
+                        // These locks have not yet entered the transaction buffer.
+                        // An outer rollback cannot certify that they were released.
+                        return Err(Error::PessimisticLockError {
+                            inner: Box::new(cleanup),
+                            success_keys,
+                        });
+                    }
                     Err(*inner)
                 }
                 _ => Err(err),
@@ -975,6 +990,15 @@ impl<PdC: PdClient> Transaction<PdC> {
             .plan();
         plan.execute().await?;
 
+        #[cfg(feature = "fault-injection")]
+        if crate::test_gate::selected("lost_partial_rollback") {
+            // A normally retryable conflict must not stand in for cleanup confirmation.
+            return Err(kvrpcpb::KeyError {
+                conflict: Some(Default::default()),
+                ..Default::default()
+            }
+            .into());
+        }
         for key in keys {
             self.buffer.unlock(&key);
         }

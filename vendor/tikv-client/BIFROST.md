@@ -4,6 +4,7 @@ Source is the crates.io release of [tikv-client 0.4.0](https://crates.io/crates/
 
 - `src/proto.rs` allows unused generated protobuf types for local builds.
 - `src/transaction/buffer.rs` recognizes only explicit Locked entries of a pessimistic transaction.
+- `src/transaction/requests.rs` preserves all failed Region results from a pessimistic lock batch. A single failure keeps its original type. Multiple failures use `ExtractedErrors` so a conflict cannot mask an unrelated error. If partial rollback fails, `transaction.rs` returns the cleanup error with the unconfirmed keys. They have not entered the transaction buffer and must prevent a fresh attempt.
 - `src/transaction/transaction.rs` adds `batch_mutate_locked`. It checks the active state and **all** encoded keys before changing the buffer. A missing lock rejects the whole call. The original `batch_mutate` is unchanged. Original server-side prewrite checks, heartbeat, timestamp and rollback rules remain in force.
 - `src/transaction/mod.rs` and `transaction.rs` expose per-call `CommitStats`. The existing commit flow records elapsed prewrite and primary time, prewrite response count and the actual 1PC branch. No background task, shared counters or retry logic is added.
 

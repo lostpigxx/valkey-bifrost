@@ -500,11 +500,19 @@ impl Store {
         admitted: Option<u64>,
     ) -> Result<Vec<Result<Reply>>> {
         let client = self.offline_client().await?;
+        // Keep split groups on their original recovery admission and lock path.
+        let batch_stamp = cfg!(feature = "single-lock-batch")
+            && admitted.is_none()
+            && matches!(&req.op, Operation::Set(_, options) if *options == Default::default());
         let (mut tx, mut values) = lock_set(
             &self.metrics,
             client,
             req.slot,
-            Targets::Single(&meta, &key),
+            Targets::Single {
+                meta: &meta,
+                key: &key,
+                batch_stamp,
+            },
             admitted,
         )
         .await?;
@@ -697,9 +705,23 @@ fn lane_index(slot: u16, id: u8) -> usize {
 }
 
 enum Targets<'a> {
-    Single(&'a [u8], &'a [u8]),
+    Single {
+        meta: &'a [u8],
+        key: &'a [u8],
+        batch_stamp: bool,
+    },
     Many(Vec<Vec<u8>>, Vec<Vec<u8>>),
     Handoff,
+}
+
+impl<'a> Targets<'a> {
+    fn single(meta: &'a [u8], key: &'a [u8]) -> Self {
+        Self::Single {
+            meta,
+            key,
+            batch_stamp: false,
+        }
+    }
 }
 
 async fn lock_current(
@@ -709,7 +731,7 @@ async fn lock_current(
     target: Option<(&[u8], &[u8])>,
 ) -> Result<(Transaction, Map)> {
     let targets = match target {
-        Some((meta, key)) => Targets::Single(meta, key),
+        Some((meta, key)) => Targets::single(meta, key),
         None => Targets::Handoff,
     };
     lock_set(metrics, client, slot, targets, None).await
@@ -746,7 +768,7 @@ async fn lock_set(
                 // authority first, then take a fresh current read of data
                 // while still holding that stripe. Never reuse prior values.
                 let mut values = match &targets {
-                    Targets::Single(meta, key) if attempt > 0 => {
+                    Targets::Single { meta, key, .. } if attempt > 0 => {
                         let mut current = Map::new();
                         for k in [meta, key] {
                             if let Some(value) = tx.get_for_update(k.to_vec()).await? {
@@ -755,7 +777,16 @@ async fn lock_set(
                         }
                         current
                     }
-                    Targets::Single(meta, key) => by_key(
+                    // The SDK chooses the first input key as the primary.
+                    Targets::Single {
+                        meta,
+                        key,
+                        batch_stamp: true,
+                    } => by_key(
+                        tx.batch_get_for_update([meta.to_vec(), key.to_vec(), stamp::key(key)])
+                            .await?,
+                    ),
+                    Targets::Single { meta, key, .. } => by_key(
                         tx.batch_get_for_update([meta.to_vec(), key.to_vec()])
                             .await?,
                     ),
@@ -767,7 +798,11 @@ async fn lock_set(
                     }
                 };
                 let versions: Vec<_> = match &targets {
-                    Targets::Single(_, key) if key.first() == Some(&2) => vec![stamp::key(key)],
+                    Targets::Single {
+                        key, batch_stamp, ..
+                    } if (attempt > 0 || !batch_stamp) && key.first() == Some(&2) => {
+                        vec![stamp::key(key)]
+                    }
                     Targets::Many(_, keys) => keys.iter().map(|k| stamp::key(k)).collect(),
                     _ => vec![],
                 };
@@ -775,7 +810,7 @@ async fn lock_set(
                     values.extend(by_key(tx.batch_get_for_update(versions).await?));
                 }
                 // Acquire the root after stripes, including during handoff.
-                if !matches!(targets, Targets::Single(meta,_) if values.contains_key(meta)) {
+                if !matches!(targets, Targets::Single { meta, .. } if values.contains_key(meta)) {
                     let root = slot_key(slot);
                     if let Some(raw) = tx.get_for_update(root.clone()).await? {
                         values.insert(root, raw);
@@ -868,6 +903,12 @@ mod tests {
         assert_eq!(lock_failure(&key_error(false)), Some(LockFailure::Conflict));
         assert_eq!(lock_failure(&wrapped(vec![])), Some(LockFailure::Deadlock));
         assert_eq!(lock_failure(&wrapped(vec![b"a".to_vec()])), None);
+        for errors in [
+            vec![E::StringError("unknown".into()), key_error(false)],
+            vec![key_error(false), E::StringError("unknown".into())],
+        ] {
+            assert_eq!(lock_failure(&E::ExtractedErrors(errors)), None);
+        }
         let abandoned = tikv_client::ProtoLockInfo {
             lock_type: 5,
             ..Default::default()
