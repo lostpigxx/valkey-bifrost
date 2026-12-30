@@ -75,6 +75,13 @@ fn error(e: Error) -> Vec<u8> {
     format!("-{}\r\n", e.message()).into_bytes()
 }
 
+fn bulk(bytes: &[u8]) -> Vec<u8> {
+    let mut out = format!("${}\r\n", bytes.len()).into_bytes();
+    out.extend_from_slice(bytes);
+    out.extend_from_slice(b"\r\n");
+    out
+}
+
 async fn execute(store: &Store, req: Request, resp3: bool) -> Vec<u8> {
     // A timed-out write can still commit, just as in the module.
     let expired = if req.is_read() {
@@ -89,12 +96,7 @@ async fn execute(store: &Store, req: Request, resp3: bool) -> Vec<u8> {
         Ok(Ok(Reply::Number(value))) => format!(":{value}\r\n").into_bytes(),
         Ok(Ok(Reply::Value(None))) if resp3 => b"_\r\n".to_vec(),
         Ok(Ok(Reply::Value(None))) => b"$-1\r\n".to_vec(),
-        Ok(Ok(Reply::Value(Some(bytes)))) => {
-            let mut out = format!("${}\r\n", bytes.len()).into_bytes();
-            out.extend_from_slice(&bytes);
-            out.extend_from_slice(b"\r\n");
-            out
-        }
+        Ok(Ok(Reply::Value(Some(bytes)))) => bulk(&bytes),
         Ok(Ok(_)) => error(Error::Unknown),
     }
 }
@@ -117,6 +119,15 @@ async fn serve(stream: TcpStream, store: &Store, id: u64) -> io::Result<()> {
         };
         let args: Vec<_> = request.iter().map(Vec::as_slice).collect();
         let cmd = args[0];
+        #[cfg(feature = "bench-metrics")]
+        if cmd.eq_ignore_ascii_case(b"INFO")
+            && args.len() == 2
+            && args[1].eq_ignore_ascii_case(b"bifrost")
+        {
+            let stats = bulk(store.benchmark_info().as_bytes());
+            timeout(DEADLINE, conn.write_all(&stats)).await??;
+            continue;
+        }
         let reply = if cmd.eq_ignore_ascii_case(b"PING") && args.len() == 1 {
             b"+PONG\r\n".to_vec()
         } else if cmd.eq_ignore_ascii_case(b"SELECT") && matches!(&args[1..], [b"0"]) {

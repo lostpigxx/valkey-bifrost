@@ -68,6 +68,10 @@ impl Phase {
 
 #[derive(Default)]
 pub(super) struct Metrics {
+    #[cfg(feature = "bench-metrics")]
+    pub execute_read: Phase,
+    #[cfg(feature = "bench-metrics")]
+    pub execute_write: Phase,
     pub lane_wait: Phase,
     pub cross_wait: Phase,
     pub lane_member_wait: Phase,
@@ -147,6 +151,17 @@ impl Metrics {
 }
 
 impl Store {
+    /// Sample only between trials, after draining all client connections.
+    #[cfg(feature = "bench-metrics")]
+    pub fn benchmark_info(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        self.write_metrics(|name, value| {
+            write!(out, "bifrost_{}:{value}\r\n", name.to_string_lossy()).unwrap();
+        });
+        out
+    }
+
     pub(crate) fn write_metrics(&self, mut emit: impl FnMut(&CStr, u64)) {
         let m = &self.metrics;
         macro_rules! name {
@@ -175,6 +190,8 @@ impl Store {
         emit(c"cross_waiting", waiting);
         emit(c"cross_oldest_us", age);
         emit(c"cross_relaxed", relaxed);
+        #[cfg(feature = "bench-metrics")]
+        phases!(execute_read, execute_write);
         phases!(
             lane_wait,
             lane_member_wait,

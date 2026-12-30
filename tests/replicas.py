@@ -13,8 +13,9 @@ from stack import HOST, healthy, ports, server, tikv_server, wait
 
 
 @contextmanager
-def cluster():
-    pd, peer, *stores = ports(8)
+def cluster(voters=3):
+    assert voters in (1, 3)
+    pd, peer, *stores = ports(2 + 2 * voters)
     addr = f"{HOST}:{pd}"
     with ExitStack() as stack:
         process = stack.enter_context(server([
@@ -22,7 +23,8 @@ def cluster():
             "--data-dir=data", "--log-level=warn"]))
         api = local_api(addr)
         wait(lambda: healthy(f"http://{addr}/pd/api/v1/health"), process)
-        api("config", {"max-replicas": 3, "merge-schedule-limit": 0})
+        if voters == 3:
+            api("config", {"max-replicas": voters, "merge-schedule-limit": 0})
         nodes = {}
         for port, status in zip(stores[::2], stores[1::2]):
             endpoint = f"{HOST}:{port}"
@@ -31,9 +33,13 @@ def cluster():
                 "--data-dir=data", "--log-level=warn", fixed_layout=True))
             wait(lambda: healthy(f"http://{HOST}:{status}/status"), node)
             nodes[endpoint] = node
-        wait(lambda: api("stores")["count"] == 3)
+        wait(lambda: api("stores")["count"] == voters)
+        if voters == 1:
+            # PD needs the first Region before changing the default replica count.
+            wait(lambda: api("regions")["count"] >= 1)
+            api("config", {"max-replicas": voters, "merge-schedule-limit": 0})
         by_id = {row["store"]["id"]: nodes[row["store"]["address"]] for row in api("stores")["stores"]}
-        assert len(by_id) == 3
+        assert len(by_id) == voters
         yield addr, api, by_id
 
 
@@ -44,10 +50,10 @@ def business(api):
             (not r["end_key"] or r["end_key"].upper() > "01")]
 
 
-def replicated(regions, nodes):
+def replicated(regions, nodes, voters=3):
     return bool(regions) and all(
         not r.get("pending_peers") and not r.get("down_peers")
-        and len(r["peers"]) == 3 and r.get("leader", {}).get("store_id") in nodes
+        and len(r["peers"]) == voters and r.get("leader", {}).get("store_id") in nodes
         and {p["store_id"] for p in r["peers"]
              if p.get("role_name", "Voter") == "Voter" and not p.get("is_learner")} == set(nodes)
         for r in regions)

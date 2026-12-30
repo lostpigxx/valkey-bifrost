@@ -18,7 +18,7 @@ CASES = {
 
 
 @contextmanager
-def candidate(pd, port=None):
+def candidate(pd, port=None, *, with_process=False):
     port = port or ports(1)[0]
 
     def ready():
@@ -27,7 +27,7 @@ def candidate(pd, port=None):
 
     with server([RESP, pd, str(port)]) as proc:
         wait(ready, proc)
-        yield port
+        yield (port, proc) if with_process else port
 
 
 def cli(port, proto, *args):

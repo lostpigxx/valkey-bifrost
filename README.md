@@ -8,7 +8,7 @@ V1.0 是本轮探索的范围。每次迭代用最小实现验证一个问题，
 
 另有一个[独立 Rust 实验入口](docs/p2-clients.md)，仅供本机隔离验证，默认不构建。redis-cli 和 redis-py 已通过 `SET`、`GET`、`DEL`、`INCRBY`、`EXPIRE`、`PTTL` 基本形式的交叉读写检查。**丢失成功回复后，客户端自动重试可能让递增执行两次。** 具体限制见[客户端对照](docs/p2-clients.md#丢失一条成功回复)。
 
-[V1.0 探索计划](ROADMAP.md) · [兼容范围](docs/compatibility.md) · [架构](architecture.md) · [设计与验证](design.md) · [备份恢复](docs/operations/recovery.md) · [变更记录](CHANGELOG.md) · [历史归档](docs/ARCHIVE.md)
+[V1.0 探索计划](ROADMAP.md) · [同机三副本成本对照](docs/p3-cost.md) · [兼容范围](docs/compatibility.md) · [架构](architecture.md) · [设计与验证](design.md) · [备份恢复](docs/operations/recovery.md) · [变更记录](CHANGELOG.md) · [历史归档](docs/ARCHIVE.md)
 
 已实现 String、Hash、Set、ZSet、List、TTL、[同槽键空间操作与批量读写](#同槽键空间操作)、条件事务和请求结果查询。默认使用 TiKV 悲观事务，支持可选的版本校验缓存及手动槽位交接。临时内存后端仅用于开发。
 

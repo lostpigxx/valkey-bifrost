@@ -261,6 +261,19 @@ impl Store {
     }
 
     pub async fn execute(&self, req: Request) -> Result<Reply> {
+        #[cfg(feature = "bench-metrics")]
+        let phase = if req.is_read() {
+            &self.metrics.execute_read
+        } else {
+            &self.metrics.execute_write
+        };
+        let work = self.execute_request(req);
+        #[cfg(feature = "bench-metrics")]
+        let work = phase.time(work);
+        work.await
+    }
+
+    async fn execute_request(&self, req: Request) -> Result<Reply> {
         match &req.op {
             Operation::Compare(op, _) => return self.conditional(&req, op).await,
             Operation::Versioned(read) => return self.versioned(&req, read).await,

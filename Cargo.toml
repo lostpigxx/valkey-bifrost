@@ -12,6 +12,7 @@ crate-type = ["cdylib", "rlib"]
 [features]
 fault-injection = ["tikv-client/fault-injection"]
 resp-prototype = ["tokio/net", "tokio/io-util"]
+bench-metrics = ["resp-prototype"]
 
 [[bin]]
 name = "bifrost-resp"
