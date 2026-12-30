@@ -39,7 +39,7 @@
 
 2026-12-29，基于 `90b4da8` 与 P1 本地代码。测试代码树为 `44be3cde251ebe15327793f74799b084cd3fae8f`，不含后续文档。Darwin 25.5.0 arm64、Rust 1.100.1、Python 3.14.6、Valkey 9.1.0、PD 和 TiKV 8.5.2。使用调试构建。对照组调用 Valkey 原生命令，加载的模块使用内存后端。独立入口只连接新建的单副本 TiKV，初始 owner 和 epoch 均为 1。
 
-准备 [P1 构建与测试工具](p1-entry.md#复现与撤回)、redis-cli 7.2.11，并在独立 Python 环境安装 `redis==7.1.0`。该包仅用于 P2。以下脚本自行创建和释放临时实例。
+准备 [P1 构建与测试工具](p1-entry.md#复现与撤回)、redis-cli 7.2.11，并在独立 Python 环境安装 `redis==7.1.0`。该包仅供客户端验证，[P3.5](p3-value.md) 也使用这一版本。以下脚本自行创建和释放临时实例。
 
 ```sh
 unset BIFROST_MODULE BIFROST_TEST_PD CARGO_TARGET_DIR
