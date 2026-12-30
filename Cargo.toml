@@ -15,6 +15,7 @@ resp-prototype = ["tokio/net", "tokio/io-util"]
 bench-metrics = ["resp-prototype"]
 single-lock-batch = []
 batch-get-incarnation = []
+reuse-admission-ts = []
 
 [[bin]]
 name = "bifrost-resp"

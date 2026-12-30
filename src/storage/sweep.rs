@@ -315,6 +315,13 @@ mod tests {
             .unwrap();
         db.metrics.commit(&mut writer).await.unwrap();
         assert_eq!(cleanup.await, Ok(false));
+        // A candidate from another incarnation must fail even if the value
+        // changed and rechecking the bytes alone would be a harmless no-op.
+        assert_eq!(
+            db.remove_expired(admitted ^ 1, slot, key.clone(), stale.clone())
+                .await,
+            Err(Error::Corrupt)
+        );
         assert_eq!(db.execute(get()).await, Ok(Reply::Value(Some(new.value))));
         assert_eq!(db.status(slot).await.unwrap().revision, 2);
         db.transfer(slot, 2).await.unwrap();

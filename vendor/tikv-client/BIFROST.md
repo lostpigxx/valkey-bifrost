@@ -3,6 +3,7 @@
 Source is the crates.io release of [tikv-client 0.4.0](https://crates.io/crates/tikv-client/0.4.0), Apache-2.0. The original crate checksum from Cargo.lock is `c62c2bb14a0b248e1d03a9357fac74b148edfc6190fbb04cc7c332eb50d7995d`. We keep the library sources and LICENSE. Cargo.toml comes from Cargo.toml.orig with the workspace, dev dependencies and test target omitted. This copy is built as a path dependency. Never edit the registry cache.
 
 - `src/proto.rs` allows unused generated protobuf types for local builds.
+- With `fault-injection`, `timestamp_requests()` reads the existing process-wide PD `get_timestamp` counter for [fixed-write checks](../../tests/v1_p3_timestamps.py). It counts logical SDK calls before retries and batching.
 - `src/store/errors.rs` propagates batch-level transactional BatchGet errors alongside per-pair errors. In particular, a failed batch with no returned pairs must not be interpreted as missing keys. The lock resolver still handles lock responses before error extraction.
 - `src/transaction/buffer.rs` recognizes only explicit Locked entries of a pessimistic transaction.
 - `src/transaction/requests.rs` preserves all failed Region results from a pessimistic lock batch. A single failure keeps its original type. Multiple failures use `ExtractedErrors` so a conflict cannot mask an unrelated error. If partial rollback fails, `transaction.rs` returns the cleanup error with the unconfirmed keys. They have not entered the transaction buffer and must prevent a fresh attempt.

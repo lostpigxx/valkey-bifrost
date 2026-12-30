@@ -73,6 +73,14 @@ pub fn pd_stats(cmd: &'static str) -> RequestStats {
     )
 }
 
+/// Process-wide logical requests, counted before PD retries and TSO batching.
+#[cfg(feature = "fault-injection")]
+pub fn timestamp_requests() -> u64 {
+    PD_REQUEST_COUNTER_VEC
+        .with_label_values(&["get_timestamp"])
+        .get()
+}
+
 #[allow(dead_code)]
 pub fn observe_tso_batch(batch_size: usize) {
     PD_TSO_BATCH_SIZE_HISTOGRAM.observe(batch_size as f64);

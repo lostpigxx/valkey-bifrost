@@ -318,6 +318,8 @@ impl Store {
                     }
                 }
                 Ok(Decision::Split(admitted)) => {
+                    #[cfg(feature = "fault-injection")]
+                    tikv_client::test_gate::pause("cross_split").await;
                     pool.splits.fetch_add(1, Relaxed);
                     for m in group {
                         let _ = m.send.send(Outcome::Single(admitted));
@@ -348,14 +350,14 @@ impl Store {
         keys.sort_unstable();
         keys.dedup();
         let client = self.offline_client().await?;
-        let admitted = recovery::current(client).await?;
-        #[cfg(feature = "fault-injection")]
-        tikv_client::test_gate::pause("cross_admitted").await;
         if keys.len() != 3 * group.len() {
-            return Ok(Decision::Split(admitted));
+            // No group transaction to borrow a timestamp from.
+            return Ok(Decision::Split(recovery::current(client).await?));
         }
         let metrics = &self.metrics;
-        let mut tx = metrics.txn_begin.time(begin(client)).await?;
+        let (mut tx, admitted) = begin_admitted(metrics, client, None).await?;
+        #[cfg(feature = "fault-injection")]
+        tikv_client::test_gate::pause("cross_admitted").await;
         let mut current = match metrics.txn_lock.time(tx.batch_get_for_update(keys)).await {
             Ok(pairs) => by_key(pairs),
             Err(e) => {
@@ -876,7 +878,7 @@ mod tests {
 
     #[cfg(feature = "fault-injection")]
     #[tokio::test]
-    #[ignore = "requires a private empty cluster and cross_admitted gate"]
+    #[ignore = "requires a private empty cluster and cross_admitted or cross_split gate"]
     async fn restore_after_group_admission() {
         let db = store();
         let dir = std::path::PathBuf::from(std::env::var_os("BIFROST_TEST_DIR").unwrap());
@@ -895,6 +897,7 @@ mod tests {
         });
         assert_eq!((first, second), (Err(Error::Corrupt), Err(Error::Corrupt)));
         assert_eq!(db.export().await.unwrap().count(), 0);
-        assert_eq!(db.cross_stats(), (0, 0, 0, 0));
+        let splits = u64::from(tikv_client::test_gate::selected("cross_split"));
+        assert_eq!(db.cross_stats(), (0, 0, splits, 0));
     }
 }

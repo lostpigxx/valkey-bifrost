@@ -93,12 +93,12 @@
 #![allow(clippy::field_reassign_with_default)]
 
 pub mod backoff;
-#[cfg(feature = "fault-injection")]
-#[doc(hidden)]
-pub mod test_gate;
 #[doc(hidden)]
 pub mod raw;
 pub mod request;
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub mod test_gate;
 #[doc(hidden)]
 pub mod transaction;
 
@@ -153,6 +153,9 @@ pub use crate::raw::Client as RawClient;
 pub use crate::raw::ColumnFamily;
 #[doc(inline)]
 pub use crate::request::RetryOptions;
+#[cfg(feature = "fault-injection")]
+#[doc(hidden)]
+pub use crate::stats::timestamp_requests;
 #[doc(inline)]
 pub use crate::timestamp::Timestamp;
 #[doc(inline)]

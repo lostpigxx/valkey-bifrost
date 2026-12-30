@@ -183,6 +183,8 @@ impl Store {
             )*};
         }
         let (checks, resolutions, points) = self.reads.locks.counts();
+        #[cfg(all(feature = "bench-metrics", feature = "fault-injection"))]
+        emit(c"sdk_timestamp_requests", tikv_client::timestamp_requests());
         emit(c"read_lock_checks", checks);
         emit(c"read_lock_resolves", resolutions);
         emit(c"read_lock_points", points);

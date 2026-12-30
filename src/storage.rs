@@ -643,6 +643,29 @@ async fn begin(client: &TransactionClient) -> Result<Transaction> {
         .map_err(unavailable)
 }
 
+// A split or sweep already has an admission, including generation zero.
+// A fresh admission needs a snapshot, never a read in the write buffer.
+async fn begin_admitted(
+    metrics: &Metrics,
+    client: &TransactionClient,
+    prior: Option<u64>,
+) -> Result<(Transaction, u64)> {
+    let admitted = match prior {
+        None if !cfg!(feature = "reuse-admission-ts") => Some(recovery::current(client).await?),
+        other => other,
+    };
+    let tx = metrics.txn_begin.time(begin(client)).await?;
+    if let Some(id) = admitted {
+        return Ok((tx, id));
+    }
+    #[cfg(feature = "fault-injection")]
+    tikv_client::test_gate::pause("admission_ts").await;
+    match recovery::ready_snapshot(client, tx.start_timestamp()).await {
+        Ok((_, id)) => Ok((tx, id)),
+        Err(err) => finish(metrics, tx, Err(err)).await,
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockFailure {
     Conflict,
@@ -744,10 +767,7 @@ async fn lock_set(
     admitted: Option<u64>,
 ) -> Result<(Transaction, Map)> {
     // Keep the original admission across every lock retry and group split.
-    let admitted = match admitted {
-        Some(id) => id,
-        None => recovery::current(client).await?,
-    };
+    let (mut tx, admitted) = begin_admitted(metrics, client, admitted).await?;
     // Another process may commit between fetching for_update_ts and taking the
     // first lock, or concurrent Region requests can form a wait cycle.
     let retries = if !matches!(targets, Targets::Handoff) {
@@ -756,7 +776,6 @@ async fn lock_set(
         TRANSFER_LOCK_RETRIES
     };
     for attempt in 0..=retries {
-        let mut tx = metrics.txn_begin.time(begin(client)).await?;
         #[cfg(feature = "fault-injection")]
         tikv_client::test_gate::pause("locking").await;
         let locked = metrics
@@ -843,6 +862,7 @@ async fn lock_set(
                 }
                 metrics.lock_retries.fetch_add(1, Relaxed);
                 tokio::time::sleep(std::time::Duration::from_millis(1 << attempt.min(5))).await;
+                tx = metrics.txn_begin.time(begin(client)).await?;
             }
         }
     }
