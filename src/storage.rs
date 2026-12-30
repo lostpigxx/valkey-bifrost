@@ -17,7 +17,7 @@ mod object;
 mod receipt;
 mod recovery;
 mod stamp;
-pub(crate) use recovery::ready_snapshot;
+pub(crate) use recovery::{ready_snapshot, try_ready_batch};
 mod string;
 mod sweep;
 pub use cross::MAX_BATCH;
@@ -390,10 +390,9 @@ impl Store {
 
         if req.is_read() {
             let client = self.offline_client().await?;
-            let batch = self.reads.register(
-                &meta,
-                (self.cache.is_none() || !matches!(req.op, Operation::Get)).then_some(&key),
-            );
+            let is_get = matches!(req.op, Operation::Get);
+            let data = (self.cache.is_none() || !is_get).then_some(key.as_slice());
+            let batch = self.reads.register(&meta, data, is_get);
             let view = self.reads.view(&batch, client).await?;
             let now = view.ts.physical as u64;
             let snapshot = || {
@@ -1217,7 +1216,7 @@ mod tests {
             let data = data_key(slot, &[i]);
             held.push(
                 db.reads
-                    .register(&stripe_key(slot, stripe(&[i])), Some(&data)),
+                    .register(&stripe_key(slot, stripe(&[i])), Some(&data), true),
             );
         }
         let client = db.client().await.unwrap();

@@ -25,6 +25,7 @@ struct Members {
     count: usize,
     keys: Vec<Vec<u8>>,
     sealed: bool,
+    has_non_get: bool,
 }
 
 #[derive(Default)]
@@ -34,12 +35,13 @@ pub struct Batch {
 }
 
 impl Batch {
-    fn add(&self, meta: &[u8], data: Option<&[u8]>) -> bool {
+    fn add(&self, meta: &[u8], data: Option<&[u8]>, is_get: bool) -> bool {
         let mut m = self.members.lock().unwrap();
         if m.sealed || m.count == LIMIT {
             return false;
         }
         m.count += 1;
+        m.has_non_get |= !is_get;
         m.keys.push(meta.to_vec());
         if let Some(k) = data {
             m.keys.push(k.to_vec());
@@ -47,14 +49,14 @@ impl Batch {
         true
     }
 
-    fn seal(&self) -> Vec<Vec<u8>> {
+    fn seal(&self) -> (Vec<Vec<u8>>, bool) {
         let mut m = self.members.lock().unwrap();
         m.sealed = true;
         // Retain the list if the initializing reader is cancelled. A surviving
         // reader may start a fresh snapshot for this same closed group.
         m.keys.sort_unstable();
         m.keys.dedup();
-        m.keys.clone()
+        (m.keys.clone(), !m.has_non_get)
     }
 }
 
@@ -79,15 +81,15 @@ impl Reads {
         self.snapshots.load(Relaxed)
     }
 
-    pub fn register(&self, meta: &[u8], data: Option<&[u8]>) -> Arc<Batch> {
+    pub fn register(&self, meta: &[u8], data: Option<&[u8]>, is_get: bool) -> Arc<Batch> {
         let mut tail = self.tail.lock().unwrap();
         if let Some(batch) = tail.upgrade() {
-            if batch.add(meta, data) {
+            if batch.add(meta, data, is_get) {
                 return batch;
             }
         }
         let batch = Arc::new(Batch::default());
-        batch.add(meta, data);
+        batch.add(meta, data, is_get);
         *tail = Arc::downgrade(&batch);
         batch
     }
@@ -97,9 +99,20 @@ impl Reads {
             .result
             .get_or_init(|| async {
                 let _permit = self.permits.acquire().await.unwrap();
-                let keys = batch.seal();
+                let (keys, only_get) = batch.seal();
                 self.snapshots.fetch_add(1, Relaxed);
                 let ts = client.current_timestamp().await.map_err(unavailable)?;
+                if cfg!(feature = "batch-get-incarnation") && only_get {
+                    if let Some((values, incarnation)) =
+                        crate::storage::try_ready_batch(client, &ts, &keys).await?
+                    {
+                        return Ok(View {
+                            ts,
+                            values,
+                            incarnation,
+                        });
+                    }
+                }
                 let (view, incarnation) =
                     crate::storage::ready_snapshot(client, ts.clone()).await?;
                 let mut snapshot = view.with_read_locks(self.locks.clone());
@@ -132,17 +145,20 @@ mod tests {
     #[test]
     fn close_before_tso_never_reuse_completed_or_cancelled_view() {
         let reads = Reads::new();
-        let first = reads.register(b"m", Some(b"k"));
-        let second = reads.register(b"m", Some(b"k"));
+        let first = reads.register(b"m", Some(b"k"), true);
+        let second = reads.register(b"m", Some(b"k"), true);
         assert!(Arc::ptr_eq(&first, &second));
-        let keys = first.seal();
+        let (keys, only_get) = first.seal();
+        assert!(only_get);
         assert_eq!(keys, [b"k".to_vec(), b"m".to_vec()]);
-        let later = reads.register(b"m", Some(b"k"));
+        let later = reads.register(b"m", Some(b"k"), true);
         assert!(!Arc::ptr_eq(&first, &later));
-        assert_eq!(second.seal(), keys);
+        assert_eq!(second.seal(), (keys, true));
         for _ in 1..LIMIT {
-            assert!(Arc::ptr_eq(&later, &reads.register(b"m", None)));
+            assert!(Arc::ptr_eq(&later, &reads.register(b"m", None, false)));
         }
-        assert!(!Arc::ptr_eq(&later, &reads.register(b"m", None)));
+        assert!(!Arc::ptr_eq(&later, &reads.register(b"m", None, true)));
+        assert!(!later.seal().1);
+        assert!(first.seal().1);
     }
 }

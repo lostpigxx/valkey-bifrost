@@ -120,7 +120,10 @@ impl HasKeyErrors for kvrpcpb::ScanResponse {
 
 impl HasKeyErrors for kvrpcpb::BatchGetResponse {
     fn key_errors(&mut self) -> Option<Vec<Error>> {
-        extract_errors(self.pairs.iter_mut().map(|pair| pair.error.take()))
+        // A batch-level error with no pairs must not become a successful miss.
+        extract_errors(
+            std::iter::once(self.error.take()).chain(self.pairs.iter_mut().map(|p| p.error.take())),
+        )
     }
 }
 
@@ -219,6 +222,21 @@ mod test {
     use crate::common::Error;
     use crate::internal_err;
     use crate::proto::kvrpcpb;
+    #[test]
+    fn batch_get_keeps_response_and_pair_errors() {
+        let mut response = kvrpcpb::BatchGetResponse::default();
+        assert!(response.key_errors().is_none());
+        response.error = Some(Default::default());
+        assert_eq!(response.key_errors().unwrap().len(), 1);
+        response.error = Some(Default::default());
+        response.pairs.push(kvrpcpb::KvPair {
+            error: Some(Default::default()),
+            ..Default::default()
+        });
+        assert_eq!(response.key_errors().unwrap().len(), 2);
+        assert!(response.key_errors().is_none());
+    }
+
     #[test]
     fn result_haslocks() {
         let mut resp: Result<_, Error> = Ok(kvrpcpb::CommitResponse::default());

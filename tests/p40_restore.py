@@ -41,6 +41,8 @@ def run_case(root):
         split(pd)
         opts = f"pd_endpoints={pd}", "cache_entries=64"
         c = stack.enter_context(Client(stack.enter_context(valkey(*opts))))
+        plain_port = stack.enter_context(valkey(f"pd_endpoints={pd}", "cache_entries=0"))
+        plain = stack.enter_context(Client(plain_port))
         assert run("recovery-status", pd).endswith("state=ready incarnation=0")
         v = c("BR.GETV", X)[1]
         assert c("BR.GET", X) is c("BR.GET", X) is None
@@ -51,6 +53,7 @@ def run_case(root):
         writers = [stack.enter_context(blocked(pd, "locking", cmd, timeout=100000)) for cmd in calls]
         transfer, mover = stack.enter_context(control("locking", pd, 903, 1, 1, 2))
         with stopped("import_part", "import", pd, path):
+            assert plain("BR.GET", X).startswith("-ERR invalid")
             status = run("recovery-status", pd)
             assert status.endswith("state=isolated rows=128 manifest="+sha256(path.read_bytes()).hexdigest())
             for cmd, *args in READS+WRITES+[
@@ -67,10 +70,12 @@ def run_case(root):
             gate.resume()
             assert sock.read().startswith("-ERR invalid")
         with stopped("import_validated", "resume-import", pd, path):
+            assert plain("BR.GET", X).startswith("-ERR invalid")
             assert c("BR.GET", X).startswith("-ERR invalid")
             assert "state=isolated" in run("recovery-status", pd)
         run("resume-import", pd, path)
         assert int(run("recovery-status", pd).split("incarnation=")[1]) > 0
+        assert plain("BR.GET", X) == b"42"
         transfer.resume()
         out, err = mover.communicate(timeout=12)
         assert not out and mover.returncode == 1 and "invalid" in err
