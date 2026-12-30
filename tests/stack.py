@@ -85,10 +85,11 @@ def restartable_tikv(fixed_layout=False):
         wait(lambda: healthy(f"http://{addr}/pd/api/v1/health"), p)
         with tempfile.TemporaryDirectory(prefix="bifrost-kv-") as data:
             @contextlib.contextmanager
-            def start():
+            def start(*, log_file=None):
+                logging = [] if log_file is None else [f"--log-file={log_file}"]
                 with tikv_server(f"--pd={addr}", f"--addr={HOST}:{kv}",
                                  f"--status-addr={HOST}:{status}", f"--data-dir={data}",
-                                 "--log-level=warn", fixed_layout=fixed_layout) as k:
+                                 "--log-level=warn", *logging, fixed_layout=fixed_layout) as k:
                     wait(lambda: healthy(f"http://{HOST}:{status}/status"), k)
                     yield k
 
