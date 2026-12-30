@@ -178,6 +178,10 @@ pub struct SetOptions {
 
 fn duration(raw: &[u8], seconds: bool, allow_delete: bool) -> Result<u64> {
     let n = integer(raw).map_err(|_| Error::Expiration)?;
+    duration_ms(n, seconds, allow_delete)
+}
+
+fn duration_ms(n: i64, seconds: bool, allow_delete: bool) -> Result<u64> {
     if n <= 0 {
         return if allow_delete {
             Ok(0)
@@ -379,6 +383,40 @@ impl KeyOp {
 }
 
 impl Request {
+    #[cfg(feature = "resp-prototype")]
+    fn standard_set(args: &[&[u8]]) -> Result<Self> {
+        let [key, value, options @ ..] = args else {
+            return Err(Error::Arguments);
+        };
+        if key.len() > MAX_KEY || value.len() > MAX_VALUE {
+            return Err(Error::TooLarge);
+        }
+        // Unlike BR.SET EX, both standard units require a signed millisecond
+        // deadline. After also checks the sum with PD time once locks are held.
+        let expiry = match options {
+            [] => Expiry::Permanent,
+            [unit, raw] if unit.eq_ignore_ascii_case(b"EX") || unit.eq_ignore_ascii_case(b"PX") => {
+                Expiry::After(duration_ms(
+                    integer(raw)?,
+                    unit.eq_ignore_ascii_case(b"EX"),
+                    false,
+                )?)
+            }
+            _ => return Err(Error::Arguments),
+        };
+        Ok(Self {
+            slot: key_slot(key),
+            key: key.to_vec(),
+            op: Operation::Set(
+                value.to_vec(),
+                SetOptions {
+                    expiry,
+                    ..Default::default()
+                },
+            ),
+        })
+    }
+
     /// None means the command is outside the prototype. A recognized command with bad
     /// arguments can return an error without changing the connection state.
     #[cfg(feature = "resp-prototype")]
@@ -387,13 +425,15 @@ impl Request {
         // as INCRBY ... ID or additional SET options by stripping BR. globally.
         const FORMS: &[(&[u8], std::ops::RangeInclusive<usize>)] = &[
             (b"BR.GET", 1..=1),
-            (b"BR.SET", 2..=2),
             (b"BR.DEL", 1..=MAX_MULTI_KEYS),
             (b"BR.INCRBY", 2..=2),
             (b"BR.EXPIRE", 2..=2),
             (b"BR.PTTL", 1..=1),
         ];
         let (cmd, tail) = args.split_first()?;
+        if cmd.eq_ignore_ascii_case(b"SET") {
+            return Some(Self::standard_set(tail));
+        }
         let (name, count) = FORMS
             .iter()
             .find(|(name, _)| cmd.eq_ignore_ascii_case(&name[3..]))?;
@@ -688,7 +728,12 @@ mod tests {
         for args in [
             &[b"DEL".as_slice()][..],
             &[b"PTTL", b"k", b"extra"],
-            &[b"SET", b"k", b"v", b"EX", b"1"],
+            &[b"SET", b"k", b"v", b"EX"],
+            &[b"SET", b"k", b"v", b"PX", b"1", b"EX", b"1"],
+            &[b"SET", b"k", b"v", b"EX", b"1", b"EX", b"2"],
+            &[b"SET", b"k", b"v", b"NX", b"1"],
+            &[b"SET", b"k", b"v", b"KEEPTTL"],
+            &[b"SET", b"k", b"v", b"EXAT", b"1"],
             &[b"EXPIRE", b"k", b"1", b"NX"],
             &[b"INCRBY", b"k", b"1", b"ID", b"123:foo"],
         ] {
@@ -702,6 +747,40 @@ mod tests {
             parse(&[b"DEL", b"{a}k", b"{b}k"]).unwrap().unwrap_err(),
             Error::CrossSlot
         );
+    }
+
+    #[cfg(feature = "resp-prototype")]
+    #[test]
+    fn standard_set_uses_one_signed_relative_expiry() {
+        let parse = |unit: &[u8], ttl: &[u8]| {
+            Request::parse_standard(&[b"sEt", b"{demo}a", b"\0\xff", unit, ttl]).unwrap()
+        };
+        for (unit, ms) in [(b"eX", 2000), (b"Px", 2)] {
+            let req = parse(unit, b"2").unwrap();
+            assert_eq!(req.slot, 903);
+            assert_eq!(req.key, b"{demo}a");
+            assert_eq!(
+                req.op,
+                Operation::Set(
+                    vec![0, 255],
+                    SetOptions {
+                        condition: Condition::Always,
+                        expiry: Expiry::After(ms),
+                    }
+                )
+            );
+            for bad in [b"".as_slice(), b"01", b"+1", b"1.5", b"9223372036854775808"] {
+                assert_eq!(parse(unit, bad).unwrap_err(), Error::Integer);
+            }
+            for bad in [b"0".as_slice(), b"-1", b"-9223372036854775808"] {
+                assert_eq!(parse(unit, bad).unwrap_err(), Error::Expiration);
+            }
+        }
+        assert_eq!(
+            parse(b"EX", b"9223372036854776").unwrap_err(),
+            Error::Expiration
+        );
+        assert!(parse(b"PX", b"9223372036854775807").is_ok());
     }
 
     #[test]

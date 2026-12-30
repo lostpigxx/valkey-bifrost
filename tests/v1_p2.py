@@ -43,8 +43,8 @@ def response(stream):
 
 
 @contextmanager
-def observe(target, *, drop_first=False):
-    """Observe one test client, including reconnects. Only drop a confirmed increment."""
+def observe(target, *, drop_first=None, on_drop=None):
+    """Observe one test client, dropping only the first matching (command, reply)."""
     events = []
 
     class Observer(socketserver.StreamRequestHandler):
@@ -60,16 +60,16 @@ def observe(target, *, drop_first=False):
                         assert 0 <= size <= 256
                         args.append(self.rfile.read(size))
                         assert self.rfile.read(2) == b"\r\n"
-                    assert args[0] in (b"CLIENT", b"PING", b"HELLO", b"INCRBY")
+                    assert args[0] in (b"CLIENT", b"PING", b"HELLO", b"INCRBY", b"SET")
                     upstream.conn.sendall(encode(*args))
                     reply = response(upstream.file)
                     if not reply:
                         return
-                    increment = args[0].upper() == b"INCRBY"
-                    drop = (drop_first and increment and reply == b":1\r\n"
-                            and not any(e[2] for e in events))
+                    drop = (drop_first == (args[0], reply) and not any(e[2] for e in events))
                     events.append((args, reply, drop))
                     if drop:
+                        if on_drop:
+                            on_drop()
                         return
                     self.wfile.write(reply)
 
@@ -170,7 +170,7 @@ def reject(port):
 def lost_reply(target):
     for kind in ("cli", "default", "no-retry"):
         key = f"lost:{kind}"
-        with observe(target, drop_first=True) as (port, events):
+        with observe(target, drop_first=(b"INCRBY", b":1\r\n")) as (port, events):
             if kind == "cli":
                 result = cli(port, "INCRBY", key, 1, check=False)
                 assert result.returncode != 0

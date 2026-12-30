@@ -6,7 +6,7 @@ V1.0 是本轮探索的范围。每次迭代用最小实现验证一个问题，
 
 **当前为技术预览。** Valkey 9.1 加载 Rust 模块后，客户端通过 RESP 调用 `BR.SET`、`BR.GET` 等命令。原生 `SET`、`GET` 仍访问 Valkey 自己的键空间。
 
-另有一个[独立 Rust 实验入口](docs/p2-clients.md)，仅供本机隔离验证，默认不构建。redis-cli 和 redis-py 已通过 `SET`、`GET`、`DEL`、`INCRBY`、`EXPIRE`、`PTTL` 基本形式的交叉读写检查。**丢失成功回复后，客户端自动重试可能让递增执行两次。** 具体限制见[客户端对照](docs/p2-clients.md#丢失一条成功回复)。
+另有一个[独立 Rust 实验入口](docs/p2-clients.md)，仅供本机隔离验证，默认不构建。redis-cli 和 redis-py 已通过 `SET`、`GET`、`DEL`、`INCRBY`、`EXPIRE`、`PTTL` 基本形式的交叉读写检查。标准 `SET` 可带一组 `EX` 或 `PX`，值和期限在同一笔事务中写入。**丢失成功回复后，客户端自动重试可能[重复递增](docs/p2-clients.md#丢失一条成功回复)或[推迟到期时间](docs/p3-set-expiry.md)。**
 
 [V1.0 探索计划](ROADMAP.md) · [同机三副本成本对照](docs/p3-cost.md) · [兼容范围](docs/compatibility.md) · [架构](architecture.md) · [设计与验证](design.md) · [备份恢复](docs/operations/recovery.md) · [变更记录](CHANGELOG.md) · [历史归档](docs/ARCHIVE.md)
 

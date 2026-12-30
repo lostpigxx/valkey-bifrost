@@ -29,26 +29,11 @@ def frontend(command, port):
             yield proc, c
 
 
-def atomic_options(c, native):
-    for key, options in [("seconds", {"ex": 60}), ("millis", {"px": 60000})]:
-        assert c.set(key, "old")
-        try:
-            result = c.set(key, "new", **options)
-        except redis.ResponseError as exc:
-            assert not native and "wrong number of arguments" in str(exc), exc
-            assert c.get(key) == b"old" and c.pttl(key) == -1
-            print("SET", options, "rejected without changing the key")
-        else:
-            assert native and result is True
-            assert c.get(key) == b"new" and 0 < c.pttl(key) <= 60000
-            print("SET", options, "accepted with TTL")
-
-
-def expiry_window(c):
+def expiry_window(c, key):
     start = monotonic()
-    ttl = c.pttl("clock")
+    ttl = c.pttl(key)
     end = monotonic()
-    assert 0 < ttl <= 4000, ttl
+    assert ttl > 0, (key, ttl)
     return ttl, start + ttl / 1000, end + ttl / 1000
 
 
@@ -61,10 +46,11 @@ def replace(command, *, native):
         assert cli(old_port, "SET", "saved", stdin=VALUE).stdout == b"OK\n"
         assert c.get("saved") == VALUE
         assert c.set("deleted", "gone") and c.delete("deleted") == 1
-        atomic_options(c, native)
         assert c.set("gap", "old") and c.expire("gap", 60)
         assert c.set("clock", "alive") and c.expire("clock", 4)
-        before, earliest, latest = expiry_window(c)
+        assert c.set("seconds", "new", ex=4)
+        assert c.set("millis", "new", px=4500)
+        deadlines = {key: expiry_window(c, key) for key in ("clock", "seconds", "millis")}
         sleep(0.35)  # Age the key before stopping traffic to expose a reset TTL.
         # A client stops after SET is acknowledged, before it can send EXPIRE.
         assert c.set("gap", "new")
@@ -76,24 +62,24 @@ def replace(command, *, native):
         read = monotonic()
         assert c.set("after", "confirmed")
         written = monotonic()
-        after, lower, upper = expiry_window(c)
-        # Allow for the storage clock's granularity and local scheduling.
-        assert after < before - 250 and lower <= latest + 0.15 and upper >= earliest - 0.15
-        assert c.get("clock") == b"alive"
+        for key, (before, earliest, latest) in deadlines.items():
+            after, lower, upper = expiry_window(c, key)
+            # Allow for the storage clock's granularity and local scheduling.
+            assert after < before - 250 and lower <= latest + 0.15 and upper >= earliest - 0.15
+            assert c.get(key) == (b"alive" if key == "clock" else b"new")
+            print(key, "PTTL before / after", before, after)
         assert cli(new_port, "GET", "after").stdout == b"confirmed\n"
         assert c.get("deleted") is None and c.pttl("deleted") == -2
-        for key in ("seconds", "millis"):
-            assert c.get(key) == (b"new" if native else b"old")
-            ttl = c.pttl(key)
-            assert (0 < ttl <= 60000) if native else (ttl == -1)
         assert c.get("gap") == b"new" and c.pttl("gap") == -1
         print("processes", old.pid, new.pid, "ports", old_port, new_port,
               "ms to verified GET / acknowledged SET",
               round((read - stopped) * 1000), round((written - stopped) * 1000))
-        print("PTTL before / after", before, after, "interrupted SET + EXPIRE left PTTL -1")
-        wait(lambda: c.pttl("clock") == -2, timeout=6)
-        assert monotonic() >= earliest - 0.15, "key expired early"
-        assert c.get("clock") is None and c.get("saved") == VALUE
+        print("interrupted SET + EXPIRE left PTTL -1")
+        for key, (_, earliest, latest) in deadlines.items():
+            wait(lambda: c.pttl(key) == -2, timeout=6)
+            assert earliest - 0.15 <= monotonic() <= latest + 0.5, key
+            assert c.get(key) is None
+        assert c.get("saved") == VALUE
         print("original expiry, binary value, deletion and new write verified")
 
 

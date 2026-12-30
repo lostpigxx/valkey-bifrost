@@ -18,14 +18,14 @@ CASES = {
 
 
 @contextmanager
-def candidate(pd, port=None, *, with_process=False):
+def candidate(pd, port=None, *, with_process=False, env=None):
     port = port or ports(1)[0]
 
     def ready():
         with Client(port) as c:
             return c("HELLO", 3)[b"server"] == b"bifrost"
 
-    with server([RESP, pd, str(port)]) as proc:
+    with server([RESP, pd, str(port)], env=env) as proc:
         wait(ready, proc)
         yield (port, proc) if with_process else port
 
@@ -47,7 +47,8 @@ def rejected(port):
             assert c.file.read(1) == b""
     with Client(port) as c:
         assert c("SET", TAGGED, "changed", "NX").startswith("-ERR")
-        assert c("SET", "absent", "changed", "EX", 60).startswith("-ERR")
+        assert c("SET", "absent", "changed", "EX", 0).startswith("-ERR")
+        assert c("SET", "absent", "changed", "PX", 60, "NX").startswith("-ERR")
         assert c("SET", b"x" * 4097, "v").startswith("-ERR")
         assert c("SET", "absent", b"x" * (2**20 + 1)).startswith("-ERR")
         assert c("GET", "absent") is None

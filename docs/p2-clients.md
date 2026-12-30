@@ -24,7 +24,7 @@
 
 | 验证项 | 实测范围 |
 | --- | --- |
-| `SET key value`、`GET key` | 交换写入方和读取方，核对全部 256 种字节、换行、空字符串与缺失。覆盖写清除 TTL。不接受 `SET EX`、`SET NX` |
+| `SET key value`、`GET key` | 交换写入方和读取方，核对全部 256 种字节、换行、空字符串与缺失。覆盖写清除 TTL。P2 当时不接受 `SET EX`、`SET NX`。相对期限见 [P3.5 第二轮](p3-set-expiry.md) |
 | `INCRBY key delta` | 正负增量、缺失键起算、保留 TTL。非整数、非规范整数和溢出均报错，原值不变。不接受模块的 ID 选项 |
 | `EXPIRE key seconds`、`PTTL key` | 有效期、立即过期、毫秒剩余时间、无期限 -1、缺失 -2。不接受 `EXPIRE NX` |
 | `DEL key [key ...]` | 单键、同槽 16 键、重复键只计一次。跨槽报 `CROSSSLOT`，原值保持不变 |
