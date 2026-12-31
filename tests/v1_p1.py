@@ -18,14 +18,14 @@ CASES = {
 
 
 @contextmanager
-def candidate(pd, port=None, *, with_process=False, env=None):
+def candidate(pd, port=None, *, with_process=False, env=None, owner=()):
     port = port or ports(1)[0]
 
     def ready():
         with Client(port) as c:
             return c("HELLO", 3)[b"server"] == b"bifrost"
 
-    with server([RESP, pd, str(port)], env=env) as proc:
+    with server([RESP, pd, str(port), *map(str, owner)], env=env) as proc:
         wait(ready, proc)
         yield (port, proc) if with_process else port
 

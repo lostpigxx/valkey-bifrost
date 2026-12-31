@@ -276,6 +276,8 @@ valkey-cli -p 16379 BR.LRANGE "$processing" 0 -1
 
 运维工具直接访问 TiKV，不增加 Valkey 命令。以下示例针对测试槽 903，键可用 `{demo}counter`。在独立的测试环境操作。
 
+[独立 Rust 入口](docs/p6-architecture-value.md)也能参与交接。启用 `resp-prototype` 后用 `bifrost-resp 127.0.0.1:PD_PORT LISTEN_PORT [OWNER EPOCH]` 启动。最后两项一起省略时为 `1 1`。它们只声明预期授权，启动不会接管槽。客户端收到 `FENCED` 后需要确认路由并明确切换地址。
+
 1. 用 `owner=1 epoch=1` 启动节点 A，用 `owner=2 epoch=2` 启动节点 B。两个进程指向同一个 TiKV。先在 A 写入测试键。
 2. 停止该槽的新请求，等待旧节点在途操作完成。查询状态，确认预期持有者和版本后交接。
 

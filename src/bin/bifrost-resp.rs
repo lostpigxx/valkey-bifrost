@@ -162,29 +162,50 @@ async fn serve(stream: TcpStream, store: &Store, id: u64) -> io::Result<()> {
     }
 }
 
+// One expected authority per process. Configuring it never transfers a slot.
+fn parse_owner(args: &[String]) -> Option<Owner> {
+    fn number(s: &str) -> Option<u64> {
+        if !s.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        s.parse().ok().filter(|&n| n > 0)
+    }
+    match args {
+        [] => Some(Owner::default()),
+        [id, epoch] => Some(Owner {
+            id: number(id)?,
+            epoch: number(epoch)?,
+        }),
+        _ => None,
+    }
+}
+
 #[tokio::main(worker_threads = 4)]
 async fn main() -> io::Result<()> {
     let usage = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            "usage: bifrost-resp 127.0.0.1:PD_PORT LISTEN_PORT",
+            "usage: bifrost-resp 127.0.0.1:PD_PORT LISTEN_PORT [OWNER EPOCH]",
         )
     };
     let args: Vec<_> = env::args().skip(1).collect();
-    let [pd, port] = args.as_slice() else {
+    let [pd, port, authority @ ..] = args.as_slice() else {
         return Err(usage());
     };
+    let owner = parse_owner(authority).ok_or_else(usage)?;
     let endpoint: SocketAddrV4 = pd.parse().map_err(|_| usage())?;
     if !endpoint.ip().is_loopback() || endpoint.port() == 0 {
         return Err(usage());
     }
     let port: u16 = port.parse().map_err(|_| usage())?;
     let listener = TcpListener::bind(("127.0.0.1", port)).await?;
-    let store = Arc::new(Store::tikv(vec![pd.clone()], Owner::default()));
+    let store = Arc::new(Store::tikv(vec![pd.clone()], owner));
     let slots = Arc::new(Semaphore::new(64));
     println!(
-        "Bifrost RESP prototype listening on {}",
-        listener.local_addr()?
+        "Bifrost RESP prototype listening on {} owner={} epoch={}",
+        listener.local_addr()?,
+        owner.id,
+        owner.epoch
     );
     for id in 1.. {
         let permit = slots.clone().acquire_owned().await.unwrap();
@@ -201,6 +222,26 @@ async fn main() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authority_is_optional_but_must_be_a_complete_positive_pair() {
+        let parse =
+            |s: &str| parse_owner(&s.split_whitespace().map(str::to_owned).collect::<Vec<_>>());
+        assert_eq!(parse(""), Some(Owner::default()));
+        assert_eq!(parse("2 3"), Some(Owner { id: 2, epoch: 3 }));
+        for bad in [
+            "1",
+            "1 1 2",
+            "0 1",
+            "1 0",
+            "+1 2",
+            "2 -1",
+            "x 2",
+            "1 18446744073709551616",
+        ] {
+            assert_eq!(parse(bad), None, "{bad}");
+        }
+    }
 
     #[tokio::test]
     async fn frames_preserve_binary_payload_and_pipeline_boundary() {

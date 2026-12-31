@@ -27,6 +27,7 @@ V1.0 以首次部署为前提。兼容性探索围绕实际应用要用的 Valke
 | V1-P2 已验证 | `DEL key [key ...]`、`INCRBY key delta`、`EXPIRE key seconds`、`PTTL key` | redis-cli 7.2.11 和 redis-py 7.1.0 交叉读写。删除最多 16 个同槽键。过期条件选项未支持。丢回复后[默认重试可能重复递增](p2-clients.md#丢失一条成功回复) |
 | [V1-P3.5 首轮](p3-value.md) | 进程替换与分步写入 | 已确认的 TTL 在替换后延续。客户端在普通 `SET` 与 `EXPIRE` 之间中断会留下无期限新值 |
 | [V1-P3.5 第二轮](p3-set-expiry.md) | `SET key value EX seconds`、`SET key value PX milliseconds` | 一笔事务同时写入值和期限。普通 `SET` 覆盖时清除 TTL。丢失成功回复后自动重发可能延长期限 |
+| [V1-P6](p6-architecture-value.md) | 两个独立入口共享 TiKV，手动交接一个槽 | `redis-cli -c` 收到 `FENCED` 后停止，指定新入口后读到原值。相同持有者与代次的进程共享授权，无法单独撤权。切换前需处理旧连接和结果未知的请求 |
 | V1-P5 | 按目标应用挑选下一种数据类型或客户端 | 对照参数、键位置、返回类型、错误、跨槽、上限以及失败前是否产生副作用 |
 
 标准 `SET` 只接受无选项或一组大小写不敏感的 `EX`、`PX` 参数。期限须为规范十进制正整数，换算后的持续毫秒数及最终到期毫秒数均不能超过 `i64::MAX`。拒绝重复、混用及 `NX`、`XX`、`GET`、`KEEPTTL`、`EXAT`、`PXAT` 等选项。原生 Valkey 9.1.0 可接受重复同类期限选项。错误文本未逐字对齐。

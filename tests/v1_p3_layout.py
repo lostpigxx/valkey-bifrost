@@ -18,13 +18,13 @@ BATCH = 16 * 1024
 EDGE = BATCH - (4 + 24 + 2 * (3 + len(KEY) + 8))
 
 
-def layout(api, nodes, cuts):
+def layout(api, nodes, cuts, voters=3):
     # Include the watermarks. The older business() filter ends before 08.
     regions = sorted((r for r in api("regions")["regions"]
                       if r["start_key"].upper() < UPPER
                       and (not r["end_key"] or r["end_key"].upper() > LOWER)),
                      key=lambda r: r["start_key"].upper())
-    if (len(regions) != len(cuts) + 1 or not replicated(regions, nodes)
+    if (len(regions) != len(cuts) + 1 or not replicated(regions, nodes, voters)
             or regions[0]["start_key"].upper() > LOWER
             or (regions[-1]["end_key"] and regions[-1]["end_key"].upper() < UPPER)
             or [r["end_key"].upper() for r in regions[:-1]] != cuts
