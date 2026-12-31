@@ -3,6 +3,7 @@
 Source is the crates.io release of [tikv-client 0.4.0](https://crates.io/crates/tikv-client/0.4.0), Apache-2.0. The original crate checksum from Cargo.lock is `c62c2bb14a0b248e1d03a9357fac74b148edfc6190fbb04cc7c332eb50d7995d`. We keep the library sources and LICENSE. Cargo.toml comes from Cargo.toml.orig with the workspace, dev dependencies and test target omitted. This copy is built as a path dependency. Never edit the registry cache.
 
 - `src/proto.rs` allows unused generated protobuf types for local builds.
+- The optional `scan-probe` feature adds a single-Region API v1 page reader, scan and cache measurements, and an opt-in one-entry Region cache for a fresh private reader. It reuses the lock resolver and re-locates the cursor on Region retries. The [isolated scan experiment](../../docs/p4-region-scan.md) is the only caller. Default builds exclude these changes.
 - With `fault-injection`, `timestamp_requests()` reads the existing process-wide PD `get_timestamp` counter for [fixed-write checks](../../tests/v1_p3_timestamps.py). It counts logical SDK calls before retries and batching.
 - `src/store/errors.rs` propagates batch-level transactional BatchGet errors alongside per-pair errors. In particular, a failed batch with no returned pairs must not be interpreted as missing keys. The lock resolver still handles lock responses before error extraction.
 - `src/transaction/buffer.rs` recognizes only explicit Locked entries of a pessimistic transaction.

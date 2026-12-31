@@ -64,6 +64,12 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
 
     async fn execute(&self) -> Result<Self::Result> {
         let stats = tikv_stats(self.request.label());
+        #[cfg(feature = "scan-probe")]
+        let scan = self
+            .request
+            .as_any()
+            .is::<kvrpcpb::ScanRequest>()
+            .then(crate::scan_probe::InFlight::start);
         let result = self
             .kv_client
             .as_ref()
@@ -71,6 +77,12 @@ impl<Req: KvRequest> Plan for Dispatch<Req> {
             .dispatch(&self.request)
             .await;
         let result = stats.done(result);
+        #[cfg(feature = "scan-probe")]
+        if let Some(scan) = scan {
+            if let Ok(response) = &result {
+                scan.record(response.downcast_ref::<kvrpcpb::ScanResponse>().unwrap());
+            }
+        }
         result.map(|r| {
             *r.downcast()
                 .expect("Downcast failed: request and response type mismatch")

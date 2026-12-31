@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 fault-injection = ["tikv-client/fault-injection"]
+scan-probe = ["fault-injection", "tikv-client/scan-probe"]
 resp-prototype = ["tokio/net", "tokio/io-util"]
 bench-metrics = ["resp-prototype"]
 single-lock-batch = []

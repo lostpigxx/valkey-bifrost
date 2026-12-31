@@ -96,6 +96,9 @@ pub mod backoff;
 #[doc(hidden)]
 pub mod raw;
 pub mod request;
+#[cfg(feature = "scan-probe")]
+#[doc(hidden)]
+pub mod scan_probe;
 #[cfg(feature = "fault-injection")]
 #[doc(hidden)]
 pub mod test_gate;

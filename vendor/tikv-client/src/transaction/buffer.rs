@@ -163,6 +163,18 @@ impl Buffer {
             for (k, v) in &results {
                 self.update_cache(k.clone(), Some(v.clone()));
             }
+            #[cfg(feature = "scan-probe")]
+            crate::scan_probe::observe(|stats| {
+                let bytes = self
+                    .entry_map
+                    .iter()
+                    .map(|(key, entry)| match entry {
+                        BufferEntry::Cached(Some(v)) => key.as_ref().len() + v.len(),
+                        _ => 0,
+                    })
+                    .sum();
+                stats.cache_bytes = stats.cache_bytes.max(bytes);
+            });
         }
 
         let mut res = results

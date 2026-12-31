@@ -15,6 +15,7 @@ prometheus = ["prometheus/push", "prometheus/process"]
 # Use $PD_ADDRS, comma separated, to set the addresses the tests use.
 integration-tests = []
 fault-injection = []
+scan-probe = []
 
 [lib]
 name = "tikv_client"

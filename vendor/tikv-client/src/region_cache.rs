@@ -24,6 +24,10 @@ use crate::Result;
 const MAX_RETRY_WAITING_CONCURRENT_REQUEST: usize = 4;
 
 struct RegionCacheMap {
+    #[cfg(feature = "scan-probe")]
+    single_route: bool,
+    #[cfg(feature = "scan-probe")]
+    routes: crate::scan_probe::Routes,
     /// RegionVerID -> Region. It stores the concrete region caches.
     /// RegionVerID is the unique identifer of a region *across time*.
     // TODO: does it need TTL?
@@ -43,6 +47,10 @@ struct RegionCacheMap {
 impl RegionCacheMap {
     fn new() -> RegionCacheMap {
         RegionCacheMap {
+            #[cfg(feature = "scan-probe")]
+            single_route: false,
+            #[cfg(feature = "scan-probe")]
+            routes: Default::default(),
             ver_id_to_region: HashMap::new(),
             key_to_ver_id: BTreeMap::new(),
             id_to_ver_id: HashMap::new(),
@@ -58,6 +66,22 @@ pub struct RegionCache<Client = RetryClient<Cluster>> {
 }
 
 impl<Client> RegionCache<Client> {
+    #[cfg(feature = "scan-probe")]
+    pub(crate) async fn probe_routes(&self) -> crate::scan_probe::Routes {
+        let cache = self.region_cache.read().await;
+        crate::scan_probe::Routes {
+            remaining: cache.ver_id_to_region.len(),
+            ..cache.routes
+        }
+    }
+
+    #[cfg(feature = "scan-probe")]
+    pub(crate) async fn probe_single_route(&self) {
+        let mut cache = self.region_cache.write().await;
+        assert!(cache.ver_id_to_region.is_empty());
+        cache.single_route = true;
+    }
+
     pub fn new(inner_client: Arc<Client>) -> RegionCache<Client> {
         RegionCache {
             region_cache: RwLock::new(RegionCacheMap::new()),
@@ -200,11 +224,24 @@ impl<C: RetryClientTrait> RegionCache<C> {
             cache.key_to_ver_id.remove(&region_to_remove.start_key());
             cache.id_to_ver_id.remove(&region_to_remove.id());
         }
+        #[cfg(feature = "scan-probe")]
+        {
+            // A successful PD read still returns its Region to the caller.
+            // On the probe's private reader, skip caching unrelated routes.
+            cache.routes.lookups += 1;
+            if cache.single_route && !cache.ver_id_to_region.is_empty() {
+                return;
+            }
+        }
         cache
             .key_to_ver_id
             .insert(region.start_key(), region.ver_id());
         cache.id_to_ver_id.insert(region.id(), region.ver_id());
         cache.ver_id_to_region.insert(region.ver_id(), region);
+        #[cfg(feature = "scan-probe")]
+        {
+            cache.routes.peak = cache.routes.peak.max(cache.ver_id_to_region.len());
+        }
     }
 
     pub async fn update_leader(

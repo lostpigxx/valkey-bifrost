@@ -69,6 +69,31 @@ impl Clone for Client {
 }
 
 impl Client {
+    #[cfg(feature = "scan-probe")]
+    #[doc(hidden)]
+    pub async fn probe_routes(&self) -> crate::scan_probe::Routes {
+        self.pd.probe_routes().await
+    }
+
+    #[cfg(feature = "scan-probe")]
+    #[doc(hidden)]
+    pub async fn probe_single_route(&self) {
+        self.pd.probe_single_route().await
+    }
+
+    /// One forward TxnKV page on a private, API v1 test client.
+    #[cfg(feature = "scan-probe")]
+    #[doc(hidden)]
+    pub async fn probe_page(
+        &self,
+        ts: Timestamp,
+        range: std::ops::Range<Vec<u8>>,
+        limit: u32,
+    ) -> Result<(Vec<u8>, Vec<crate::KvPair>)> {
+        assert_eq!(self.keyspace, Keyspace::Disable);
+        crate::scan_probe::page(self.pd.clone(), ts, range, limit).await
+    }
+
     /// Bifrost binds comparison tokens to the connected PD cluster.
     pub async fn cluster_id(&self) -> u64 {
         self.pd.cluster_id().await

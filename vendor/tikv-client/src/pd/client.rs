@@ -283,6 +283,16 @@ impl<KvC: KvConnect + Send + Sync + 'static> PdClient for PdRpcClient<KvC> {
 }
 
 impl PdRpcClient<TikvConnect, Cluster> {
+    #[cfg(feature = "scan-probe")]
+    pub(crate) async fn probe_routes(&self) -> crate::scan_probe::Routes {
+        self.region_cache.probe_routes().await
+    }
+
+    #[cfg(feature = "scan-probe")]
+    pub(crate) async fn probe_single_route(&self) {
+        self.region_cache.probe_single_route().await
+    }
+
     pub(crate) async fn cluster_id(&self) -> u64 {
         self.pd.cluster_id().await
     }

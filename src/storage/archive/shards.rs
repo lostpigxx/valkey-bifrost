@@ -5,6 +5,9 @@ use ring::digest::{digest, SHA256};
 use std::path::Path;
 use std::{fs, io::Read};
 
+#[cfg(test)]
+mod file_probe;
+
 pub(super) const ROWS: usize = 1 << 20;
 pub(super) const BYTES: usize = 512 << 20;
 const PART_ROWS: usize = 8192;
